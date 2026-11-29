@@ -124,42 +124,57 @@ impl Punch {
     }
 }
 
-fn mac(key: &[u8; 32], side: &[u8], tag: &[u8; 8]) -> hmac::Hmac<sha2::Sha256> {
+/// The proof of one side on one connection: the key over the side, the offer's tag and the
+/// connection's own challenge (so a proof seen on one connection proves nothing on another).
+fn mac(key: &[u8; 32], side: &[u8], tag: &[u8; 8], challenge: &[u8; 16]) -> hmac::Hmac<sha2::Sha256> {
     use hmac::Mac;
     let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("any key length");
     m.update(b"sshremote tcp ");
     m.update(side);
     m.update(tag);
+    m.update(challenge);
     m
 }
 
-/// The viewer's side of a connection: it shows it knows the key, and so must the agent.
+/// The viewer's side of a connection: the agent's challenge answered with the key, and the agent
+/// must show it knows the key too.
 pub fn viewer_check(tag: [u8; 8], key: [u8; 32]) -> Arc<dyn Fn(&mut TcpStream) -> bool + Send + Sync> {
     Arc::new(move |s: &mut TcpStream| {
         use hmac::Mac;
+        let mut challenge = [0u8; 16];
+        if s.read_exact(&mut challenge).is_err() {
+            return false;
+        }
         let mut hello = HELLO.to_vec();
         hello.extend_from_slice(&tag);
-        hello.extend_from_slice(&mac(&key, b"viewer", &tag).finalize().into_bytes());
+        hello.extend_from_slice(&mac(&key, b"viewer", &tag, &challenge).finalize().into_bytes());
         let mut answer = [0u8; 36];
-        s.write_all(&hello).is_ok() && s.read_exact(&mut answer).is_ok() && answer[..4] == HELLO[..] && mac(&key, b"agent", &tag).verify_slice(&answer[4..]).is_ok()
+        s.write_all(&hello).is_ok() && s.read_exact(&mut answer).is_ok() && answer[..4] == HELLO[..] && mac(&key, b"agent", &tag, &challenge).verify_slice(&answer[4..]).is_ok()
     })
 }
 
-/// The agent's side: the viewer's proof checked, and only the first connection that has one
-/// answered (the viewer takes the one answered, so both use the same).
+/// The agent's side: a challenge of its own on each connection, the viewer's proof over it
+/// checked, and only the first connection that has one answered (the viewer takes the one
+/// answered, so both use the same).
 pub fn agent_check(tag: [u8; 8], key: [u8; 32]) -> Arc<dyn Fn(&mut TcpStream) -> bool + Send + Sync> {
     let answered = AtomicBool::new(false);
     Arc::new(move |s: &mut TcpStream| {
         use hmac::Mac;
+        let challenge: [u8; 16] = crate::sys::random(16).try_into().unwrap_or([0; 16]);
         let mut hello = [0u8; 44];
-        if s.read_exact(&mut hello).is_err() || hello[..4] != HELLO[..] || hello[4..12] != tag || mac(&key, b"viewer", &tag).verify_slice(&hello[12..]).is_err() {
+        if s.write_all(&challenge).is_err()
+            || s.read_exact(&mut hello).is_err()
+            || hello[..4] != HELLO[..]
+            || hello[4..12] != tag
+            || mac(&key, b"viewer", &tag, &challenge).verify_slice(&hello[12..]).is_err()
+        {
             return false;
         }
         if answered.swap(true, Ordering::AcqRel) {
             return false;
         }
         let mut answer = HELLO.to_vec();
-        answer.extend_from_slice(&mac(&key, b"agent", &tag).finalize().into_bytes());
+        answer.extend_from_slice(&mac(&key, b"agent", &tag, &challenge).finalize().into_bytes());
         s.write_all(&answer).is_ok()
     })
 }

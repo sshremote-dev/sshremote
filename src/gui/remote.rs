@@ -95,8 +95,9 @@ pub(super) struct Remote {
     pointer_desk: Option<((i32, i32), usize)>,
     /// The window in front there was heard of (the first time is where it is, not a change).
     focus_heard: bool,
-    /// The computer's ID, for one reached by it (what it says of its relays is kept for it).
-    pub(in crate::gui) by_id: Option<String>,
+    /// The computer's ID and the relay it is saved at, for one reached by it (what it says of
+    /// its relays is kept for it).
+    pub(in crate::gui) by_id: Option<(String, String)>,
     /// This viewer's pointer is shown to others watching the same computer; theirs, as told.
     pub(in crate::gui) share_pointer: bool,
     others: Vec<(u32, String, i32, i32)>,
@@ -934,8 +935,8 @@ impl Remote {
                     ctx.request_repaint();
                 }
                 Ok(Ev::Net(ToClient::Relays(list))) => {
-                    if let Some(id) = &self.by_id {
-                        crate::computers::note_relays(id, &list);
+                    if let Some((id, relay)) = &self.by_id {
+                        crate::computers::note_relays(id, relay, &list);
                     }
                 }
                 Ok(Ev::Net(ToClient::FocusAt { x, y })) => {

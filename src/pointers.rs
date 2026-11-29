@@ -12,23 +12,38 @@ pub type Other = (u32, String, i32, i32);
 /// A place not written again for this long is a viewer gone (its session ended at once).
 const STALE: Duration = Duration::from_secs(3);
 
+/// A folder only this account (or the service) writes: the service's own under ProgramData for
+/// sessions run as SYSTEM (Windows), the person's own otherwise; never one reached through a link.
 fn dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let d = if crate::console_user::running_as_system() {
+        PathBuf::from(std::env::var_os("ProgramData")?).join("SSH Remote").join("pointers")
+    } else {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("SSH Remote").join("pointers")
+    };
     #[cfg(unix)]
-    let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
-    #[cfg(not(unix))]
-    let base = std::env::temp_dir();
-    // SAFETY: getuid cannot fail; the folder is the account's own.
-    #[cfg(unix)]
-    let d = base.join(format!("sshremote-pointers-{}", unsafe { libc::getuid() }));
-    #[cfg(not(unix))]
-    let d = base.join("sshremote-pointers");
-    std::fs::create_dir_all(&d).ok()?;
+    let d = {
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        // SAFETY: getuid cannot fail.
+        base.join(format!("sshremote-pointers-{}", unsafe { libc::getuid() }))
+    };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
-        // Someone else's folder of that name is not used.
-        if std::fs::metadata(&d).ok()?.uid() != unsafe { libc::getuid() } {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
+        // Its own, not a link to elsewhere, open to nobody else.
+        let m = std::fs::symlink_metadata(&d).ok()?;
+        if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The service's folder is made with its own access list (`access::shared_folder`); under
+        // it, and the person's own, a junction planted there is not followed.
+        let _ = std::fs::create_dir_all(&d);
+        let m = std::fs::symlink_metadata(&d).ok()?;
+        if !m.is_dir() || m.file_type().is_symlink() {
             return None;
         }
     }

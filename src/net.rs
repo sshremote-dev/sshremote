@@ -558,7 +558,12 @@ impl Read for SealedReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.at == self.plain.len() {
             let frame = match self.sealed_frame() {
-                Err(e) if matches!(self.wire, Wire::Udp(_)) && e.kind() == io::ErrorKind::TimedOut => {
+                // A straight path that went quiet (UDP, or a TCP one a router dropped): the relay
+                // alone for this computer a while, as `LOST` says.
+                Err(e) if (matches!(self.wire, Wire::Udp(_)) && e.kind() == io::ErrorKind::TimedOut)
+                    || (self.line.moved.load(Ordering::Acquire) & MOVED_IN != 0
+                        && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset)) =>
+                {
                     if let Some(p) = self.line.punch.as_ref().filter(|p| p.viewer) {
                         guard(&LOST).push((p.id.clone(), std::time::Instant::now()));
                     }
@@ -1349,13 +1354,14 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
 }
 
 /// The relay to call the computer through: its own, unless that one does not see it and one of
-/// `others` (where it said it is reachable too) does. All are asked at once, briefly: one that
-/// does not answer holds up none of the others.
+/// `others` (where it said it is reachable too) does. The others are asked only then, all at
+/// once and briefly (one that does not answer holds up none of the rest): a computer cannot make
+/// its viewers call on relays of its choosing every time.
 fn seen_at(addr: &Address, others: &[String]) -> Address {
-    if others.is_empty() || addr.for_whom.is_some() {
+    if others.is_empty() || addr.for_whom.is_some() || crate::access::online(&addr.id, &addr.relay).unwrap_or(false) {
         return addr.clone();
     }
-    let all: Vec<String> = std::iter::once(addr.relay.clone()).chain(others.iter().filter(|r| **r != addr.relay).take(7).cloned()).collect();
+    let all: Vec<String> = others.iter().filter(|r| **r != addr.relay).take(7).cloned().collect();
     let (tx, rx) = mpsc::channel();
     for (i, r) in all.iter().enumerate() {
         let (tx, id, r) = (tx.clone(), addr.id.clone(), r.clone());
@@ -1369,8 +1375,7 @@ fn seen_at(addr: &Address, others: &[String]) -> Address {
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
         let Ok((i, on)) = rx.recv_timeout(left) else { break };
         heard[i] = Some(on);
-        // Its own relay first, when it sees it; else the first of the others that does, once
-        // every one before it has said no.
+        // The first of them that sees it, once every one before it has said no.
         if let Some(i) = heard.iter().position(|h| *h != Some(false)).filter(|i| heard[*i] == Some(true)) {
             return Address { relay: all[i].clone(), ..addr.clone() };
         }

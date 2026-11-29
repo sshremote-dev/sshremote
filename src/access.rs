@@ -1129,7 +1129,8 @@ impl Welcome {
     fn still(&self, c: &Config) -> bool {
         c.enabled
             && c.id == self.id
-            && c.relay == self.relay
+            // Through the first relay or another the settings still name.
+            && (c.relay == self.relay || c.relays.contains(&self.relay))
             && comes_from(&c.from, self.from)
             // One in by a trusted device's token goes when it is no longer trusted (two-step
             // sign-in off, nothing to be trusted for, it stays).
@@ -1529,7 +1530,22 @@ pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
         let guard = guard.clone();
         thread::spawn(move || also_at(keep, guard));
     }
+    // Viewers the settings no longer let in go, whichever way they came and whatever the lines
+    // to the relays are doing (the first one may be down while others serve).
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let watching = watching.clone();
+        thread::spawn(move || {
+            while watching.load(Ordering::Relaxed) {
+                if let Some(k) = keep() {
+                    end_sessions_but(Some(&k));
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
     serve_relay(keep, &guard, None);
+    watching.store(false, Ordering::Relaxed);
     set_state(State::Off);
     // Off: nobody stays in.
     end_sessions_but(None);
@@ -1616,7 +1632,10 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
                 continue;
             }
         };
-        let answer = writeln!(s, "listen {} {}", cfg.id, cfg.token).and_then(|_| line(&mut s));
+        // Another relay holds the ID by a token of its own: what one relay is told never claims
+        // the ID at another.
+        let token = if also.is_some() { relay_token(&cfg.token, &relay) } else { cfg.token.clone() };
+        let answer = writeln!(s, "listen {} {}", cfg.id, token).and_then(|_| line(&mut s));
         let refused = match answer.as_deref() {
             Ok("ok") => None,
             // At another relay the ID is someone else's: this one is not reached there.
@@ -1733,6 +1752,16 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
         say(State::Connecting);
         sleep_while(&keep, 1);
     }
+}
+
+/// The token that holds the ID at another relay than the first: made from the ID's own token and
+/// that relay's name, so no relay learns one another takes.
+fn relay_token(token: &str, relay: &str) -> String {
+    use hmac::Mac;
+    let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(token.as_bytes()).expect("any key length");
+    m.update(b"sshremote relay token ");
+    m.update(crate::computers::relay_name(relay).as_bytes());
+    crate::sys::hex(&m.finalize().into_bytes()[..20])
 }
 
 /// The key `keys` (`RELAY HEX`, comma separated) pins for `relay`, as `relay_key` holds one.
@@ -3292,6 +3321,17 @@ pub fn cli(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Each other relay gets a token of its own for the ID, never the first relay's, the same
+    /// every time for that relay.
+    #[test]
+    fn other_relays_hold_the_id_by_tokens_of_their_own() {
+        let t = "0123456789abcdef0123456789abcdef";
+        let (a, b) = (relay_token(t, "relay.example.com:7071"), relay_token(t, "relay.example.org"));
+        assert!(a != b && a != t && b != t);
+        assert_eq!(a, relay_token(t, "relay.example.com:7071"));
+        assert!((16..=128).contains(&a.len()), "as long as a relay takes");
+    }
+
 
     #[test]
     fn the_viewers_stream_is_followed_message_by_message() {

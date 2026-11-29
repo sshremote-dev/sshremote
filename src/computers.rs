@@ -409,12 +409,17 @@ pub fn with_direct_port(a: &str) -> String {
     }
 }
 
-/// What a computer by ID said of the relays it is reachable at, kept with each saved computer of
-/// that ID (its own relay left out).
+/// What a computer by ID said of the relays it is reachable at, kept with the saved computer of
+/// that ID at the relay the session came through (an ID is another computer at another relay),
+/// that relay left out.
 #[cfg(feature = "remote")]
-pub fn note_relays(id: &str, relays: &[String]) {
+pub fn note_relays(id: &str, through: &str, relays: &[String]) {
+    let through = relay_name(through);
     for c in all().into_iter().filter(|c| c.id() == Some(id)) {
         let own = crate::net::Address::parse(&c.address).map(|a| relay_name(&a.relay)).unwrap_or_default();
+        if own != through {
+            continue;
+        }
         let others = relays.iter().map(|r| relay_name(r)).filter(|r| *r != own).collect::<Vec<_>>().join(",");
         if others != c.relays {
             update(&c.address, |k| k.relays = others);
