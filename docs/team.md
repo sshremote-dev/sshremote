@@ -178,7 +178,9 @@ Errors: HTTP 4xx/5xx with `{"error": "words"}`.
   `POST /api/app-login {"code", "verifier"}` -> `{"token", "user", "expires"}` (a code is used
   once, right or wrong, and kept 2 minutes). A sign-in link someone else made and sent gives them
   nothing: the code goes only to the computer whose browser signed in, and works only with the
-  verifier the app that started it holds.
+  verifier the app that started it holds. The app's session lasts 30 days and reaches the
+  person's own computers and books, never `/api/admin/*` (403): administrators sign in to the
+  console for that, whose session lasts 12 hours.
 - `GET /api/oidc/start?app=CHALLENGE&port=PORT` (both left out for the console) -> redirect to
   the provider (code flow with PKCE and state, with a cookie that ties it to this browser);
   `GET /api/oidc/callback?code&state` -> signs in, then on to the console with `#session=TOKEN`

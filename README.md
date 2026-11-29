@@ -370,7 +370,10 @@ clipboard (text, pictures and files: Ctrl+V on the screen pastes what is copied 
 picture copied there comes onto this clipboard), chat, sound and voice calls (WebCodecs), sharing one window or
 program, the computer menu (lock, restart, its keyboard kept out, its screen hidden), pause,
 lossless screenshots, recording, files dropped on the screen, the terminal below the screen, every
-screen of a host in a window of its own, two-step codes, and reconnecting by itself.
+screen of a host in a window of its own, two-step codes, and reconnecting by itself. Reached at
+127.0.0.1 it answers only to this computer's own names (`localhost`, `127.0.0.1`, `[::1]`), so a
+page of another site whose name was turned to point there (DNS rebinding) gets nothing; a proxy
+on the same computer passes `X-Real-IP` or `X-Forwarded-For` and checks the name itself.
 
 ### Traffic
 
