@@ -155,6 +155,12 @@ pub fn serve_team(conn: TcpStream, team: Arc<dyn TeamGate>) {
         sockets: Mutex::new(HashMap::new()),
         team: Some(team),
     });
+    // Counted as the gateway's own connections are (its pages stay open as long as a session).
+    if CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MOST_CONNECTIONS {
+        CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let _served = Served;
     let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = conn.set_nodelay(true);
     if let Err(e) = serve(conn, gate) {
@@ -225,11 +231,13 @@ fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
     let peer = conn.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut r = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
     let req = read_request(&mut r)?;
-    // Behind a proxy on this computer the browser's address comes in its header.
-    let who = if peer.is_loopback() {
-        req.headers.get("x-real-ip").and_then(|v| v.parse().ok()).unwrap_or(peer)
-    } else {
-        peer
+    // Behind a proxy on this computer the browser's address comes in its header: X-Real-IP for the
+    // gateway's own nginx, the last X-Forwarded-For (the proxy's own word, as the team server
+    // takes it) on a team's page.
+    let who = match (peer.is_loopback(), gate.team.is_some()) {
+        (true, false) => req.headers.get("x-real-ip").and_then(|v| v.parse().ok()).unwrap_or(peer),
+        (true, true) => req.headers.get("x-forwarded-for").and_then(|v| v.rsplit(',').next()).and_then(|v| v.trim().parse().ok()).unwrap_or(peer),
+        (false, _) => peer,
     };
     // Served at the root or under /web, as the proxy places it.
     let path = req.path.split('?').next().unwrap_or("/");

@@ -910,14 +910,14 @@ RENDER.groups = () => {
 function addGroup(kind) {
   const name = h("input", { type: "text", maxlength: 64, autocomplete: "off", required: true });
   const dev = kind === "dgroups";
-  const editor = dev ? policyEditor(POLICY) : null;
+  const editor = dev && myRole() === "admin" ? policyEditor(POLICY) : null;
   dialog({
     title: dev ? T("Add a device group") : T("Add a group"), wide: dev, ok: T("Add"),
     fields: [field(T("Name"), name), editor?.node],
     submit: async () => {
       const n = name.value.trim();
       if ((dev ? S.dgroups : S.groups).some(g => g.name === n)) throw new Error(T("There is a group of that name already."));
-      if (dev) { await api("POST", "api/admin/device-groups", { name: n, policy: editor.value() }); await load.dgroups(); }
+      if (dev) { await api("POST", "api/admin/device-groups", { name: n, ...(editor ? { policy: editor.value() } : {}) }); await load.dgroups(); }
       else { await api("POST", "api/admin/groups", { name: n }); await load.groups(); }
       render();
       toast(T("{} is added.", n));
@@ -949,7 +949,8 @@ RENDER.dgroups = () => {
     { key: "n", label: T("Devices"), sort: n, cell: g => String(n(g)) },
     { key: "policy", label: T("Policy"), cls: "wrap", cell: g => policyChips(g.policy) },
     ...(may("dgroups") ? [{ label: T("Actions"), cls: "acts", cell: g => [
-      iconButton("sliders", T("Edit the policy of {}", g.name), { "data-k": "edit-" + g.name, onclick: () => editPolicy(g) }),
+      // A policy is an administrator's to set (the server says so too).
+      ...(myRole() === "admin" ? [iconButton("sliders", T("Edit the policy of {}", g.name), { "data-k": "edit-" + g.name, onclick: () => editPolicy(g) })] : []),
       iconButton("trash", T("Remove {}", g.name), { class: "danger", "data-k": "rm-" + g.name, onclick: () => removeGroup(g, "dgroups") }),
     ] }] : []),
   ], S.dgroups, h("p", { text: T("No device groups yet. Without one, every computer keeps its own settings.") })));

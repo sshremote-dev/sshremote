@@ -1644,14 +1644,18 @@ fn listen(server: TcpListener, team: Arc<Team>) {
                     }
                 }
             }
-            let _served = Served(from);
-            // The web page for the team's people (`/web/`): handed to the gateway whole.
+            let served = Served(from);
+            // The web page for the team's people (`/web/`): handed to the gateway whole, which
+            // counts its own (a page's socket lasts as long as its session, and would hold one of
+            // the few connections an address gets here for the console and the apps).
             #[cfg(feature = "web")]
             if wants_web(&conn) {
+                drop(served);
                 crate::web::serve_team(conn, Arc::new(webgate::Gate(team.clone())));
                 return;
             }
             handle(&conn, &team);
+            drop(served);
         });
     }
 }
@@ -3247,6 +3251,10 @@ impl Team {
             ("PUT", "device-groups", Some(g)) => self.put_device_group(req, Some(g), &c),
             ("DELETE", "device-groups", Some(g)) => {
                 let mut s = self.store();
+                // Its access rules would go with it, and they are an administrator's.
+                if c.user.role != Role::Admin && s.rules.iter().any(|r| r.devices == format!("group:{g}")) {
+                    return Err(fail(403, "access rules name this device group: only an administrator may remove it"));
+                }
                 if s.device_groups.remove(g).is_none() {
                     return Err(fail(404, "there is no such device group"));
                 }
@@ -3691,6 +3699,12 @@ impl Team {
         }
         let was = s.device_groups.get(&name).cloned();
         let policy = if v["policy"].is_object() { Policy::from_json(&v["policy"]) } else { was.clone().unwrap_or_default() };
+        // A policy says who is asked, what is recorded and what a viewer may do: an
+        // administrator's to set (a device manager could otherwise move a computer into a group
+        // of its own that asks nobody and records nothing).
+        if c.user.role != Role::Admin && policy != was.clone().unwrap_or_default() {
+            return Err(fail(403, "only an administrator sets a device group's policy"));
+        }
         s.device_groups.insert(name.clone(), policy.clone());
         self.saved(&s)?;
         let devices = s.devices.values().filter(|d| d.group == name).count();
@@ -5046,7 +5060,13 @@ mod tests {
         assert_eq!(status(&bo, "GET", "/api/admin/devices", json!(null)), 200);
         assert_eq!(status(&bo, "PUT", "/api/admin/devices/123456789", json!({"note": "by the door", "owner": "eve"})), 200);
         assert_eq!(status(&bo, "POST", "/api/admin/device-groups", json!({"name": "lab"})), 200);
-        assert_eq!(status(&bo, "PUT", "/api/admin/device-groups/lab", json!({"policy": {"password": false}})), 200);
+        // A policy is an administrator's: who is asked, what is recorded, what viewers may do.
+        assert_eq!(status(&bo, "PUT", "/api/admin/device-groups/lab", json!({"policy": {"password": false}})), 403);
+        assert_eq!(status(&bo, "POST", "/api/admin/device-groups", json!({"name": "quiet", "policy": {"ask": false}})), 403);
+        // Nor does it remove a group the administrators' rules name.
+        assert_eq!(status(&admin, "PUT", "/api/admin/rules", json!([{"who": "user:bo", "devices": "group:office", "rights": 7, "ask": false}])), 200);
+        assert_eq!(status(&bo, "DELETE", "/api/admin/device-groups/office", json!(null)), 403);
+        assert_eq!(status(&admin, "PUT", "/api/admin/rules", json!([])), 200);
         let t = by(&bo, "POST", "/api/admin/tokens", json!({"group": "lab"})).1;
         assert!(t["install"]["sh"].as_str().is_some_and(|l| l.contains("/install.sh?token=")), "{t}");
         assert_eq!(status(&bo, "GET", "/api/admin/tokens", json!(null)), 200);
