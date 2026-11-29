@@ -275,7 +275,14 @@
   </header>
   <div class="cols">
     <div>
-      <section class="card">
+      <section class="card" id="teamcard" hidden>
+        <h2 id="teamname" data-t="Your team's computers">Your team's computers</h2>
+        <p class="sub" data-t="The computers your team lets you reach, opened here in the page with nothing to install.">The computers your team lets you reach, opened here in the page with nothing to install.</p>
+        <div class="list" id="tdevices"></div>
+        <p class="hint" id="teamhint"></p>
+        <p><a class="btn" id="teamconsole" href="../" data-t="Back to the console">Back to the console</a></p>
+      </section>
+      <section class="card" id="connectcard">
         <h2 data-t="Connect to a computer">Connect to a computer</h2>
         <p class="sub" data-t="Its terminal, screen and files, here in the page, with nothing to install.">Its terminal, screen and files, here in the page, with nothing to install.</p>
         <form id="form" autocomplete="off">
@@ -301,7 +308,7 @@
       </section>
     </div>
     <div>
-      <section class="section">
+      <section class="section" id="savedsec">
         <h3><span data-t="Computers">Computers</span> <span class="count" id="savedn"></span></h3>
         <div class="list" id="saved"></div>
       </section>

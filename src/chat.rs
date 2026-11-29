@@ -285,7 +285,12 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
     if quiet && wayland_here() {
         // A Wayland window cannot open without the keyboard: a notification says it instead, and
         // the window opens when something comes for it or the person asks for it.
-        if let Some((note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), t!("They see this screen and can use it, with this computer's ID and password.")) {
+        // How they came, as far as this computer knows it (a team's person by name).
+        let body = match &who {
+            Some((came, _)) => t!("They see this screen and can use it, {}.", crate::lang::tr_msg(came)),
+            None => t!("They see this screen and can use it, with this computer's ID and password.").to_string(),
+        };
+        if let Some((note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
             loop {
                 match acts.try_recv() {
                     Ok(note::Act::End) => {
@@ -1020,14 +1025,18 @@ impl ChatApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(RichText::new(crate::lang::tr_msg(&self.name)).strong().size(15.0));
-                    let state = if self.ended.is_some() {
-                        t!("the connection closed; this window closes shortly")
+                    let state: String = if self.ended.is_some() {
+                        t!("the connection closed; this window closes shortly").into()
                     } else if self.by_id && self.code.is_some() {
-                        t!("sees this screen and can use it: you let them in, without the password")
+                        t!("sees this screen and can use it: you let them in, without the password").into()
+                    } else if self.by_id
+                        && let Some((came, _)) = &self.who
+                    {
+                        t!("sees this screen and can use it, {}", crate::lang::tr_msg(came))
                     } else if self.by_id {
-                        t!("sees this screen and can use it, with this computer's ID and password")
+                        t!("sees this screen and can use it, with this computer's ID and password").to_string()
                     } else {
-                        t!("viewing this screen over SSH Remote")
+                        t!("viewing this screen over SSH Remote").into()
                     };
                     ui.label(RichText::new(state).small().weak());
                 });

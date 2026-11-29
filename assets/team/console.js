@@ -2,7 +2,8 @@
 // The team server's console (docs/team.md): signing in, for the console or for the app that opened
 // the page, and for administrators the team's devices, users, groups, device groups and their
 // policies, access rules, shared address books, enrollment tokens, API tokens, audit log and
-// settings; for members their computers and the address books shared with them.
+// settings; for the other roles the part of it theirs reaches (read only for an auditor); for
+// members their computers and the address books shared with them.
 
 const $ = id => document.getElementById(id);
 const base = location.pathname.replace(/[^/]*$/, "");
@@ -468,6 +469,27 @@ const S = {
   view: "", loaded: new Set(), sort: { devices: ["name", 1], users: ["name", 1], mine: ["name", 1], groups: ["name", 1], dgroups: ["name", 1], tokens: ["expires", 1], apitokens: ["name", 1], books: ["name", 1], entries: ["name", 1] },
   logo: "", focusAfter: "",
 };
+// The roles (docs/team.md, Roles), as the server checks them at every request: what each opens
+// in this console, and what of that it changes (the rest it only reads).
+const ROLES = { admin: () => T("Administrator"), devices: () => T("Device manager"), people: () => T("People manager"), auditor: () => T("Auditor") };
+// A person's role, "" for none; an older server says only whether they are an administrator.
+const roleOf = u => typeof u?.role === "string" ? (Object.hasOwn(ROLES, u.role) ? u.role : "") : u?.admin ? "admin" : "";
+const roleName = r => ROLES[r]?.() || T("Member");
+const myRole = () => roleOf(S.user);
+// The views each role opens, its own first.
+const VIEWS = {
+  admin: ["devices", "users", "groups", "dgroups", "rules", "books", "enroll", "apitokens", "audit", "settings", "account"],
+  devices: ["devices", "dgroups", "books", "enroll", "mine", "account"],
+  people: ["users", "groups", "mine", "books", "account"],
+  auditor: ["devices", "users", "groups", "dgroups", "rules", "books", "enroll", "apitokens", "audit", "settings", "mine", "account"],
+  "": ["mine", "books", "account"],
+};
+const CHANGES = { devices: ["devices", "dgroups", "enroll", "books"], people: ["users", "groups"], auditor: [], "": [] };
+const may = view => myRole() === "admin" || CHANGES[myRole()].includes(view);
+// Whether every shared address book is open to them, with whom each is shared.
+const allBooks = () => ["admin", "devices", "auditor"].includes(myRole());
+// Whether they change this person's account: a people manager only that of someone with no role.
+const mayEdit = u => may("users") && (myRole() === "admin" || !roleOf(u));
 const teamUrl = () => String(S.team?.url || location.origin + base).replace(/\/+$/, "");
 const online = d => typeof d.online === "boolean" ? d.online : nowSecs() - seen(d) < 180;
 const seen = d => +(d.seen ?? d.last_seen ?? 0) || 0;
@@ -488,18 +510,19 @@ const load = {
   mybackup: async () => { S.mybackup = await api("GET", "api/me/backup-codes"); },
   settings: async () => { S.settings = await api("GET", "api/admin/settings"); },
   mine: async () => { S.mine = listOf(await api("GET", "api/devices"), "devices"); },
-  // An administrator's are all the team's (the one open with its entries), with the users and
-  // groups to share them with; a member's are those shared with them, each with its entries.
+  // An administrator's (a device manager's, an auditor's) are all the team's (the one open with its
+  // entries), with the users and groups to share them with; a member's are those shared with them,
+  // each with its entries.
   books: async () => {
     const want = S.book;
-    if (S.user.admin) {
+    if (allBooks()) {
       const [list, open] = await Promise.all([
         api("GET", "api/admin/books"),
         want ? api("GET", "api/admin/books/" + enc(want)).catch(e => { if (e.status === 404) return null; throw e; }) : null,
         load.users(), load.groups(),
       ]);
       S.books = listOf(list, "books");
-      S.bookOpen = open?.book ? { ...open.book, role: "edit" } : null;
+      S.bookOpen = open?.book ? { ...open.book, role: may("books") ? "edit" : "view" } : null;
     } else {
       S.books = listOf(await api("GET", "api/books"), "books");
       S.bookOpen = S.books.find(b => b.id === want) || null;
@@ -651,6 +674,7 @@ RENDER.devices = () => {
   const owners = [...new Set([...S.users.map(u => u.name), ...S.devices.map(d => d.owner).filter(Boolean)])].sort((a, b) => cmp(userName(a), userName(b)));
   o.replaceChildren(...[["*", T("Any owner")], ["", T("No owner")], ...owners.map(n => [n, userName(n)])].map(([v, t]) => h("option", { value: v, text: t })));
   o.value = [...o.options].some(x => x.value === wasOwner) ? wasOwner : "*";
+  $("daddlink").hidden = !may("enroll");
   if (!S.loaded.has("devices")) { $("devices").replaceChildren(loading()); return; }
   const q = norm($("dsearch").value), g = f.value, own = o.value;
   const rows = S.devices.filter(d => (g === "*" || (d.group || "") === g) && (own === "*" || (d.owner || "") === own)
@@ -666,14 +690,14 @@ RENDER.devices = () => {
     { key: "os", label: T("System"), sort: d => d.os || "", cell: d => d.os || dash() },
     { key: "version", label: T("Version"), sort: d => d.version || "", cell: d => d.version ? h("span", { class: "mono", text: d.version }) : dash() },
     { key: "seen", label: T("Last seen"), cls: "nowrap", sort: d => seen(d), cell: d => h("span", { title: when(seen(d)), text: online(d) ? T("Online") : ago(seen(d)) }) },
-    { label: T("Actions"), cls: "acts", cell: d => [
+    ...(may("devices") ? [{ label: T("Actions"), cls: "acts", cell: d => [
       iconButton("rename", T("Edit {}", d.name || spaced(d.id)), { "data-k": "edit-" + d.id, onclick: () => editDevice(d) }),
       iconButton("power", T("End the sessions on {}", d.name || spaced(d.id)), { "data-k": "end-" + d.id, onclick: () => endSessions(d) }),
       iconButton("trash", T("Remove {}", d.name || spaced(d.id)), { class: "danger", "data-k": "rm-" + d.id, onclick: () => removeDevice(d) }),
-    ] },
+    ] }] : []),
   ], rows, S.devices.length ? h("p", { text: T("Nothing matches.") }) : [
     h("p", { text: T("No computer has joined the team yet. Make a token, then run its installer line on each computer.") }),
-    h("a", { class: "btn primary", href: "#enroll", text: T("Make a token") }),
+    may("enroll") ? h("a", { class: "btn primary", href: "#enroll", text: T("Make a token") }) : null,
   ]));
 };
 function groupSelect(value) {
@@ -720,6 +744,7 @@ function removeDevice(d) {
 }
 
 RENDER.users = () => {
+  $("adduser").hidden = !may("users");
   if (!S.loaded.has("users")) { $("users").replaceChildren(loading()); return; }
   const q = norm($("usearch").value);
   const rows = S.users.filter(u => !q || [u.name, u.display, u.email, ...(u.groups || [])].some(x => norm(x).includes(q)));
@@ -728,19 +753,20 @@ RENDER.users = () => {
     { key: "name", label: T("Name"), cls: "main", sort: u => u.display || u.name, cell: u => h("div", { class: "who" }, h("b", { text: u.display || u.name }), u.display && u.display !== u.name ? h("small", { text: u.name }) : null) },
     { key: "email", label: T("Email"), sort: u => u.email || "", cell: u => u.email || dash() },
     { key: "groups", label: T("Groups"), cls: "wrap", cell: u => (u.groups || []).length ? h("div", { class: "chips" }, u.groups.map(g => h("span", { class: "badge", text: g }))) : dash() },
-    { key: "state", label: T("Account"), sort: u => (u.admin ? 0 : 2) + (u.disabled ? 1 : 0), cell: u => h("div", { class: "chips" },
+    { key: "state", label: T("Account"), sort: u => (roleOf(u) ? 0 : 2) + (u.disabled ? 1 : 0), cell: u => h("div", { class: "chips" },
       u.name === S.user.name ? h("span", { class: "badge blue", text: T("You") }) : null,
-      u.admin ? h("span", { class: "badge blue", text: T("Administrator") }) : null,
+      roleOf(u) ? h("span", { class: "badge blue", text: roleName(roleOf(u)) }) : null,
       u.disabled ? h("span", { class: "badge bad", text: T("Disabled") }) : null,
       u.totp ? h("span", { class: "badge good", text: T("Two-step sign-in") }) : null,
       u.totp && typeof u.backup_codes === "number" ? h("span", { class: "badge" + (u.backup_codes <= 2 ? " warn" : ""), text: T("{} backup codes left", u.backup_codes) }) : null,
-      !u.admin && !u.disabled && !u.totp && u.name !== S.user.name ? dash() : null) },
-    { label: T("Actions"), cls: "acts", cell: u => [
+      !roleOf(u) && !u.disabled && !u.totp && u.name !== S.user.name ? dash() : null) },
+    // A people manager's are those with no role: the others' accounts are an administrator's to change.
+    ...(may("users") ? [{ label: T("Actions"), cls: "acts", cell: u => mayEdit(u) ? [
       iconButton("rename", T("Edit {}", u.display || u.name), { "data-k": "edit-" + u.name, onclick: () => editUser(u) }),
       u.totp ? iconButton("refresh", T("Make new backup codes for {}", u.display || u.name), { "data-k": "codes-" + u.name, onclick: () => newCodesFor(u) }) : null,
       S.options.mail && u.email ? iconButton("mail", T("Invite {} by email", u.display || u.name), { "data-k": "invite-" + u.name, onclick: () => invite(u) }) : null,
       iconButton("trash", T("Remove {}", u.display || u.name), { class: "danger", "data-k": "rm-" + u.name, disabled: u.name === S.user.name, onclick: () => removeUser(u) }),
-    ] },
+    ] : [] }] : []),
   ], rows, S.users.length ? h("p", { text: T("Nothing matches.") }) : h("p", { text: T("No users yet.") })));
 };
 // A password to give someone: 16 letters and digits, none that look alike.
@@ -750,7 +776,7 @@ function makePassword() {
 }
 function editUser(u) {
   const adding = !u;
-  u = u || { name: "", display: "", email: "", admin: false, groups: [], disabled: false, totp: false };
+  u = u || { name: "", display: "", email: "", role: "", groups: [], disabled: false, totp: false };
   const self = !adding && u.name === S.user.name;
   const name = h("input", { type: "text", maxlength: 64, autocomplete: "off", autocapitalize: "off", spellcheck: "false", required: true });
   name.value = u.name;
@@ -772,20 +798,32 @@ function editUser(u) {
   const groupBoxes = names.map(n => ({ n, ...checkbox(n, (u.groups || []).includes(n)) }));
   const groups = h("fieldset", null, h("legend", { text: T("Groups") }),
     groupBoxes.length ? groupBoxes.map(b => b.node) : h("p", { class: "hint", text: T("No user groups yet: make them under Groups.") }));
-  const admin = checkbox(T("Administrator"), u.admin, self ? T("You cannot take this from yourself.") : T("Manages the team in this console."), { disabled: self });
+  // Only an administrator gives a role: a people manager's people hold none.
+  const roles = myRole() === "admin";
+  const ROLE_HINTS = {
+    admin: () => T("All of this console: the people, the computers, the settings and the API tokens."),
+    devices: () => T("The computers, device groups and their policies, enrollment and the shared address books; nothing about people, settings or API tokens."),
+    people: () => T("Users and groups: adds, renames, disables and removes people with no role, invites them, gives them new passwords and two-step sign-in. Never a role."),
+    auditor: () => T("Sees every page and the audit log, and changes nothing."),
+    "": () => T("Signs in for the computers the access rules give them and the address books shared with them."),
+  };
+  const role = select([["admin", T("Administrator")], ["devices", T("Device manager")], ["people", T("People manager")], ["auditor", T("Auditor")], ["", T("None")]], roleOf(u), { disabled: self });
+  const roleField = roles ? field(T("Role in this console"), role, self ? T("You cannot take this from yourself.") : ROLE_HINTS[role.value]()) : null;
+  if (roleField && !self) role.onchange = () => { roleField.querySelector(".hint").textContent = ROLE_HINTS[role.value](); };
   const disabled = checkbox(T("Disabled"), u.disabled, T("Cannot sign in until this is turned off."), { disabled: self });
   const reset = !adding && u.totp ? checkbox(T("Reset the two-step sign-in"), false, T("For a lost or new phone: the password alone signs in again.")) : null;
-  const clear = !adding && !self && u.password ? checkbox(T("No password"), false, T("Signs in with single sign-on or the directory only. Single sign-on takes over an account with its email only when it has no password, no two-step sign-in and is no administrator.")) : null;
+  const clear = !adding && !self && u.password ? checkbox(T("No password"), false, T("Signs in with single sign-on or the directory only. Single sign-on takes over an account with its email only when it has no password, no two-step sign-in and no role.")) : null;
   const give = u.totp ? null : checkbox(T("Two-step sign-in"), false, T("A code from an authenticator app with the password. Its key is shown once, after saving, to set up in the app."));
   dialog({
     title: adding ? T("Add a user") : T("Edit {}", u.display || u.name), wide: true, ok: adding ? T("Add") : T("Save"),
     fields: [
       h("div", { class: "grid2" }, field(T("Name"), name, adding ? T("What they type to sign in.") : ""), field(T("Display name"), display), field(T("Email"), email, "", "full")),
-      pwField, groups, admin.node, disabled.node, reset?.node, give?.node, clear?.node,
+      pwField, groups, roleField, disabled.node, reset?.node, give?.node, clear?.node,
     ],
     submit: async () => {
-      const body = { name: name.value.trim(), display: display.value.trim(), email: email.value.trim(), admin: admin.input.checked,
+      const body = { name: name.value.trim(), display: display.value.trim(), email: email.value.trim(),
         groups: groupBoxes.filter(b => b.input.checked).map(b => b.n), disabled: disabled.input.checked };
+      if (roles) body.role = role.value;
       if (pw.value) body.password = pw.value;
       else if (clear?.input.checked) body.password_clear = true;
       if (reset?.input.checked) body.totp_reset = true;
@@ -856,14 +894,17 @@ function removeUser(u) {
 }
 
 RENDER.groups = () => {
+  $("addgroup").hidden = !may("groups");
   if (!S.loaded.has("groups")) { $("groups").replaceChildren(loading()); return; }
   const members = g => Array.isArray(g.users) ? g.users.map(n => S.users.find(u => u.name === n) || { name: n }) : S.users.filter(u => (u.groups || []).includes(g.name));
+  // Removed, it leaves its people: for a people manager only when none of them holds a role.
+  const removable = g => myRole() === "admin" || !members(g).some(roleOf);
   count("gcount", S.groups.length, S.groups.length);
   $("groups").replaceChildren(table("groups", [
     { key: "name", label: T("Name"), cls: "main", sort: g => g.name, cell: g => h("b", { text: g.name }) },
     { key: "n", label: T("People"), sort: g => members(g).length, cell: g => String(members(g).length) },
     { key: "who", label: T("Members"), cls: "wrap", cell: g => members(g).length ? h("div", { class: "chips" }, members(g).slice(0, 12).map(u => h("span", { class: "badge", text: u.display || u.name })), members(g).length > 12 ? h("span", { class: "faint", text: T("and {} more", members(g).length - 12) }) : null) : dash() },
-    { label: T("Actions"), cls: "acts", cell: g => iconButton("trash", T("Remove {}", g.name), { class: "danger", "data-k": "rm-" + g.name, onclick: () => removeGroup(g, "groups") }) },
+    ...(may("groups") ? [{ label: T("Actions"), cls: "acts", cell: g => removable(g) ? iconButton("trash", T("Remove {}", g.name), { class: "danger", "data-k": "rm-" + g.name, onclick: () => removeGroup(g, "groups") }) : null }] : []),
   ], S.groups, h("p", { text: T("No user groups yet.") })));
 };
 function addGroup(kind) {
@@ -899,6 +940,7 @@ function removeGroup(g, kind) {
 }
 
 RENDER.dgroups = () => {
+  $("adddgroup").hidden = !may("dgroups");
   if (!S.loaded.has("dgroups")) { $("dgroups").replaceChildren(loading()); return; }
   const n = g => typeof g.devices === "number" ? g.devices : S.devices.filter(d => d.group === g.name).length;
   count("dgcount", S.dgroups.length, S.dgroups.length);
@@ -906,10 +948,10 @@ RENDER.dgroups = () => {
     { key: "name", label: T("Name"), cls: "main", sort: g => g.name, cell: g => h("b", { text: g.name }) },
     { key: "n", label: T("Devices"), sort: n, cell: g => String(n(g)) },
     { key: "policy", label: T("Policy"), cls: "wrap", cell: g => policyChips(g.policy) },
-    { label: T("Actions"), cls: "acts", cell: g => [
+    ...(may("dgroups") ? [{ label: T("Actions"), cls: "acts", cell: g => [
       iconButton("sliders", T("Edit the policy of {}", g.name), { "data-k": "edit-" + g.name, onclick: () => editPolicy(g) }),
       iconButton("trash", T("Remove {}", g.name), { class: "danger", "data-k": "rm-" + g.name, onclick: () => removeGroup(g, "dgroups") }),
-    ] },
+    ] }] : []),
   ], S.dgroups, h("p", { text: T("No device groups yet. Without one, every computer keeps its own settings.") })));
 };
 function editPolicy(g) {
@@ -936,14 +978,17 @@ function rulesState() {
   $("rstate").textContent = dirty ? T("Not saved yet") : "";
 }
 RENDER.rules = () => {
-  const ol = $("rules");
+  const ol = $("rules"), ro = !may("rules");
+  $("addrule").hidden = ro;
+  $("rsave").closest(".savebar").hidden = ro;
   rulesState();
   if (!S.loaded.has("rules")) { ol.replaceChildren(h("li", null, loading())); return; }
   count("rcount", S.rules.length, S.rules.length);
-  if (!S.rules.length) { ol.replaceChildren(h("li", { class: "empty" }, h("p", { text: T("No rules yet: add one to let people reach the team's computers.") }))); return; }
-  ol.replaceChildren(...S.rules.map(ruleRow));
+  if (!S.rules.length) { ol.replaceChildren(h("li", { class: "empty" }, h("p", { text: ro ? T("No rules yet.") : T("No rules yet: add one to let people reach the team's computers.") }))); return; }
+  ol.replaceChildren(...S.rules.map((r, i) => ruleRow(r, i, ro)));
 };
-function ruleRow(r, i) {
+// One rule, its fields to change, or (`ro`) only shown.
+function ruleRow(r, i, ro) {
   const users = S.users.map(u => ["user:" + u.name, u.display && u.display !== u.name ? u.display + " (" + u.name + ")" : u.name]);
   const groups = S.groups.map(g => ["group:" + g.name, g.name]);
   const whoOpts = [["all", T("Everyone in the team")], { group: T("Groups"), items: groups }, { group: T("Users"), items: users }];
@@ -952,17 +997,17 @@ function ruleRow(r, i) {
   const devs = S.devices.map(d => ["device:" + d.id, (d.name || spaced(d.id)) + " \u00b7 " + spaced(d.id)]);
   const devOpts = [["all", T("All devices")], { group: T("Device groups"), items: dgs }, { group: T("Devices"), items: devs }];
   if (r.devices !== "all" && ![...dgs, ...devs].some(o => o[0] === r.devices)) devOpts.push([r.devices, T("{} (not found)", r.devices.replace(/^\w+:/, ""))]);
-  const who = select(whoOpts.filter(o => !o.group || o.items.length), r.who, { "data-k": "who-" + i });
+  const who = select(whoOpts.filter(o => !o.group || o.items.length), r.who, { "data-k": "who-" + i, disabled: ro });
   who.onchange = () => { r.who = who.value; rulesState(); };
-  const where = select(devOpts.filter(o => !o.group || o.items.length), r.devices, { "data-k": "where-" + i });
+  const where = select(devOpts.filter(o => !o.group || o.items.length), r.devices, { "data-k": "where-" + i, disabled: ro });
   where.onchange = () => { r.devices = where.value; rulesState(); };
   const chips = RIGHTS.map(([bit, long, short]) => {
-    const input = h("input", { type: "checkbox", "data-k": "right-" + i + "-" + bit });
+    const input = h("input", { type: "checkbox", "data-k": "right-" + i + "-" + bit, disabled: ro });
     input.checked = !!(r.rights & bit);
     input.onchange = () => { r.rights ^= bit; rulesState(); };
     return h("label", { class: "chip", title: long() }, input, h("span", { text: short() }));
   });
-  const ask = checkbox(T("Ask the person at the screen first"), r.ask, "", { "data-k": "ask-" + i });
+  const ask = checkbox(T("Ask the person at the screen first"), r.ask, "", { "data-k": "ask-" + i, disabled: ro });
   ask.input.onchange = () => { r.ask = ask.input.checked; rulesState(); };
   const move = (by, k) => {
     const [x] = S.rules.splice(i, 1);
@@ -977,7 +1022,7 @@ function ruleRow(r, i) {
       h("div", { class: "what" }, field(T("Who"), who), field(T("Which computers"), where)),
       h("div", { class: "rights", role: "group", "aria-label": T("What they may do") }, chips),
       ask.node),
-    h("div", { class: "racts" },
+    ro ? null : h("div", { class: "racts" },
       iconButton("up", T("Move up"), { "data-k": "up-" + i, disabled: i === 0, onclick: () => move(-1, i === 1 ? "down" : "up") }),
       iconButton("down", T("Move down"), { "data-k": "down-" + i, disabled: last, onclick: () => move(1, i + 1 === S.rules.length - 1 ? "up" : "down") }),
       iconButton("trash", T("Remove the rule"), { class: "danger", onclick: () => { S.rules.splice(i, 1); S.focusAfter = S.rules.length ? "who-" + Math.min(i, S.rules.length - 1) : "addrule"; render(); } })));
@@ -999,10 +1044,11 @@ $("rsave").onclick = async () => {
   } catch (e) { $("rerror").textContent = e.message; }
   render();
 };
-addEventListener("beforeunload", e => { if (S.user?.admin && rulesChanged()) e.preventDefault(); });
+addEventListener("beforeunload", e => { if (S.user && may("rules") && rulesChanged()) e.preventDefault(); });
 
 // Enrollment tokens.
 RENDER.enroll = () => {
+  $("addtoken").hidden = !may("enroll");
   if (!S.loaded.has("enroll")) { $("tokens").replaceChildren(loading()); return; }
   count("tcount", S.tokens.length, S.tokens.length);
   const expired = t => t.expires && t.expires < nowSecs();
@@ -1012,7 +1058,7 @@ RENDER.enroll = () => {
     { key: "expires", label: T("Expires"), cls: "nowrap", sort: t => t.expires || Infinity, cell: t => h("span", { class: "row" }, h("span", { text: t.expires ? when(t.expires) : T("Never") }), expired(t) ? h("span", { class: "badge bad", text: T("Expired") }) : null) },
     { key: "uses", label: T("Used"), sort: t => t.used ?? 0, cell: t => h("span", { class: "row" }, h("span", { text: t.uses > 0 ? T("{} of {}", t.used ?? 0, t.uses) : T("{}, no limit", t.used ?? 0) }), usedUp(t) ? h("span", { class: "badge", text: T("Used up") }) : null) },
     { key: "made", label: T("Made"), cls: "nowrap", sort: t => t.created || t.made || 0, cell: t => t.created || t.made ? when(t.created || t.made) : dash() },
-    { label: T("Actions"), cls: "acts", cell: t => iconButton("trash", T("Revoke"), { class: "danger", "data-k": "rm-" + t.id, onclick: () => revokeToken(t) }) },
+    ...(may("enroll") ? [{ label: T("Actions"), cls: "acts", cell: t => iconButton("trash", T("Revoke"), { class: "danger", "data-k": "rm-" + t.id, onclick: () => revokeToken(t) }) }] : []),
   ], S.tokens, h("p", { text: T("No tokens. Make one to add computers to the team.") })));
 };
 function newToken() {
@@ -1068,6 +1114,7 @@ $("addtoken").onclick = newToken;
 // API tokens, for scripts: made, listed and revoked here, by an administrator signed in.
 const SCOPES = { read: () => T("Read only"), devices: () => T("Devices"), admin: () => T("Administration") };
 RENDER.apitokens = () => {
+  $("addapitoken").hidden = !may("apitokens");
   if (!S.loaded.has("apitokens")) { $("apitokens").replaceChildren(loading()); return; }
   count("atcount", S.apitokens.length, S.apitokens.length);
   const expired = t => t.expires && t.expires < nowSecs();
@@ -1077,7 +1124,7 @@ RENDER.apitokens = () => {
     { key: "made", label: T("Made"), cls: "nowrap", sort: t => t.created || 0, cell: t => h("div", { class: "who" }, h("span", { text: t.created ? when(t.created) : "" }), t.by ? h("small", { text: T("by {}", userName(t.by)) }) : null) },
     { key: "used", label: T("Last used"), cls: "nowrap", sort: t => t.used || 0, cell: t => t.used ? h("span", { title: when(t.used), text: ago(t.used) }) : h("span", { class: "faint", text: T("Never") }) },
     { key: "expires", label: T("Expires"), cls: "nowrap", sort: t => t.expires || Infinity, cell: t => h("span", { class: "row" }, h("span", { text: t.expires ? when(t.expires) : T("Never") }), expired(t) ? h("span", { class: "badge bad", text: T("Expired") }) : null) },
-    { label: T("Actions"), cls: "acts", cell: t => iconButton("trash", T("Revoke {}", t.name), { class: "danger", "data-k": "rm-" + t.id, onclick: () => revokeApiToken(t) }) },
+    ...(may("apitokens") ? [{ label: T("Actions"), cls: "acts", cell: t => iconButton("trash", T("Revoke {}", t.name), { class: "danger", "data-k": "rm-" + t.id, onclick: () => revokeApiToken(t) }) }] : []),
   ], S.apitokens, h("p", { text: T("No API tokens. Make one for a script that manages the team.") })));
 };
 function newApiToken() {
@@ -1119,7 +1166,7 @@ $("addapitoken").onclick = newApiToken;
 
 // Shared address books: the list (#books), or one book's computers (#books/ID). An administrator
 // makes, shares and removes them; whoever a book lets edit changes its computers.
-const canEdit = b => !!b && (S.user?.admin || b.role === "edit");
+const canEdit = b => !!b && (may("books") || b.role === "edit");
 // A member as the console shows it: a user by their display name, a group as one.
 const memberName = who => who.startsWith("group:") ? T("Group {}", who.slice(6)) : userName(who.replace(/^user:/, ""));
 function memberChips(b) {
@@ -1131,7 +1178,8 @@ function memberChips(b) {
 }
 const firstLine = s => String(s || "").split("\n")[0];
 RENDER.books = () => {
-  const admin = !!S.user?.admin, open = S.book;
+  // `all`: every book, with whom each is shared; `admin`: they make, share and remove books too.
+  const all = allBooks(), admin = all && may("books"), open = S.book;
   $("bback").hidden = !open;
   $("addbook").hidden = !admin || !!open;
   $("editbook").hidden = !admin || !open;
@@ -1141,7 +1189,8 @@ RENDER.books = () => {
   $("btitle").textContent = open ? (b?.name || T("Address book")) : T("Shared address books");
   $("bsub").textContent = open ? (b?.description || "")
     : admin ? T("Lists of computers you share with groups and people: they see them in the SSH Remote app, signed in to the team, and those who may edit a list change it here. No password is kept in them.")
-      : T("The lists of computers the team shares with you. They are in the SSH Remote app too, signed in to the team (Settings, Team).");
+      : all ? T("The lists of computers the team shares with groups and people, and whom each is shared with.")
+        : T("The lists of computers the team shares with you. They are in the SSH Remote app too, signed in to the team (Settings, Team).");
   $("bsearch").placeholder = open ? T("Name, address, tag or note") : T("Name or description");
   $("bsearch").setAttribute("aria-label", open ? T("Search the computers") : T("Search the address books"));
   if (!ready) { $("bcount").textContent = ""; $("books").replaceChildren(loading()); return; }
@@ -1172,7 +1221,7 @@ RENDER.books = () => {
   const cols = [
     { key: "name", label: T("Name"), cls: "main", sort: x => x.name, cell: x => h("div", { class: "who" }, h("a", { class: "blink", href: "#books/" + enc(x.id), "data-k": "open-" + x.id }, h("b", { text: x.name, dir: "auto" })),
       x.description ? h("small", { class: "note1 flush", text: firstLine(x.description), title: x.description, dir: "auto" }) : null) },
-    admin ? { key: "members", label: T("Shared with"), cls: "wrap", cell: memberChips }
+    all ? { key: "members", label: T("Shared with"), cls: "wrap", cell: memberChips }
       : { key: "role", label: T("You may"), sort: x => x.role === "edit" ? 0 : 1, cell: x => x.role === "edit" ? h("span", { class: "badge blue", text: T("Change its computers") }) : T("See and open its computers") },
     { key: "count", label: T("Computers"), sort: size, cell: x => String(size(x)) },
     { label: T("Actions"), cls: "acts", cell: x => [
@@ -1183,7 +1232,7 @@ RENDER.books = () => {
   ];
   $("books").replaceChildren(table("books", cols, rows, S.books.length ? h("p", { text: T("Nothing matches.") })
     : admin ? [h("p", { text: T("No shared address books yet. Make one, put computers in it and share it with groups or people.") }), textButton("plus", T("Make an address book"), { class: "primary", onclick: () => editBook(null) })]
-      : h("p", { text: T("No address book is shared with you yet.") })));
+      : h("p", { text: all ? T("No shared address books yet.") : T("No address book is shared with you yet.") })));
 };
 // After a change: the books fetched again, the view drawn, a word said.
 async function booksChanged(words) {
@@ -1423,6 +1472,10 @@ function settingsLabels() {
   // A test goes through the settings as saved: none to test before they are.
   $("smailtest").disabled = !S.settings?.smtp;
   $("sredirect").textContent = S.settings?.redirect_uri || teamUrl() + "/api/oidc/callback";
+  // Only an administrator changes them (or sends a test email); an auditor reads them.
+  const ro = !may("settings");
+  for (const e of $("settingsform").elements) if (![$("sredirectcopy"), $("smailtest"), $("slogorm")].includes(e)) e.disabled = ro;
+  $("slogopick").parentElement.hidden = $("smailto").closest(".fld").hidden = $("ssave").closest(".savebar").hidden = ro;
 }
 RENDER.settings = () => {
   if (!S.loaded.has("settings")) { $("settingsform").hidden = true; return; }
@@ -1506,7 +1559,7 @@ RENDER.account = () => {
       fact(T("Name"), u.name),
       fact(T("Display name"), u.display),
       fact(T("Email"), u.email),
-      fact(T("Role"), u.admin ? T("Administrator") : T("Member")),
+      fact(T("Role"), roleName(myRole())),
       fact(T("Groups"), (u.groups || []).length ? h("div", { class: "chips" }, u.groups.map(g => h("span", { class: "badge", text: g }))) : null),
       fact(T("Two-step sign-in"), u.totp ? T("On") : T("Off")),
       u.totp ? fact(T("Backup codes"), h("div", { class: "row" },
@@ -1550,13 +1603,13 @@ function renderMe() {
   const u = S.user;
   if (!u) return;
   $("mename").textContent = u.display || u.name;
-  $("merole").textContent = u.admin ? T("Administrator") : T("Member");
+  $("merole").textContent = roleName(myRole());
   $("meinitial").textContent = (u.display || u.name || "?").trim().charAt(0).toUpperCase();
-  for (const e of document.querySelectorAll(".adminonly")) e.hidden = !u.admin;
-  for (const e of document.querySelectorAll(".useronly")) e.hidden = !!u.admin;
+  // The browser page is everyone's who is signed in: their computers, as the rules give them.
+  for (const a of document.querySelectorAll("#nav a")) a.hidden = !!a.dataset.view && !VIEWS[myRole()].includes(a.dataset.view);
 }
-const NAV_ICONS = { mine: "monitor", devices: "monitor", users: "user", groups: "users", dgroups: "layers", rules: "shield", books: "book", enroll: "key", apitokens: "code", audit: "list", settings: "sliders" };
-for (const a of document.querySelectorAll("#nav a")) a.prepend(icon(NAV_ICONS[a.dataset.view]));
+const NAV_ICONS = { web: "globe", mine: "monitor", devices: "monitor", users: "user", groups: "users", dgroups: "layers", rules: "shield", books: "book", enroll: "key", apitokens: "code", audit: "list", settings: "sliders" };
+for (const a of document.querySelectorAll("#nav a")) a.prepend(icon(NAV_ICONS[a.dataset.view || "web"]));
 $("signout").prepend(icon("logout"));
 $("adduser").prepend(icon("plus"));
 $("addgroup").prepend(icon("plus"));
@@ -1601,7 +1654,6 @@ function render() {
     if (e && !e.disabled && e !== document.activeElement) e.focus();
   }
 }
-const VIEWS = { admin: ["devices", "users", "groups", "dgroups", "rules", "books", "enroll", "apitokens", "audit", "settings", "account"], user: ["mine", "books", "account"] };
 let viewAsked = 0;
 // `arg`: the address book open in the books' view (#books/ID).
 async function show(view, byHand, arg) {
@@ -1639,7 +1691,7 @@ async function show(view, byHand, arg) {
 }
 function route(byHand) {
   if (!S.user) return;
-  const views = S.user.admin ? VIEWS.admin : VIEWS.user;
+  const views = VIEWS[myRole()];
   const [want, arg] = location.hash.slice(1).split("/");
   if (views.includes(want)) show(want, byHand, arg);
   else show(views[0], byHand);
@@ -1695,6 +1747,8 @@ function showSignin(note) {
   S.loaded.clear();
   S.view = "";
   closeDialogs();
+  // What was said to the one before is not for whoever signs in next.
+  $("toasts").replaceChildren();
   $("boot").hidden = $("app").hidden = true;
   $("signin").hidden = false;
   $("signform").hidden = false;

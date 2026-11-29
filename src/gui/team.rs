@@ -541,7 +541,9 @@ fn person_card(ui: &mut egui::Ui, s: &mut Shared, p: &mut Page) {
                 s.person_said = None;
                 s.person = Some(Job::start(&ctx, Doing::SignOut, |_| client::sign_out().map(|()| t!("Signed out of the team.").to_string())));
             }
-            if person.user["admin"].as_bool() == Some(true) && ui.add(kit::ghost(format!("{}  {}", ic::ARROW_SQUARE_OUT, t!("Open the console")))).on_hover_text(person.url.clone()).clicked() {
+            // An administrator, or anyone with a role in its administration (the console says what).
+            let manages = person.user["admin"].as_bool() == Some(true) || person.user["role"].as_str().is_some_and(|r| !r.is_empty());
+            if manages && ui.add(kit::ghost(format!("{}  {}", ic::ARROW_SQUARE_OUT, t!("Open the console")))).on_hover_text(person.url.clone()).clicked() {
                 crate::team::open_url(&person.url);
             }
         });

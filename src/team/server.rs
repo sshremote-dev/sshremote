@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "web")]
+mod webgate;
+
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -144,12 +147,81 @@ fn url_ok(u: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // What the server keeps.
 
+/// What someone may do in the console and the administration (docs/team.md, Roles): all of it,
+/// the computers, the people who hold no role, or read it all; a member, none of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Role {
+    #[default]
+    Member,
+    Admin,
+    Devices,
+    People,
+    Auditor,
+}
+
+impl Role {
+    /// As the API and the record say it; "" for a member.
+    fn word(self) -> &'static str {
+        match self {
+            Role::Member => "",
+            Role::Admin => "admin",
+            Role::Devices => "devices",
+            Role::People => "people",
+            Role::Auditor => "auditor",
+        }
+    }
+
+    fn from_word(w: &str) -> Option<Role> {
+        Some(match w {
+            "" | "none" => Role::Member,
+            "admin" => Role::Admin,
+            "devices" => Role::Devices,
+            "people" => Role::People,
+            "auditor" => Role::Auditor,
+            _ => return None,
+        })
+    }
+
+    /// Whether it lets one ask `method` of the administration's part `what` (`users`, `devices`,
+    /// ...); what a people manager may do to whom is checked again where it is done.
+    fn may(self, method: &str, what: &str) -> bool {
+        match self {
+            Role::Admin => true,
+            Role::Auditor => method == "GET",
+            // People's names, to give a computer an owner and share a book with them.
+            Role::Devices => matches!(what, "devices" | "device-groups" | "tokens" | "books") || (method == "GET" && matches!(what, "users" | "groups")),
+            Role::People => matches!(what, "users" | "groups" | "invite"),
+            Role::Member => false,
+        }
+    }
+
+    /// Whether it reads the people's accounts whole; a device manager has their names alone.
+    fn reads_people(self) -> bool {
+        matches!(self, Role::Admin | Role::People | Role::Auditor)
+    }
+
+    /// Whether it changes every shared address book, not only those that let its holder edit.
+    fn edits_books(self) -> bool {
+        matches!(self, Role::Admin | Role::Devices)
+    }
+
+    /// Why it does not let one do what was asked.
+    fn refused(self) -> &'static str {
+        match self {
+            Role::Auditor => n!("an auditor sees all of the team's administration but changes nothing"),
+            Role::Devices => n!("a device manager manages the team's computers, device groups, enrollment and shared address books, not this"),
+            Role::People => n!("a people manager manages the users and groups of the team, not this"),
+            _ => n!("only the team's administrators may do this"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct User {
     name: String,
     display: String,
     email: String,
-    admin: bool,
+    role: Role,
     groups: Vec<String>,
     /// A PBKDF2 hash, or empty: signs in through LDAP or single sign-on only.
     password: String,
@@ -166,8 +238,10 @@ struct User {
 }
 
 impl User {
+    /// With `admin` beside the role, so an older server still knows its administrators (and
+    /// takes the other role holders for members).
     fn stored(&self) -> Value {
-        json!({"name": self.name, "display": self.display, "email": self.email, "admin": self.admin, "groups": self.groups,
+        json!({"name": self.name, "display": self.display, "email": self.email, "admin": self.admin(), "role": self.role.word(), "groups": self.groups,
             "password": self.password, "totp": self.totp, "disabled": self.disabled, "oidc": self.oidc, "salt": self.salt, "backup": self.backup})
     }
 
@@ -176,7 +250,8 @@ impl User {
             name: v["name"].as_str()?.to_string(),
             display: st(v, "display"),
             email: st(v, "email"),
-            admin: v["admin"].as_bool().unwrap_or(false),
+            // An older record's administrator, or one an older server kept as one.
+            role: if v["admin"].as_bool() == Some(true) { Role::Admin } else { v["role"].as_str().and_then(Role::from_word).unwrap_or_default() },
             groups: strings(&v["groups"]),
             password: st(v, "password"),
             totp: st(v, "totp"),
@@ -189,7 +264,11 @@ impl User {
 
     /// USER of docs/team.md.
     fn public(&self) -> Value {
-        json!({"name": self.name, "display": self.display, "email": self.email, "admin": self.admin, "groups": self.groups, "totp": !self.totp.is_empty()})
+        json!({"name": self.name, "display": self.display, "email": self.email, "admin": self.admin(), "role": self.role.word(), "groups": self.groups, "totp": !self.totp.is_empty()})
+    }
+
+    fn admin(&self) -> bool {
+        self.role == Role::Admin
     }
 
     /// As the console lists it: also whether it is disabled, has a password, is linked to single
@@ -374,12 +453,21 @@ fn token_may(scope: &str, method: &str, what: &str, sub: Option<&str>) -> bool {
 
 /// Who asks the administration: a person signed in, or a script with an API token.
 struct Caller {
-    /// The administrator: the person, or who made the token.
+    /// The person with their role, or the administrator who made the token.
     user: User,
     /// The session's hash (one's own stays when one's password changes), empty for a token.
     session: String,
     /// The token's name and scope, for one.
     token: Option<(String, String)>,
+}
+
+/// Whether `c` may change `target`'s account (or send it a link, or new backup codes): an
+/// administrator anyone's, a people manager only that of someone who holds no role.
+fn touches(c: &Caller, target: &User) -> Result<(), Answer> {
+    if c.user.role != Role::Admin && target.role != Role::Member {
+        return Err(fail(403, "only an administrator changes the account of an administrator or of anyone else with a role"));
+    }
+    Ok(())
 }
 
 /// An address book an administrator shares with groups and people (docs/team.md, Shared address
@@ -825,7 +913,7 @@ impl Store {
     }
 
     fn has_admin(&self) -> bool {
-        self.users.values().any(|u| u.admin && !u.disabled)
+        self.users.values().any(|u| u.admin() && !u.disabled)
     }
 }
 
@@ -1425,7 +1513,7 @@ impl Team {
             self.dirty.store(true, Ordering::Relaxed);
         }
         let (name, scope, by) = (t.name.clone(), t.scope.clone(), t.by.clone());
-        match s.users.get(&by).filter(|u| u.admin && !u.disabled) {
+        match s.users.get(&by).filter(|u| u.admin() && !u.disabled) {
             Some(u) => Ok(Caller { user: u.clone(), session: String::new(), token: Some((name, scope)) }),
             None => Err(fail(403, "the administrator who made this API token is no longer one")),
         }
@@ -1557,9 +1645,34 @@ fn listen(server: TcpListener, team: Arc<Team>) {
                 }
             }
             let _served = Served(from);
+            // The web page for the team's people (`/web/`): handed to the gateway whole.
+            #[cfg(feature = "web")]
+            if wants_web(&conn) {
+                crate::web::serve_team(conn, Arc::new(webgate::Gate(team.clone())));
+                return;
+            }
             handle(&conn, &team);
         });
     }
+}
+
+/// Whether a connection asks for the web page (`/web...`), as its first bytes say (looked at,
+/// not taken: the gateway reads the request itself).
+#[cfg(feature = "web")]
+fn wants_web(conn: &TcpStream) -> bool {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut b = [0u8; 9];
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    // The request line's start, which a slow client may send in pieces.
+    loop {
+        match conn.peek(&mut b) {
+            Ok(n) if n >= b.len() => break,
+            Ok(0) | Err(_) => return false,
+            Ok(_) if std::time::Instant::now() > until => return false,
+            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    b.starts_with(b"GET /web") || b.starts_with(b"HEAD /web")
 }
 
 fn handle(conn: &TcpStream, team: &Team) {
@@ -2246,14 +2359,14 @@ impl Team {
     fn shared_books(&self, req: &Req) -> Reply {
         let (_, me) = self.person(req)?;
         let books = lock(&self.books);
-        let mut list: Vec<(String, Value)> = books.values().filter_map(|b| Some((b.name.to_lowercase(), b.for_person(b.role(&me)? || me.admin)))).collect();
+        let mut list: Vec<(String, Value)> = books.values().filter_map(|b| Some((b.name.to_lowercase(), b.for_person(b.role(&me)? || me.role.edits_books())))).collect();
         drop(books);
         list.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(ok(json!({"books": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>()})))
     }
 
     /// `POST /api/books/ID/entries`, `PUT|DELETE /api/books/ID/entries/EID`: an entry added,
-    /// changed or removed, by someone the book lets change it or by an administrator.
+    /// changed or removed, by someone the book lets change it, an administrator or a device manager.
     fn book_entry(&self, req: &Req, method: &str) -> Reply {
         let (_, me) = self.person(req)?;
         let mut parts = req.path["/api/books/".len()..].splitn(3, '/');
@@ -2264,7 +2377,7 @@ impl Team {
         let v = req.json()?;
         let mut books = lock(&self.books);
         // Someone it is not shared with learns nothing of it, not even that it is there.
-        let may = books.get(id).and_then(|b| if me.admin { Some(true) } else { b.role(&me) });
+        let may = books.get(id).and_then(|b| if me.role.edits_books() { Some(true) } else { b.role(&me) });
         match may {
             None => return Err(fail(404, "there is no such address book")),
             Some(false) => return Err(fail(403, "this address book lets you open its computers, not change them")),
@@ -2544,7 +2657,7 @@ fn email_verified(o: &Oidc, info: &Value) -> bool {
 
 /// The person a single sign-on is: the one linked to this issuer's subject; else, with a verified
 /// email of an allowed domain, the account made for single sign-on with that email (one with no
-/// password, authenticator or administrator's rights: those sign in as they were made to, and
+/// password, authenticator or role in the administration: those sign in as they were made to, and
 /// an email the provider vouches for does not take them over), or a new one.
 fn oidc_user(s: &mut Store, o: &Oidc, sub: &str, email: &str, verified: bool, display: &str) -> Result<String, String> {
     let link = format!("{}#{sub}", o.issuer.trim_end_matches('/'));
@@ -2561,8 +2674,8 @@ fn oidc_user(s: &mut Store, o: &Oidc, sub: &str, email: &str, verified: bool, di
         if !u.oidc.is_empty() {
             return Err("This person is linked to another account of the identity provider.".into());
         }
-        if !u.password.is_empty() || !u.totp.is_empty() || u.admin {
-            return Err("Single sign-on does not take over this account by its email: it has a password, two-step sign-in or an administrator's rights.".into());
+        if !u.password.is_empty() || !u.totp.is_empty() || u.role != Role::Member {
+            return Err("Single sign-on does not take over this account by its email: it has a password, two-step sign-in or a role in the team's administration.".into());
         }
         u.oidc = link;
         return Ok(u.name.clone());
@@ -3033,7 +3146,8 @@ fn expiry(v: &Value) -> Result<u64, Answer> {
 impl Team {
     fn admin(&self, req: &Req, method: &str) -> Reply {
         let c = self.caller(req)?;
-        if !c.user.admin {
+        let role = c.user.role;
+        if role == Role::Member {
             return Err(fail(403, "only the team's administrators may do this"));
         }
         let rest = &req.path["/api/admin/".len()..];
@@ -3042,6 +3156,10 @@ impl Team {
         let what = parts.next().unwrap_or("");
         let arg = parts.next().map(|a| decode(a, false));
         let sub = parts.next();
+        // Looked at again at every request, with the role as it is now: never the console's word.
+        if !role.may(method, what) {
+            return Err(fail(403, role.refused()));
+        }
         if let Some((_, scope)) = &c.token
             && !token_may(scope, method, what, sub)
         {
@@ -3056,15 +3174,18 @@ impl Team {
             };
         }
         match (method, what, arg) {
-            ("GET", "users", None) => Ok(ok(json!({"users": self.store().users.values().map(User::listed).collect::<Vec<_>>()}))),
+            ("GET", "users", None) => {
+                let s = self.store();
+                let list: Vec<Value> = s.users.values().map(|u| if role.reads_people() { u.listed() } else { json!({"name": u.name, "display": u.display}) }).collect();
+                Ok(ok(json!({"users": list})))
+            }
             ("POST", "users", None) => self.put_user(req, None, &c),
             ("PUT", "users", Some(name)) => self.put_user(req, Some(name), &c),
             ("DELETE", "users", Some(name)) => {
                 let mut s = self.store();
-                if !s.users.contains_key(name) {
-                    return Err(fail(404, "there is no such user"));
-                }
-                if !s.users.values().any(|u| u.name != name && u.admin && !u.disabled) {
+                let Some(target) = s.users.get(name) else { return Err(fail(404, "there is no such user")) };
+                touches(&c, target)?;
+                if !s.users.values().any(|u| u.name != name && u.admin() && !u.disabled) {
                     return Err(fail(400, "the team needs an administrator: make another one first"));
                 }
                 s.users.remove(name);
@@ -3083,7 +3204,8 @@ impl Team {
                 self.changed(&c, req, "admin", fill(n!("user {} removed"), &[&name]), None);
                 Ok(ok(json!({})))
             }
-            ("GET", "groups", None) => Ok(ok(json!({"groups": groups_list(&self.store())}))),
+            ("GET", "groups", None) if role.reads_people() => Ok(ok(json!({"groups": groups_list(&self.store())}))),
+            ("GET", "groups", None) => Ok(ok(json!({"groups": self.store().groups.iter().map(|g| json!({"name": g})).collect::<Vec<_>>()}))),
             ("POST", "groups", None) => {
                 let v = req.json()?;
                 let name = v["name"].as_str().unwrap_or("").trim().to_string();
@@ -3101,9 +3223,14 @@ impl Team {
             }
             ("DELETE", "groups", Some(g)) => {
                 let mut s = self.store();
-                if !s.groups.remove(g) {
+                if !s.groups.contains(g) {
                     return Err(fail(404, "there is no such group"));
                 }
+                // Its people leave it: a people manager's change, unless one of them holds a role.
+                if role != Role::Admin && s.users.values().any(|u| u.role != Role::Member && u.groups.iter().any(|x| x == g)) {
+                    return Err(fail(403, "someone with a role is in this group: only an administrator may remove it"));
+                }
+                s.groups.remove(g);
                 for u in s.users.values_mut() {
                     u.groups.retain(|x| x != g);
                 }
@@ -3322,6 +3449,10 @@ impl Team {
             ("POST", "invite", None) => {
                 let v = req.json()?;
                 let me = &c.user;
+                // The link it sends sets the account's password.
+                if let Some(target) = self.store().users.get(v["name"].as_str().unwrap_or("")) {
+                    touches(&c, target)?;
+                }
                 self.mail_link(v["name"].as_str().unwrap_or(""), false, Some(if me.display.is_empty() { &me.name } else { &me.display }))?;
                 Ok(ok(json!({"sent": true})))
             }
@@ -3351,6 +3482,7 @@ impl Team {
         let (shown, hashes) = backup_codes();
         let mut s = self.store();
         let Some(u) = s.users.get_mut(name) else { return Err(fail(404, "there is no such user")) };
+        touches(c, u)?;
         if u.totp.is_empty() {
             return Err(fail(400, "this person has no two-step sign-in: set it up first"));
         }
@@ -3380,6 +3512,9 @@ impl Team {
             Some(n) => Some(s.users.get(n).cloned().ok_or_else(|| fail(404, "there is no such user"))?),
             None => None,
         };
+        if let Some(b) = &before {
+            touches(c, b)?;
+        }
         let name = match (v["name"].as_str(), &before) {
             (Some(n), _) => n.trim().to_string(),
             (None, Some(b)) => b.name.clone(),
@@ -3407,9 +3542,20 @@ impl Team {
             }
             u.email = e.to_string();
         }
-        if let Some(a) = v["admin"].as_bool() {
-            u.admin = a;
+        // The role asked for, or `admin` as an older console or script sends it: true makes an
+        // administrator, false takes that away and leaves any other role as it is.
+        let role = match v.get("role").filter(|r| !r.is_null()) {
+            Some(r) => r.as_str().and_then(Role::from_word).ok_or_else(|| fail(400, "a role is admin, devices, people or auditor, or empty for none"))?,
+            None => match v["admin"].as_bool() {
+                Some(true) => Role::Admin,
+                Some(false) if u.role == Role::Admin => Role::Member,
+                _ => u.role,
+            },
+        };
+        if role != u.role && c.user.role != Role::Admin {
+            return Err(fail(403, "only an administrator gives or takes a role"));
         }
+        u.role = role;
         if let Some(d) = v["disabled"].as_bool() {
             u.disabled = d;
         }
@@ -3455,7 +3601,7 @@ impl Team {
             users.remove(o);
         }
         users.insert(name.clone(), u.clone());
-        if !users.values().any(|x| x.admin && !x.disabled) {
+        if !users.values().any(|x| x.admin() && !x.disabled) {
             return Err(fail(400, "the team needs an administrator: make another one first"));
         }
         s.users = users;
@@ -3507,8 +3653,20 @@ impl Team {
                 }
             }
         }
-        if before.as_ref().map_or(u.admin, |b| b.admin != u.admin) {
-            said.push(fill(if u.admin { n!("user {} made an administrator") } else { n!("user {} is no longer an administrator") }, &[&name]));
+        let was = before.as_ref().map_or(Role::Member, |b| b.role);
+        if was != u.role {
+            // One sentence a role, so each is translated whole.
+            let w = match (u.role, was) {
+                (Role::Admin, _) => n!("user {} made an administrator"),
+                (Role::Devices, _) => n!("user {} made a device manager"),
+                (Role::People, _) => n!("user {} made a people manager"),
+                (Role::Auditor, _) => n!("user {} made an auditor"),
+                (Role::Member, Role::Admin) => n!("user {} is no longer an administrator"),
+                (Role::Member, Role::Devices) => n!("user {} is no longer a device manager"),
+                (Role::Member, Role::People) => n!("user {} is no longer a people manager"),
+                (Role::Member, _) => n!("user {} is no longer an auditor"),
+            };
+            said.push(fill(w, &[&name]));
         }
         if secret.is_some() {
             said.push(fill(n!("two-step sign-in set up for user {}"), &[&name]));
@@ -3721,7 +3879,7 @@ pub fn admin_cli(args: &[String]) -> Result<(), String> {
     let key = s.user(&name).map_or_else(|| name.clone(), |u| u.name.clone());
     let u = s.users.entry(key).or_insert_with(|| User { name: name.clone(), display: name.clone(), ..User::default() });
     u.password = hash;
-    u.admin = true;
+    u.role = Role::Admin;
     u.disabled = false;
     let totp = args.iter().any(|a| a == "--totp").then(crate::totp::new_secret);
     let codes = totp.as_ref().map(|_| backup_codes());
@@ -3852,7 +4010,7 @@ mod tests {
         let team = Arc::new(Team::open(&temp_dir(what), &url).unwrap());
         {
             let mut s = team.store();
-            s.users.insert("ana".into(), User { name: "ana".into(), display: "Ana".into(), admin: true, password: crate::team::password_hash("ana's password"), ..User::default() });
+            s.users.insert("ana".into(), User { name: "ana".into(), display: "Ana".into(), role: Role::Admin, password: crate::team::password_hash("ana's password"), ..User::default() });
             team.save(&s).unwrap();
         }
         let t = team.clone();
@@ -4621,6 +4779,61 @@ mod tests {
         assert!(entry_from(&json!({"name": "no address"}), None).is_err());
     }
 
+    /// The team's web page is served under /web/ in its team mode, and its socket opens nothing
+    /// without a session of a person (an ID with a password neither), and lists a person's
+    /// computers with one.
+    #[cfg(feature = "web")]
+    #[test]
+    fn the_team_s_web_page_opens_only_for_its_people() {
+        let (url, _team, _gone) = start("webpage");
+        let host = url.trim_start_matches("http://").to_string();
+        let mut s = TcpStream::connect(&host).unwrap();
+        write!(s, "GET /web/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut page = String::new();
+        s.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("data-team"), "{}", &page[..page.len().min(300)]);
+        // The page's first word on its socket, and the gateway's answer.
+        let ask = |first: Value| -> Value {
+            let mut s = TcpStream::connect(&host).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(s, "GET /web/ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let text = first.to_string().into_bytes();
+            assert!(text.len() < 126);
+            let mut frame = vec![0x81, 0x80 | text.len() as u8, 1, 2, 3, 4];
+            frame.extend(text.iter().enumerate().map(|(i, c)| c ^ [1, 2, 3, 4][i % 4]));
+            s.write_all(&frame).unwrap();
+            let mut h = [0u8; 2];
+            s.read_exact(&mut h).unwrap();
+            let len = match h[1] & 0x7f {
+                126 => {
+                    let mut l = [0u8; 2];
+                    s.read_exact(&mut l).unwrap();
+                    u16::from_be_bytes(l) as usize
+                }
+                n => n as usize,
+            };
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(ask(json!({"team": {"session": "made-up"}}))["teamSignin"], true);
+        assert!(ask(json!({"id": "123456789", "password": "a guess"}))["error"].is_string(), "no ID with a password here");
+        let admin = login(&url, "ana", "ana's password");
+        assert_eq!(call("POST", &format!("{url}/api/admin/users"), Some(&admin), Some(json!({"name": "bo", "password": "bo's password"}))).0, 200);
+        let bo = login(&url, "bo", "bo's password");
+        let v = ask(json!({"team": {"session": bo}}));
+        assert!(v["teamIn"]["devices"].is_array(), "{v}");
+        // A person's session asks a ticket for a computer the rules do not give them: refused.
+        let v = ask(json!({"team": {"session": login(&url, "bo", "bo's password")}, "open": {"device": "123456789"}}));
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("not in the team")), "{v}");
+    }
+
     #[test]
     fn a_shared_book_reaches_only_its_members_as_they_are_now() {
         let (url, team, _gone) = start("books");
@@ -4772,5 +4985,216 @@ mod tests {
         assert!(changes.iter().all(|e| e["from"] == json!("127.0.0.1")));
         assert_eq!(changes[1]["user"], json!("dee"));
         assert!(changes[9]["how"] == json!("token") && changes[9]["token"] == json!("sync") && changes[9]["user"] == json!("ana"));
+    }
+
+    #[test]
+    fn the_old_admin_field_is_read_and_written_beside_the_role() {
+        let read = |v: Value| User::read(&v).unwrap().role;
+        assert_eq!(read(json!({"name": "a", "admin": true})), Role::Admin, "an older server's administrator");
+        assert_eq!(read(json!({"name": "a", "admin": true, "role": "auditor"})), Role::Admin, "an older server made them one since");
+        assert_eq!(read(json!({"name": "a", "admin": false})), Role::Member);
+        assert_eq!(read(json!({"name": "a", "role": "devices"})), Role::Devices);
+        assert_eq!(read(json!({"name": "a", "role": "people"})), Role::People);
+        assert_eq!(read(json!({"name": "a", "role": "auditor", "admin": false})), Role::Auditor);
+        assert_eq!(read(json!({"name": "a", "role": "owner"})), Role::Member, "a role it does not know gives nothing");
+        for role in [Role::Member, Role::Admin, Role::Devices, Role::People, Role::Auditor] {
+            let u = User { name: "bo".into(), role, ..User::default() };
+            let (stored, public) = (u.stored(), u.public());
+            assert_eq!((stored["admin"].as_bool(), stored["role"].as_str()), (Some(role == Role::Admin), Some(role.word())));
+            assert_eq!((public["admin"].as_bool(), public["role"].as_str()), (Some(role == Role::Admin), Some(role.word())));
+            assert_eq!(User::read(&stored), Some(u));
+            // What an older server reads of it: an administrator, or a member.
+            assert_eq!(stored["admin"].as_bool() == Some(true), role == Role::Admin);
+        }
+    }
+
+    #[test]
+    fn each_role_reaches_only_its_part_and_raises_nobody() {
+        let (url, team, _gone) = start("roles");
+        let api = |p: &str| format!("{url}{p}");
+        let admin = login(&url, "ana", "ana's password");
+        let by = |who: &str, method: &str, path: &str, body: Value| call(method, &api(path), Some(who), if method == "GET" || method == "DELETE" { None } else { Some(body) });
+        let status = |who: &str, method: &str, path: &str, body: Value| by(who, method, path, body).0;
+        assert_eq!(status(&admin, "POST", "/api/admin/groups", json!({"name": "staff"})), 200);
+        assert_eq!(status(&admin, "POST", "/api/admin/device-groups", json!({"name": "office"})), 200);
+        let token = by(&admin, "POST", "/api/admin/tokens", json!({"group": "office"})).1["token"].as_str().unwrap().to_string();
+        let joined = call("POST", &api("/api/device/enroll"), None, Some(json!({"token": token, "id": "123456789", "name": "Desk", "os": "linux", "version": "1"})));
+        assert_eq!(joined.0, 200, "{}", joined.1);
+        for (name, role) in [("bo", "devices"), ("cy", "people"), ("dee", "auditor"), ("eve", "")] {
+            let (code, v) = by(&admin, "POST", "/api/admin/users", json!({"name": name, "email": format!("{name}@example.com"), "password": format!("{name}'s password"), "role": role, "groups": ["staff"]}));
+            assert_eq!((code, v["user"]["role"].as_str()), (200, Some(role)), "{v}");
+        }
+        // The old field over the API: true makes an administrator; false (an older console's
+        // save) takes no other role away.
+        let (code, v) = by(&admin, "POST", "/api/admin/users", json!({"name": "fay", "password": "fay's password", "admin": true}));
+        assert_eq!((code, v["user"]["role"].as_str(), v["user"]["admin"].as_bool()), (200, Some("admin"), Some(true)), "{v}");
+        let (code, v) = by(&admin, "PUT", "/api/admin/users/bo", json!({"admin": false, "display": "Bo"}));
+        assert_eq!((code, v["user"]["role"].as_str(), v["user"]["admin"].as_bool()), (200, Some("devices"), Some(false)), "{v}");
+        assert_eq!(by(&admin, "PUT", "/api/admin/users/bo", json!({"role": "owner"})).0, 400);
+        let words = audit_words(&team, "admin");
+        for w in ["user bo made a device manager", "user cy made a people manager", "user dee made an auditor", "user fay made an administrator"] {
+            assert!(words.contains(&w.to_string()), "{w}: {words:?}");
+        }
+        assert!(!words.iter().any(|w| w.contains("eve made")));
+        let (bo, cy, dee, eve) = (login(&url, "bo", "bo's password"), login(&url, "cy", "cy's password"), login(&url, "dee", "dee's password"), login(&url, "eve", "eve's password"));
+        assert_eq!(call("GET", &api("/api/me"), Some(&bo), None).1["user"]["role"], json!("devices"));
+        // A member: none of it.
+        assert_eq!(status(&eve, "GET", "/api/admin/devices", json!(null)), 403);
+
+        // A device manager: the computers, their groups and policies, enrollment, the shared
+        // books; the people by their names alone.
+        assert_eq!(status(&bo, "GET", "/api/admin/devices", json!(null)), 200);
+        assert_eq!(status(&bo, "PUT", "/api/admin/devices/123456789", json!({"note": "by the door", "owner": "eve"})), 200);
+        assert_eq!(status(&bo, "POST", "/api/admin/device-groups", json!({"name": "lab"})), 200);
+        assert_eq!(status(&bo, "PUT", "/api/admin/device-groups/lab", json!({"policy": {"password": false}})), 200);
+        let t = by(&bo, "POST", "/api/admin/tokens", json!({"group": "lab"})).1;
+        assert!(t["install"]["sh"].as_str().is_some_and(|l| l.contains("/install.sh?token=")), "{t}");
+        assert_eq!(status(&bo, "GET", "/api/admin/tokens", json!(null)), 200);
+        assert_eq!(status(&bo, "DELETE", &format!("/api/admin/tokens/{}", t["id"].as_str().unwrap()), json!(null)), 200);
+        assert_eq!(status(&bo, "DELETE", "/api/admin/device-groups/lab", json!(null)), 200);
+        let (code, v) = by(&bo, "POST", "/api/admin/books", json!({"name": "Lab", "members": [{"who": "group:staff", "role": "view"}]}));
+        assert_eq!(code, 200, "{v}");
+        let book = v["book"]["id"].as_str().unwrap().to_string();
+        assert_eq!(status(&bo, "POST", &format!("/api/books/{book}/entries"), json!({"address": "web1"})), 200, "every book, as an administrator");
+        let (code, v) = by(&bo, "GET", "/api/admin/users", json!(null));
+        assert_eq!(code, 200);
+        assert!(v["users"].as_array().unwrap().iter().all(|u| u.as_object().unwrap().keys().collect::<BTreeSet<_>>() == BTreeSet::from([&"display".to_string(), &"name".to_string()])), "{v}");
+        let (code, v) = by(&bo, "GET", "/api/admin/groups", json!(null));
+        assert_eq!((code, v["groups"].clone()), (200, json!([{"name": "staff"}])));
+        for (method, path, body) in [
+            ("PUT", "/api/admin/users/bo", json!({"role": "admin"})),
+            ("PUT", "/api/admin/users/bo", json!({"admin": true})),
+            ("POST", "/api/admin/users", json!({"name": "zed", "password": "zed's password"})),
+            ("PUT", "/api/admin/users/eve", json!({"display": "x"})),
+            ("DELETE", "/api/admin/users/eve", json!(null)),
+            ("POST", "/api/admin/users/eve/backup-codes", json!(null)),
+            ("POST", "/api/admin/groups", json!({"name": "mine"})),
+            ("DELETE", "/api/admin/groups/staff", json!(null)),
+            ("GET", "/api/admin/rules", json!(null)),
+            ("PUT", "/api/admin/rules", json!([{"who": "user:bo", "devices": "all", "rights": 127}])),
+            ("GET", "/api/admin/audit", json!(null)),
+            ("GET", "/api/admin/audit.csv", json!(null)),
+            ("GET", "/api/admin/settings", json!(null)),
+            ("PUT", "/api/admin/settings", json!({"name": "Mine"})),
+            ("GET", "/api/admin/api-tokens", json!(null)),
+            ("POST", "/api/admin/api-tokens", json!({"name": "x", "scope": "admin"})),
+            ("POST", "/api/admin/invite", json!({"name": "eve"})),
+            ("POST", "/api/admin/mail-test", json!({})),
+        ] {
+            let (code, v) = by(&bo, method, path, body);
+            assert_eq!(code, 403, "{method} {path}: {v}");
+            assert!(v["error"].as_str().is_some_and(|e| e.starts_with("a device manager manages")), "{v}");
+        }
+
+        // A people manager: the users and groups of those who hold no role, never a role.
+        let (code, v) = by(&cy, "POST", "/api/admin/users", json!({"name": "gil", "password": "gil's password", "admin": false, "role": ""}));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(status(&cy, "PUT", "/api/admin/users/gil", json!({"name": "gus", "disabled": true, "password": "another one"})), 200);
+        assert_eq!(status(&cy, "POST", "/api/admin/groups", json!({"name": "ops"})), 200);
+        let (code, v) = by(&cy, "PUT", "/api/admin/users/eve", json!({"groups": ["staff", "ops"], "totp": true}));
+        assert_eq!((code, v["backup_codes"].as_array().map(Vec::len)), (200, Some(8)), "{v}");
+        assert_eq!(status(&cy, "POST", "/api/admin/users/eve/backup-codes", json!(null)), 200);
+        assert_eq!(status(&cy, "PUT", "/api/admin/users/eve", json!({"totp_reset": true})), 200);
+        assert_eq!(status(&cy, "DELETE", "/api/admin/groups/ops", json!(null)), 200, "nobody with a role is in it");
+        assert_eq!(status(&cy, "DELETE", "/api/admin/users/gus", json!(null)), 200);
+        let (code, v) = by(&cy, "GET", "/api/admin/users", json!(null));
+        assert!(code == 200 && v["users"].as_array().unwrap().iter().any(|u| u["email"] == json!("ana@example.com") || u["role"] == json!("admin")), "{v}");
+        assert_eq!(by(&cy, "POST", "/api/admin/invite", json!({"name": "eve"})).1["error"], json!("the team has no mail server set up (Settings, Email)"), "past the role");
+        let before = team.store().users.clone();
+        for (method, path, body) in [
+            ("PUT", "/api/admin/users/cy", json!({"role": "admin"})),
+            ("PUT", "/api/admin/users/cy", json!({"admin": true})),
+            ("PUT", "/api/admin/users/cy", json!({"display": "Cy"})),
+            ("PUT", "/api/admin/users/ana", json!({"display": "x"})),
+            ("PUT", "/api/admin/users/ana", json!({"password": "taken over"})),
+            ("PUT", "/api/admin/users/ana", json!({"email": "cy@example.com"})),
+            ("PUT", "/api/admin/users/bo", json!({"role": ""})),
+            ("PUT", "/api/admin/users/dee", json!({"disabled": true})),
+            ("PUT", "/api/admin/users/fay", json!({"groups": []})),
+            ("DELETE", "/api/admin/users/ana", json!(null)),
+            ("DELETE", "/api/admin/users/bo", json!(null)),
+            ("POST", "/api/admin/users", json!({"name": "hal", "role": "auditor"})),
+            ("POST", "/api/admin/users", json!({"name": "hal", "admin": true})),
+            ("PUT", "/api/admin/users/eve", json!({"role": "devices"})),
+            ("PUT", "/api/admin/users/eve", json!({"admin": true})),
+            ("POST", "/api/admin/users/ana/backup-codes", json!(null)),
+            ("POST", "/api/admin/invite", json!({"name": "ana"})),
+            ("DELETE", "/api/admin/groups/staff", json!(null)),
+        ] {
+            let (code, v) = by(&cy, method, path, body);
+            assert_eq!(code, 403, "{method} {path}: {v}");
+            assert!(v["error"].as_str().is_some_and(|e| e.contains("administrator")), "{v}");
+        }
+        for (method, path) in [("GET", "/api/admin/devices"), ("PUT", "/api/admin/rules"), ("GET", "/api/admin/audit"), ("GET", "/api/admin/settings"), ("GET", "/api/admin/api-tokens"), ("POST", "/api/admin/books"), ("POST", "/api/admin/tokens")] {
+            let (code, v) = by(&cy, method, path, json!([]));
+            assert_eq!((code, v["error"].as_str()), (403, Some("a people manager manages the users and groups of the team, not this")), "{method} {path}");
+        }
+        let after = team.store().users.clone();
+        assert!(!after.contains_key("hal"));
+        assert_eq!(after.iter().filter(|(n, _)| *n != "eve").collect::<Vec<_>>(), before.iter().filter(|(n, _)| *n != "eve").collect::<Vec<_>>());
+        assert_eq!(after["eve"].role, Role::Member);
+
+        // An auditor: every page, the audit log and its CSV; no change of any kind.
+        for path in ["users", "groups", "device-groups", "devices", "rules", "tokens", "api-tokens", "books", &format!("books/{book}"), "audit", "audit.csv", "settings"] {
+            assert_eq!(status(&dee, "GET", &format!("/api/admin/{path}"), json!(null)), 200, "{path}");
+        }
+        assert_eq!(by(&dee, "GET", "/api/admin/users", json!(null)).1["users"][1]["email"], json!("bo@example.com"));
+        for (method, path, body) in [
+            ("PUT", "/api/admin/rules", json!([])),
+            ("POST", "/api/admin/groups", json!({"name": "x"})),
+            ("DELETE", "/api/admin/groups/staff", json!(null)),
+            ("POST", "/api/admin/device-groups", json!({"name": "x"})),
+            ("PUT", "/api/admin/device-groups/office", json!({"policy": {}})),
+            ("PUT", "/api/admin/devices/123456789", json!({"note": "x"})),
+            ("DELETE", "/api/admin/devices/123456789", json!(null)),
+            ("POST", "/api/admin/tokens", json!({})),
+            ("PUT", "/api/admin/settings", json!({})),
+            ("POST", "/api/admin/books", json!({"name": "x"})),
+            ("DELETE", &format!("/api/admin/books/{book}"), json!(null)),
+            ("POST", "/api/admin/api-tokens", json!({"name": "x", "scope": "read"})),
+            ("PUT", "/api/admin/users/dee", json!({"role": "admin"})),
+            ("PUT", "/api/admin/users/eve", json!({"display": "x"})),
+            ("POST", "/api/admin/users", json!({"name": "x"})),
+            ("POST", "/api/admin/invite", json!({"name": "eve"})),
+            ("POST", "/api/admin/mail-test", json!({})),
+        ] {
+            let (code, v) = by(&dee, method, path, body);
+            assert_eq!((code, v["error"].as_str()), (403, Some("an auditor sees all of the team's administration but changes nothing")), "{method} {path}");
+        }
+        // A book shared with them to view stays one they only view.
+        assert_eq!(status(&dee, "POST", &format!("/api/books/{book}/entries"), json!({"address": "web2"})), 403);
+        assert_eq!(team.store().devices["123456789"].note, "by the door");
+
+        // Each one's changes under their own name.
+        let lines = audit_lines(&team);
+        let who = |w: &str| lines.iter().find(|e| e["kind"] == json!("admin") && e["words"] == json!(w)).map(|e| e["user"].as_str().unwrap_or("").to_string());
+        assert_eq!(who("device Desk changed").as_deref(), Some("bo"));
+        assert_eq!(who("device group lab added").as_deref(), Some("bo"));
+        assert_eq!(who("address book Lab added").as_deref(), Some("bo"));
+        assert_eq!(who("user gil added").as_deref(), Some("cy"));
+        assert_eq!(who("user gil renamed to gus").as_deref(), Some("cy"));
+        assert_eq!(who("two-step sign-in set up for user eve").as_deref(), Some("cy"));
+
+        // Taken back: gone at the next request, with the same session.
+        assert_eq!(status(&admin, "PUT", "/api/admin/users/bo", json!({"role": ""})), 200);
+        assert_eq!(status(&bo, "GET", "/api/admin/devices", json!(null)), 403);
+        assert_eq!(status(&admin, "PUT", "/api/admin/users/dee", json!({"role": "people"})), 200);
+        let words = audit_words(&team, "admin");
+        assert!(words.contains(&"user bo is no longer a device manager".to_string()) && words.contains(&"user dee made a people manager".to_string()), "{words:?}");
+        // A token works for its maker while they are an administrator, not once they hold another role.
+        let fay = login(&url, "fay", "fay's password");
+        let script = by(&fay, "POST", "/api/admin/api-tokens", json!({"name": "fay's", "scope": "read"})).1["token"].as_str().unwrap().to_string();
+        assert_eq!(status(&script, "GET", "/api/admin/users", json!(null)), 200);
+        assert_eq!(status(&admin, "PUT", "/api/admin/users/fay", json!({"role": "auditor"})), 200);
+        let (code, v) = by(&script, "GET", "/api/admin/users", json!(null));
+        assert_eq!((code, v["error"].as_str()), (403, Some("the administrator who made this API token is no longer one")));
+        assert_eq!(status(&fay, "POST", "/api/admin/api-tokens", json!({"name": "again", "scope": "read"})), 403);
+        // The last administrator stays one, whatever role is asked for.
+        let (code, v) = by(&admin, "PUT", "/api/admin/users/ana", json!({"role": "auditor"}));
+        assert_eq!((code, v["error"].as_str()), (400, Some("the team needs an administrator: make another one first")));
+        // The record keeps both: an older server sees ana and no one else as an administrator.
+        let record: Value = serde_json::from_slice(&std::fs::read(team.dir.join("team.json")).unwrap()).unwrap();
+        let kept: Vec<String> = record["users"].as_array().unwrap().iter().map(|u| format!("{} {} {}", st(u, "name"), u["admin"], st(u, "role"))).collect();
+        assert_eq!(kept, ["ana true admin", "bo false ", "cy false people", "dee false people", "eve false ", "fay false auditor"]);
     }
 }

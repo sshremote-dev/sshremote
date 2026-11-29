@@ -358,6 +358,9 @@ async function unseal(s) {
 // A gateway for computers by ID only (a public one, as web.sshremote.dev): no SSH, no sign-in,
 // none of its own computers. It says so on the page it serves.
 const idOnly = document.documentElement.hasAttribute("data-id-only");
+// Served by a team server: the team's computers the console's sign-in reaches, nothing else.
+const teamMode = document.documentElement.hasAttribute("data-team");
+function teamSession() { try { return sessionStorage.getItem("sshremote.team.session") || ""; } catch { return ""; } }
 const allowed = e => !idOnly || e.kind === "id";
 
 // Saved connections: { key, kind: "id" | "ssh" | "gw", address, port, name, last, view, pw }.
@@ -585,6 +588,39 @@ async function openSaved(e) {
     return;
   }
   connect({ ...e, password, keep: false, kept: e.pw });
+}
+
+// The team's computers this person may reach, as the team server lists them.
+function loadTeam() {
+  const box = $("tdevices");
+  const hint = $("teamhint");
+  box.textContent = "";
+  const session = teamSession();
+  if (!session) { hint.textContent = T("Sign in to the team's console first, then open the computers from there."); return; }
+  hint.textContent = T("Connecting…");
+  const ws = new WebSocket(WS);
+  ws.onopen = () => ws.send(JSON.stringify({ team: { session } }));
+  ws.onerror = () => { hint.textContent = T("The team server could not be reached."); };
+  ws.onmessage = m => {
+    const v = JSON.parse(m.data);
+    try { ws.close(); } catch { /* gone */ }
+    if (v.error) { hint.textContent = said(v.error); return; }
+    const t = v.teamIn || {};
+    if (t.team) $("teamname").textContent = T("Computers of {}", t.team);
+    const list = t.devices || [];
+    hint.textContent = list.length ? "" : T("No computer of the team is open to you yet.");
+    for (const d of list) {
+      const go = () => connect({ kind: "team", address: d.id, name: d.name, key: "team:" + d.id });
+      const sub = [T("ID {}", spaced(d.id)), d.group, d.online ? T("online") : T("offline")].filter(Boolean).join(" · ");
+      const row = h("div", { class: "item", tabindex: "0" },
+        h("div", { class: "ico" }, icon("monitor")),
+        h("div", { class: "what" }, h("b", { text: d.name || T("ID {}", spaced(d.id)) }), h("span", { text: sub })),
+        h("div", { class: "acts" }, button(null, T("Connect"), { class: "btn primary", onclick: ev => { ev.stopPropagation(); go(); } })));
+      row.ondblclick = go;
+      row.onkeydown = ev => { if (ev.key === "Enter") go(); };
+      box.append(row);
+    }
+  };
 }
 
 function renderGateway() {
@@ -827,7 +863,7 @@ class Client {
     this.ended = false;
     this.view = null;
     this.viewOnly = false;
-    this.agent = t.kind === "id" ? "up" : "idle";
+    this.agent = t.kind === "id" || t.kind === "team" ? "up" : "idle";
     this.files = { cwd: null, entries: [], sel: new Set(), anchor: null, sort: ["name", 1], wanted: false };
     this.jobs = new Map();       // download requests by tag
     this.byId = new Map();       // downloads by file id: { job, entry }
@@ -850,7 +886,7 @@ class Client {
     this.terminal();
     this.screen();
     this.filesView();
-    this.pick(t.view || (t.kind === "id" ? "screen" : "term"), true);
+    this.pick(t.view || (t.kind === "id" || t.kind === "team" ? "screen" : "term"), true);
     this.open();
   }
 
@@ -873,7 +909,8 @@ class Client {
     const [w, hh] = this.want();
     const size = { w, h: hh, cols: this.term.cols, rows: this.term.rows };
     ws.onopen = () => {
-      if (t.kind === "id") ws.send(JSON.stringify({ id: t.address, password: t.password, code: t.code || undefined, ...size }));
+      if (t.kind === "team") ws.send(JSON.stringify({ team: { session: teamSession() }, open: { device: t.address, name: t.name || undefined }, ...size }));
+      else if (t.kind === "id") ws.send(JSON.stringify({ id: t.address, password: t.password, code: t.code || undefined, ...size }));
       else ws.send(JSON.stringify({ gateway: gatewayAuth(), open: { host: t.address, port: t.port ? +t.port : undefined, password: t.password || undefined }, ...size }));
     };
     ws.onmessage = m => this.message(m);
@@ -924,6 +961,12 @@ class Client {
       refreshForm();
     }
     fail(error ? said(error) : "");
+    // A team's page has no form to say it in: the list again, and why it ended.
+    if (teamMode) {
+      loadTeam();
+      if (error) toast(said(error));
+      return;
+    }
     // A computer with two-step sign-in took the password and wants the app's code.
     const code = /authenticator|wrong code/.test(error || "");
     $("code").hidden = !code;
@@ -2486,3 +2529,8 @@ function relabel() {
 langReady.then(() => { if (langNow !== "en") relabel(); });
 // A remembered sign-in: checked, and the gateway's hosts listed.
 if (gateway.token && !idOnly) signIn(null, false, gateway.token).catch(e => { if (e.signin) signOut(); });
+if (teamMode) {
+  for (const id of ["connectcard", "savedsec", "guide", "gatesec"]) $(id).hidden = true;
+  $("teamcard").hidden = false;
+  loadTeam();
+}

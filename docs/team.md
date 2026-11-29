@@ -42,7 +42,7 @@ the server with `team admin`; the rest is done in the console at that address.
 
 Devices (joined computers: name, ID, group, owner, note, last seen, version; rename, move to a
 group, give an owner and a note, disable, remove; filter by group or owner), users (add, disable,
-reset a password, require an authenticator, make new backup codes, administrator or not, groups),
+reset a password, require an authenticator, make new backup codes, a role (below), groups),
 user groups, device groups, access rules (which users or user groups may reach which device
 groups, with what rights, and whether the person at the screen is asked first), policies (the
 settings a device group keeps: whether a password lets anyone in at all besides team members,
@@ -67,17 +67,18 @@ dash), for a lost phone; the users list says how many are left. An administrator
 for someone, and anyone makes their own on their account page with their password; a new set
 ends the old one, and resetting the authenticator takes them away.
 
-Shared address books (Address books): lists of computers an administrator makes, names (up to 64
-characters, each name once), describes, and shares with user groups and people, each either to
-**view** (they see its computers in the app and open them) or to **edit** (they also add, change
-and remove its computers). An administrator makes, renames, shares and removes books there, and
-opens one (`#books/ID`) to add, change, remove and find its computers. A computer of a book has a
+Shared address books (Address books): lists of computers an administrator (or a device manager)
+makes, names (up to 64 characters, each name once), describes, and shares with user groups and
+people, each either to **view** (they see its computers in the app and open them) or to **edit**
+(they also add, change and remove its computers). An administrator or a device manager makes,
+renames, shares and removes books there (an auditor sees them all), and opens one (`#books/ID`)
+to add, change, remove and find its computers. A computer of a book has a
 name (up to 64 characters), an address, up to 10 tags (each up to 32 characters, separated by
 commas) and a note (up to 500 characters). The address is a computer's ID (`123 456 789`; with
 `@RELAY[:PORT]` after it, `123456789@relay.example.com:21116`, it goes through that relay) or an SSH
 address (`user@host`, `user@host:2222`, `host`, `[v6]:22`); a user of 6 to 12 digits before the
-`@` is read as an ID. No password is kept in a book, and none can be put in an address. Members
-who are no administrators see Address books too: the books shared with them, and in the books
+`@` is read as an ID. No password is kept in a book, and none can be put in an address. The
+others see Address books too: the books shared with them, and in the books
 they may edit, the same ways to add, change and remove their computers. A team keeps at most 100
 books of at most 2000 computers each. Whom a book is shared with, and what it lets them do, is
 looked at again at every request with the person's groups as they are then: someone taken out of
@@ -86,6 +87,37 @@ in a file of its own in the data folder (`shared-books/ID.json`), written whole 
 
 The audit log keeps 365 days unless the settings say otherwise (0: for ever); once a day the
 server drops the older lines, writing `audit.jsonl` whole beside it and putting it in its place.
+
+### Roles
+
+Each user holds one role in the console and the administration, or none; an administrator picks
+it in the user's dialog (Administrator, Device manager, People manager, Auditor, None):
+
+- **Administrator** (`admin`): all of it. Only an administrator gives or takes a role, changes the
+  team's settings (name, logo, relay, email, single sign-on, the directory, how long the audit log
+  keeps) and makes or revokes API tokens. The team keeps one at least: the last one is not
+  removed, disabled or given another role.
+- **Device manager** (`devices`): the devices (rename, move, owner, note, disable, end their
+  sessions, remove), the device groups and their policies, enrollment tokens and their installer
+  lines, and every shared address book, as an administrator. Of the people only their names (to
+  give a device an owner and share a book); no accounts, groups, access rules, audit log, settings
+  or API tokens.
+- **People manager** (`people`): users and groups: adds, renames, disables and removes users,
+  puts them in groups, invites them, gives them a new password, two-step sign-in or backup codes,
+  but only users who hold no role. An administrator's account, or anyone else's with a role (their
+  own too), they leave as it is; a group someone with a role is in, they do not remove; they give
+  no one a role. Nothing of the devices, access rules, the books' sharing, audit log, settings or
+  API tokens.
+- **Auditor** (`auditor`): reads every page and the audit log (its CSV too), and changes nothing.
+- None: a member: their own computers, the address books shared with them, their account. Those
+  with a role other than administrator see these too.
+
+The server looks at the role in its record at every request, never at what the console shows: a
+role taken away is gone at the next request, with the same session. Every refusal is
+`403 {"error": "words"}`. Every role given or taken is an `admin` event ("user bo made a device
+manager", "user bo is no longer a people manager", ...), and what a role holder changes is in the
+audit log under their own name. The console shows each person only the pages their role reaches,
+read only where it only reads: an auditor sees every page with nothing to change on it.
 
 ## In the app
 
@@ -100,6 +132,20 @@ with the team's computers, every minute and with the list's refresh button; chan
 in the console. With an address book passphrase set, the person's own list of computers is
 kept on the team server too, encrypted on the device with a key from that passphrase (the server
 stores what it cannot read), and shows on every device they sign in on.
+
+## In a browser
+
+The team server serves the web page (the same as web.sshremote.dev's) under its own address,
+`/web/`; the console links to it ("In the browser", and "Open in the browser" on Your computers).
+Opened from the console in the same tab, it uses the console's session (kept per tab) and lists
+the team's computers the person may reach; Connect opens one in the page, with its screen, files
+and clipboard as the rules give them. The server asks for the ticket itself, as for the app (the
+same rules and the same audit lines, from the browser's address), bound to its own device key,
+and connects to the computer through the team's relay; the computer checks the ticket as any
+other and tells the person at its screen who came ("with a team ticket, as NAME"). Nothing else
+is opened there: no ID with a password, no SSH host, no shell of the server's, and an API token
+is no session for it. Its page needs nothing from the proxy in front but the usual WebSocket
+upgrade for `/web/ws`.
 
 ## Protocol (version 1)
 
@@ -160,16 +206,20 @@ Errors: HTTP 4xx/5xx with `{"error": "words"}`.
 - `GET /api/books` -> `{"books": [{"id", "name", "description", "role": "view"|"edit", "entries": [ENTRY]}]}`:
   the shared address books the person is in (by name, or through a user group), by name, with
   what they may do in each (shared with them in two ways, the one that lets more; an administrator
-  may edit any) and their computers; whom else a book is shared with is not said.
+  or a device manager may edit any) and their computers; whom else a book is shared with is not said.
 - `POST /api/books/ID/entries` `{"name", "address", "tags", "note"}` -> `{"entry": ENTRY}`;
   `PUT /api/books/ID/entries/EID` (each field left as it is when not sent) -> `{"entry": ENTRY}`;
-  `DELETE /api/books/ID/entries/EID` -> `{}`: for those the book lets edit, and administrators.
+  `DELETE /api/books/ID/entries/EID` -> `{}`: for those the book lets edit, administrators and
+  device managers.
   A book not shared with the person is `404` as one that is not there; one they may only view,
   `403`. `tags` is a list or words with commas between them.
 
 ENTRY = `{"id", "name", "address", "tags": [words], "note"}` (no password: addresses are an ID, as
 `123 456 789` or `123456789@relay.example.com:21116`, or an SSH address, as `user@host:2222`).
-USER = `{"name", "display", "email", "admin": bool, "groups": [names], "totp": bool}`.
+USER = `{"name", "display", "email", "role": "admin"|"devices"|"people"|"auditor"|"", "admin": bool, "groups": [names], "totp": bool}`
+(`admin`: the role is `admin`; an older server sends it alone, and the team's record keeps it
+beside `role`, so an older server or console still knows its administrators and takes the other
+role holders for members; a record or a request without `role` reads `"admin": true` as one).
 TEAM = `{"name", "logo": DATA_URL or "", "relay": "HOST[:PORT]" or "", "url"}`.
 
 ### Devices
@@ -209,17 +259,23 @@ EVENT = `{"time", "kind": "in"|"out"|"refused"|"file", "how": "team"|"password"|
   never a secret. A change of a device names it in `device` and `device_name`.
 - `token`: an API token made ("API token deploy made (administration)") or revoked.
 
-### Administration (an administrator's session, or an API token)
+### Administration (the session of someone with a role, as far as it reaches; or an API token)
+
+What each role may ask is under Roles above; the rest is `403`. A device manager gets the users as
+`{"users": [{"name", "display"}]}` and the groups as `{"groups": [{"name"}]}`.
 
 - `GET|POST /api/admin/users`, `PUT|DELETE /api/admin/users/NAME`
-  (`{"name", "display", "email", "admin", "groups", "password"?, "password_clear"?, "disabled", "totp"?, "totp_reset"?}`;
+  (`{"name", "display", "email", "role", "groups", "password"?, "password_clear"?, "disabled", "totp"?, "totp_reset"?}`;
+  `"role"` is `admin`, `devices`, `people`, `auditor` or `""` for none, given or taken only by an
+  administrator; in its place `"admin": true` makes an administrator and `"admin": false` takes
+  that away, leaving another role as it is;
   `"totp": true` makes an authenticator and answers with `totp_secret`, `totp_uri`, `totp_qr` and
   `backup_codes` once; `totp_reset` takes the backup codes away too). The list has
   `"backup_codes": N`, how many are left. `POST /api/admin/users/NAME/backup-codes` ->
   `{"backup_codes": [..], "user"}`: a new set for someone with an authenticator. Single sign-on
   finds a person by the issuer and subject it linked, else by an email the provider says it
   verified, in an allowed domain, and links it only to an account with no password,
-  authenticator or administrator's rights.
+  authenticator or role.
 - `GET|POST /api/admin/groups`, `DELETE /api/admin/groups/NAME`; the same for `/api/admin/device-groups`
   (a device group has a `policy`).
 - `GET /api/admin/devices`, `PUT|DELETE /api/admin/devices/ID` (`{"name", "group", "owner", "note",
@@ -271,8 +327,9 @@ A script manages the team with a token an administrator made in the console (API
   authenticator set up or reset, no new email address for an account with a password (a link to
   set a new one would go there), no invitation, no backup codes, and no API tokens (only an
   administrator signed in manages those). Otherwise `403`.
-- A token acts for the administrator who made it, while they are one: taken their rights (or
-  disabled), it gets `403`; removed, their tokens go with them. Expired or revoked, `401`.
+- A token acts for the administrator who made it, while they are one: given another role or none
+  (or disabled), it gets `403`; removed, their tokens go with them. Expired or revoked, `401`. Only
+  an administrator signed in makes and revokes them; an auditor sees the list.
 - A token is no session: `/api/login`, `/api/me`, `/api/devices`, `/api/ticket`, `/api/book`,
   `/api/books` (and a book's entries there) and `/api/logout` do not take it. A script changes a
   shared book's computers with `PUT /api/admin/books/ID` and its `entries`: `read` may only get the

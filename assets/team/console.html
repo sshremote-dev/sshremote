@@ -85,17 +85,19 @@
       <button class="btn icon" id="menubtn" type="button" aria-expanded="false" aria-controls="nav" aria-label="Menu" data-t-aria-label="Menu" title="Menu" data-t-title="Menu"></button>
     </div>
     <nav class="nav" id="nav" aria-label="Sections" data-t-aria-label="Sections">
-      <a href="#mine" data-view="mine" class="useronly"><span data-t="Your computers">Your computers</span></a>
-      <a href="#devices" data-view="devices" class="adminonly"><span data-t="Devices">Devices</span></a>
-      <a href="#users" data-view="users" class="adminonly"><span data-t="Users">Users</span></a>
-      <a href="#groups" data-view="groups" class="adminonly"><span data-t="Groups">Groups</span></a>
-      <a href="#dgroups" data-view="dgroups" class="adminonly"><span data-t="Device groups">Device groups</span></a>
-      <a href="#rules" data-view="rules" class="adminonly"><span data-t="Access rules">Access rules</span></a>
+      <a href="#mine" data-view="mine"><span data-t="Your computers">Your computers</span></a>
+      <a href="#devices" data-view="devices"><span data-t="Devices">Devices</span></a>
+      <a href="#users" data-view="users"><span data-t="Users">Users</span></a>
+      <a href="#groups" data-view="groups"><span data-t="Groups">Groups</span></a>
+      <a href="#dgroups" data-view="dgroups"><span data-t="Device groups">Device groups</span></a>
+      <a href="#rules" data-view="rules"><span data-t="Access rules">Access rules</span></a>
       <a href="#books" data-view="books"><span data-t="Address books">Address books</span></a>
-      <a href="#enroll" data-view="enroll" class="adminonly"><span data-t="Enrollment">Enrollment</span></a>
-      <a href="#apitokens" data-view="apitokens" class="adminonly"><span data-t="API tokens">API tokens</span></a>
-      <a href="#audit" data-view="audit" class="adminonly"><span data-t="Audit log">Audit log</span></a>
-      <a href="#settings" data-view="settings" class="adminonly"><span data-t="Settings">Settings</span></a>
+      <a href="#enroll" data-view="enroll"><span data-t="Enrollment">Enrollment</span></a>
+      <a href="#apitokens" data-view="apitokens"><span data-t="API tokens">API tokens</span></a>
+      <a href="#audit" data-view="audit"><span data-t="Audit log">Audit log</span></a>
+      <a href="#settings" data-view="settings"><span data-t="Settings">Settings</span></a>
+      <!-- The team's computers in this browser (the web page under this server's address). -->
+      <a href="web/" id="navweb"><span data-t="In the browser">In the browser</span></a>
     </nav>
     <div class="foot">
       <a class="me" href="#account" data-view="account" title="Your account" data-t-title="Your account"><span class="avatar" id="meinitial"></span><div><b id="mename"></b><small id="merole"></small></div></a>
@@ -104,12 +106,13 @@
   </aside>
 
   <main class="main" id="main">
-    <!-- A person's own computers (not an administrator). -->
+    <!-- A person's own computers (for everyone but the administrators). -->
     <section class="view" id="v-mine" hidden aria-labelledby="h-mine">
       <header class="vhead">
         <div class="vtitle"><h1 id="h-mine" tabindex="-1"><span data-t="Your computers">Your computers</span> <span class="count" id="minecount"></span></h1>
-          <p class="sub" data-t="The team's computers you may reach. Open them in the SSH Remote app, signed in to the team (Settings, Team).">The team's computers you may reach. Open them in the SSH Remote app, signed in to the team (Settings, Team).</p></div>
-        <div class="tools"><div class="search"><input type="search" id="msearch" placeholder="Search" data-t-placeholder="Search" aria-label="Search the computers" data-t-aria-label="Search the computers" autocomplete="off"></div></div>
+          <p class="sub" data-t="The team's computers you may reach. Open them in the SSH Remote app, signed in to the team (Settings, Team), or here in the browser.">The team's computers you may reach. Open them in the SSH Remote app, signed in to the team (Settings, Team), or here in the browser.</p></div>
+        <div class="tools"><div class="search"><input type="search" id="msearch" placeholder="Search" data-t-placeholder="Search" aria-label="Search the computers" data-t-aria-label="Search the computers" autocomplete="off"></div>
+          <a class="btn solid" href="web/" data-t="Open in the browser">Open in the browser</a></div>
       </header>
       <div id="mine"></div>
     </section>
@@ -122,7 +125,7 @@
           <div class="search"><input type="search" id="dsearch" placeholder="Name, ID, group or system" data-t-placeholder="Name, ID, group or system" aria-label="Search the devices" data-t-aria-label="Search the devices" autocomplete="off"></div>
           <select id="dfilter" aria-label="Device group" data-t-aria-label="Device group"></select>
           <select id="downer" aria-label="Owner" data-t-aria-label="Owner"></select>
-          <a class="btn solid" href="#enroll" data-t="Add computers">Add computers</a>
+          <a class="btn solid" id="daddlink" href="#enroll" data-t="Add computers">Add computers</a>
         </div>
       </header>
       <div id="devices"></div>

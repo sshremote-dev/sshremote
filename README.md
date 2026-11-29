@@ -595,7 +595,10 @@ log of every session, sign-in and change (CSV too).
 
 A signed-in person opens a team computer with no password: the server gives a ticket for five
 minutes, bound to the person's own device, and the computer checks it with a key only it and the
-server hold (the relay sees nothing it can use). Their own list of computers can be kept on the
+server hold (the relay sees nothing it can use). In a browser too: the team server serves the web
+page under its own address (`/web/`), where someone signed in to the console opens the computers
+the rules let them reach, the server giving the ticket and connecting for them (no ID or password
+is typed there, and nobody else's computers can be opened through it). Their own list of computers can be kept on the
 server, sealed on the device with a passphrase the server never sees. See [docs/team.md](docs/team.md).
 
 ```sh

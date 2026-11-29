@@ -27,6 +27,16 @@ const LOGO: &str = include_str!("../site/favicon.svg");
 /// The name the browser picks for a shell on the gateway's own computer.
 const HERE: &str = "This computer";
 
+/// A team server serving this page under its own address (`/web/`): its people open the team's
+/// computers the rules let them reach, signed in through its console (the browser's session).
+pub trait TeamGate: Send + Sync {
+    /// The team's name and the computers the person of `session` may reach.
+    fn devices(&self, session: &str, who: IpAddr) -> Result<serde_json::Value, String>;
+    /// A password that is a ticket for `device`, bound to this process's device key, and the
+    /// relay to reach it through.
+    fn ticket(&self, session: &str, device: &str, who: IpAddr) -> Result<(String, String), String>;
+}
+
 struct Gate {
     password: String,
     /// Only computers by ID: no shells or hosts of the gateway's own (a public gateway).
@@ -39,6 +49,8 @@ struct Gate {
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Open sockets by address, so one browser (or one attacker) cannot take them all.
     sockets: Mutex<HashMap<IpAddr, usize>>,
+    /// Served by a team server: its people only, the team's computers only.
+    team: Option<Arc<dyn TeamGate>>,
 }
 
 /// Connections served at once, and sockets from one address: enough for many tabs, not for a flood.
@@ -102,6 +114,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         local,
         failures: Mutex::new(HashMap::new()),
         sockets: Mutex::new(HashMap::new()),
+        team: None,
     });
     let server = TcpListener::bind(&listen).map_err(|e| format!("{listen}: {e}"))?;
     eprintln!("sshremote web: on http://{listen}/");
@@ -125,6 +138,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// A connection a team server hands over (its path is `/web...`): the page and its sockets, for
+/// the team's people.
+pub fn serve_team(conn: TcpStream, team: Arc<dyn TeamGate>) {
+    static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+    // Its visitors are not the person this program runs as.
+    crate::transport::serve_others();
+    let gate = GATE.get_or_init(|| Gate {
+        password: crate::sys::hex(&crate::sys::random(24)),
+        id_only: true,
+        relay: crate::access::DEFAULT_RELAY.into(),
+        local: None,
+        failures: Mutex::new(HashMap::new()),
+        sockets: Mutex::new(HashMap::new()),
+        team: Some(team),
+    });
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = conn.set_nodelay(true);
+    if let Err(e) = serve(conn, gate) {
+        eprintln!("web: {e}");
+    }
 }
 
 struct Request {
@@ -202,7 +237,12 @@ fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
     match path {
         "" | "/" | "/index.html" => {
             // A gateway for IDs only says so on the page, which then asks for an ID alone.
-            let body = if gate.id_only { PAGE.replacen("<html lang=\"en\">", "<html lang=\"en\" data-id-only>", 1) } else { PAGE.to_string() };
+            let body = match (&gate.team, gate.id_only) {
+                // A team's page: its people's computers, after the console's sign-in.
+                (Some(_), _) => PAGE.replacen("<html lang=\"en\">", "<html lang=\"en\" data-id-only data-team>", 1),
+                (None, true) => PAGE.replacen("<html lang=\"en\">", "<html lang=\"en\" data-id-only>", 1),
+                (None, false) => PAGE.to_string(),
+            };
             page(&conn, &req, "text/html; charset=utf-8", body.as_bytes())
         }
         "/app.js" => page(&conn, &req, "text/javascript", APP_JS.as_bytes()),
@@ -473,6 +513,29 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
     let view = (size("w", 1280, 64, 7680), size("h", 720, 64, 4320));
     let term = (size("cols", 80, 2, 500), size("rows", 24, 1, 500));
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // A team's page: the person's session from the console; their computers, or one opened with a
+    // ticket the team server gives (nothing else: no IDs with passwords, no shells).
+    if let Some(team) = &gate.team {
+        let session = v.get("team").and_then(|t| t.get("session")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let device: Option<String> = v.get("open").and_then(|o| o.get("device")).and_then(|x| x.as_str()).map(|d| d.chars().filter(|c| c.is_ascii_digit()).collect());
+        let Some(device) = device else {
+            return match team.devices(&session, who) {
+                Ok(list) => send_json(&w, serde_json::json!({ "teamIn": list })),
+                Err(e) => send_json(&w, serde_json::json!({ "error": e, "teamSignin": true })),
+            };
+        };
+        if !crate::access::valid_id(&device) {
+            return send_json(&w, serde_json::json!({ "error": n!("An ID is 9 digits.") }));
+        }
+        let (password, relay) = match team.ticket(&session, &device, who) {
+            Ok(t) => t,
+            Err(e) => return send_json(&w, serde_json::json!({ "error": e })),
+        };
+        let name = v.get("open").and_then(|o| o.get("name")).and_then(|x| x.as_str()).map(crate::pointers::clean_name).filter(|n| !n.is_empty());
+        let addr = crate::net::Address { id: device.clone(), relay, for_whom: Some(who) };
+        let open = Open { name: name.unwrap_or_else(|| format!("ID {}", crate::computers::spaced(&device))), agent: crate::transport::Target::Direct { addr, password }, lazy: false, shell: None };
+        return client(r, w, open, view, term).map(|_| ());
+    }
     // A computer by its remote access ID: its own password is the sign-in, checked by the computer.
     if v.get("id").is_some() {
         let id: String = text("id").chars().filter(|c| c.is_ascii_digit()).collect();
