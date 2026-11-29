@@ -49,7 +49,7 @@ settings a device group keeps: whether a password lets anyone in at all besides 
 asking, rights, recording, idle end, straight connections, LAN), enrollment tokens (with a group,
 an expiry and a number of uses, and the installer lines for Windows, macOS and Linux that join with
 them), shared address books (below), API tokens (for scripts: a name, a scope and an expiry; shown
-once, revoked at a click), the audit log (connections, ends, refusals, file transfers, sign-ins and
+once, revoked at a click; never for passwords, two-step sign-in or roles), the audit log (connections, ends, refusals, file transfers, sign-ins and
 wrong ones, lockouts, and every change made in the console, with who made it; filter and download
 as CSV), and settings
 (team name and logo shown in the app, the relay its computers use, OpenID Connect, LDAP, email,
@@ -98,8 +98,10 @@ it in the user's dialog (Administrator, Device manager, People manager, Auditor,
   keeps) and makes or revokes API tokens. The team keeps one at least: the last one is not
   removed, disabled or given another role.
 - **Device manager** (`devices`): the devices (rename, move, owner, note, disable, end their
-  sessions, remove), the device groups and their policies, enrollment tokens and their installer
-  lines, and every shared address book, as an administrator. Of the people only their names (to
+  sessions, remove), the device groups, enrollment tokens and their installer lines, and every
+  shared address book, as an administrator. What decides who reaches a computer and how stays an
+  administrator's: a group's policy, removing a group that access rules name or whose policy holds
+  computers, and moving a computer to a group with another policy or rules. Of the people only their names (to
   give a device an owner and share a book); no accounts, groups, access rules, audit log, settings
   or API tokens.
 - **People manager** (`people`): users and groups: adds, renames, disables and removes users,

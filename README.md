@@ -488,10 +488,14 @@ password and settings. It reads the screen from the display hardware (DRM/KMS: l
 directly, tiled or compressed ones through the GPU with EGL; the pointer from its own plane) and
 types and clicks through virtual input devices (uinput) on the system's keyboard layout, so it
 works with any greeter or compositor: GDM, greetd, SDDM, LightDM, GNOME's or KDE's lock screen.
-Viewers there get the keyboard and mouse only. Once the desktop is unlocked or someone signs in,
-the viewer moves on to the person's own remote access (with terminals, files and the clipboard),
-and back to the lock screen when it locks; the copy follows the person's updates, downloaded and
-checked against the release signature like any update.
+Viewers there get the keyboard and mouse only (no programs, chat or requests without a password,
+as nobody there can answer them), straight on the network as through the relay. Once the desktop
+is unlocked or someone signs in, the viewer moves on to the person's own remote access (with
+terminals, files and the clipboard), and back to the lock screen when it locks; another person's
+open desktop is never served by it. The copy follows the person's updates, downloaded and checked
+against the release signature like any update. A Mac's login window is served the same way, by a
+copy of the app only root can change (`/Library/Application Support/SSH Remote/login-window`)
+that follows the person's app.
 
 ```sh
 sshremote remote-access            # this computer's ID, password and state
