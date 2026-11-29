@@ -84,11 +84,13 @@ pub struct WithCameras {
     screen: Box<dyn Capture>,
     cams: Vec<Cam>,
     cam: Option<(usize, Camera)>,
+    /// Why the camera shown stopped, for the viewer (the screen is shown again).
+    lost: Option<String>,
 }
 
 impl WithCameras {
     pub fn new(screen: Box<dyn Capture>, cams: Vec<Cam>) -> WithCameras {
-        WithCameras { screen, cams, cam: None }
+        WithCameras { screen, cams, cam: None, lost: None }
     }
 
     /// The screen's monitors as the viewer counts them (one, where it tells none).
@@ -202,7 +204,16 @@ impl Capture for WithCameras {
         self.now_mut().set_density(d)
     }
     fn grab(&mut self) -> Result<Option<Image>, String> {
-        self.now_mut().grab()
+        // A camera that stops (unplugged, taken by another program, turned off) ends its picture,
+        // not the session: the screen comes back.
+        match self.cam.as_mut() {
+            Some((_, c)) => c.grab().or_else(|e| {
+                self.cam = None;
+                self.lost = Some(crate::lang::fill(n!("The camera stopped: {}"), &[&e]));
+                Ok(None)
+            }),
+            None => self.screen.grab(),
+        }
     }
     fn recycle(&mut self, img: Image) {
         if self.cam.is_none() {
@@ -216,7 +227,7 @@ impl Capture for WithCameras {
         self.screen.set_waker(wake)
     }
     fn notice(&mut self) -> Option<String> {
-        self.screen.notice()
+        self.lost.take().or_else(|| self.screen.notice())
     }
     // A camera does not wake the agent: it is looked at every millisecond while shown.
     fn wakes(&self) -> bool {
@@ -233,7 +244,12 @@ impl Capture for WithCameras {
         if self.cam.is_some() { (None, None) } else { self.screen.pointer() }
     }
     fn input(&mut self, ev: Input) -> Result<(), String> {
-        self.now_mut().input(ev)
+        match ev {
+            // What is let go of goes to the screen, where it was pressed (a camera takes no keys,
+            // and a key held there would stay down).
+            Input::KeyState { down: false, .. } | Input::Button { pressed: false, .. } if self.cam.is_some() => self.screen.input(ev),
+            ev => self.now_mut().input(ev),
+        }
     }
     fn commit_text(&mut self, text: &str) -> bool {
         self.now_mut().commit_text(text)
@@ -418,8 +434,11 @@ mod win {
             let (ready_tx, ready) = mpsc::channel::<Result<(), String>>();
             std::thread::spawn(move || {
                 let reader = match open_reader(&source) {
+                    // Opened too late (the wait was given up): let go at once, its light off.
                     Ok(r) => {
-                        let _ = ready_tx.send(Ok(()));
+                        if ready_tx.send(Ok(())).is_err() {
+                            return;
+                        }
                         r
                     }
                     Err(e) => {
@@ -438,7 +457,13 @@ mod win {
                     }
                 }
             });
-            ready.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| format!("{} did not open", cam.name))??;
+            match ready.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(r) => r?,
+                Err(_) => {
+                    stop.store(true, Ordering::Release);
+                    return Err(format!("{} did not open", cam.name));
+                }
+            }
             Ok(Stream { latest, failed, stop })
         }
 

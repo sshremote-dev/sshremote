@@ -397,20 +397,37 @@ impl X11 {
 
     /// The shown monitor's pixels (BGRx rows).
     fn read(&mut self) -> Result<Vec<u8>, String> {
-        let (x, y, w, h) = self.area();
-        if let Some(shm) = &self.shm {
-            let got = self.conn.shm_get_image(self.root, x, y, w as u16, h as u16, !0, ImageFormat::Z_PIXMAP.into(), shm.seg, 0).map_err(err).and_then(|c| c.reply().map_err(err));
-            if got.is_ok() && w * h * 4 <= shm.size {
-                // SAFETY: the server wrote w*h*4 bytes into the segment, which is that large.
-                return Ok(unsafe { std::slice::from_raw_parts(shm.addr as *const u8, w * h * 4) }.to_vec());
+        // Twice at most: the screen may have changed under it (someone at it set another
+        // resolution, a monitor went), which is looked up again before the second.
+        let mut again = false;
+        loop {
+            let (x, y, w, h) = self.area();
+            let mut shm_failed = false;
+            if let Some(shm) = &self.shm {
+                let got = self.conn.shm_get_image(self.root, x, y, w as u16, h as u16, !0, ImageFormat::Z_PIXMAP.into(), shm.seg, 0).map_err(err).and_then(|c| c.reply().map_err(err));
+                if got.is_ok() && w * h * 4 <= shm.size {
+                    // SAFETY: the server wrote w*h*4 bytes into the segment, which is that large.
+                    return Ok(unsafe { std::slice::from_raw_parts(shm.addr as *const u8, w * h * 4) }.to_vec());
+                }
+                shm_failed = true;
             }
-            self.shm = None;
+            let got = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w as u16, h as u16, !0).map_err(err).and_then(|c| c.reply().map_err(err));
+            match got {
+                Ok(r) if r.data.len() >= w * h * 4 => {
+                    // Shared memory that fails where plain asking works is not used again.
+                    if shm_failed {
+                        self.shm = None;
+                    }
+                    return Ok(r.data);
+                }
+                _ if !again => {
+                    again = true;
+                    self.screen_changed();
+                }
+                Ok(_) => return Err("the X server sends pixels of another size".into()),
+                Err(e) => return Err(e),
+            }
         }
-        let r = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w as u16, h as u16, !0).map_err(err)?.reply().map_err(err)?;
-        if r.data.len() < w * h * 4 {
-            return Err("the X server sends pixels of another size".into());
-        }
-        Ok(r.data)
     }
 
     /// The pointer, over `px` (the shown monitor's pixels): its picture where it is.

@@ -55,6 +55,9 @@
          program's own update does, so the new one goes in without a restart; the next install
          or start removes it, and an uninstall after its files. -->
     <CustomAction Id="SetCmd" Property="CMDEXE" Value="[System64Folder]cmd.exe"/>
+    <!-- Undone if the install rolls back (a step after it failed): the program moved aside comes
+         back, the newest first, as Windows Installer knows nothing of the move. -->
+    <CustomAction Id="UndoMoveAside" Property="CMDEXE" ExeCommand="/c for /f &quot;delims=&quot; %f in ('dir /b /o-d &quot;[INSTALLDIR]sshremote-*.old.exe&quot; 2^&gt;nul') do if not exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]%f&quot; &quot;[INSTALLDIR]sshremote.exe&quot;" Execute="rollback" Impersonate="no" Return="ignore"/>
     <CustomAction Id="MoveAside" Property="CMDEXE" ExeCommand="/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
     <CustomAction Id="MoveAsideToRemove" Property="CMDEXE" ExeCommand="/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
     <CustomAction Id="CleanUp" Property="CMDEXE" ExeCommand="/c ping -n 6 127.0.0.1 &gt;nul &amp; del /f /q &quot;[INSTALLDIR]sshremote*.old.exe&quot; &amp; rmdir &quot;[INSTALLDIR]&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
@@ -65,7 +68,8 @@
          4000, InstallFinalize 6600. -->
     <InstallExecuteSequence>
       <Custom Action="SetCmd" Sequence="1499"/>
-      <Custom Action="MoveAside" Sequence="1501">OLDER_FOUND OR (Installed AND NOT REMOVE)</Custom>
+      <Custom Action="UndoMoveAside" Sequence="1501">OLDER_FOUND OR (Installed AND NOT REMOVE)</Custom>
+      <Custom Action="MoveAside" Sequence="1502">OLDER_FOUND OR (Installed AND NOT REMOVE)</Custom>
       <Custom Action="BeforeRemove" Sequence="3490">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="MoveAsideToRemove" Sequence="3491">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="CleanUp" Sequence="3510">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>

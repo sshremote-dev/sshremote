@@ -649,7 +649,12 @@ impl Gnome {
     /// Input for a stream chosen in the portal dialog goes through the portal.
     fn portal_input(&self, ev: Input) -> Result<(), String> {
         let Some(p) = &self.portal else { return Ok(()) };
-        p.input(ev, self.desk)
+        // A window's picture is cut out of its stream's buffers: the stream's coordinates.
+        let ev = match ev {
+            Input::Move { x, y } => Input::Move { x: x + self.origin.0 as f64, y: y + self.origin.1 as f64 },
+            ev => ev,
+        };
+        p.input(ev, (self.desk.0 + self.origin.0.max(0) as usize, self.desk.1 + self.origin.1.max(0) as usize))
     }
 
     fn native(&self) -> bool {
@@ -1377,10 +1382,11 @@ impl Capture for Gnome {
             Input::Move { x, y } => {
                 let x = x.clamp(0.0, self.desk.0 as f64 - 1.0);
                 let y = y.clamp(0.0, self.desk.1 as f64 - 1.0);
-                // A program is cut out of the monitor stream, whose coordinates the pointer uses.
+                // A program is cut out of the monitor stream, and a window out of its larger
+                // buffers, whose coordinates the pointer uses.
                 let (x, y) = match &self.app {
                     Some(a) => (x + a.area.l as f64, y + a.area.t as f64),
-                    None => (x, y),
+                    None => (x + self.origin.0 as f64, y + self.origin.1 as f64),
                 };
                 notify!(self, "NotifyPointerMotionAbsolute", &(self.stream_path.as_str(), x, y))
             }

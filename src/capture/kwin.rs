@@ -121,7 +121,8 @@ fn connect() -> Result<(Connection, EventQueue<State>, State), String> {
 fn outputs() -> Vec<(String, (i32, i32), (i32, i32))> {
     let mut cmd = std::process::Command::new("kscreen-doctor");
     cmd.arg("-j").env("QT_QPA_PLATFORM", "wayland").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else { return Vec::new() };
+    // Given a few seconds, as every desktop tool is: one that hangs never holds the session.
+    let Ok(out) = crate::display::run_tool(&mut cmd) else { return Vec::new() };
     let Ok(all) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return Vec::new() };
     let num = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0).round() as i32;
     all["outputs"]

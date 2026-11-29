@@ -249,7 +249,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 .filter_map(|l| {
                     let file = l.get("file")?.as_str()?.to_string();
                     // Files stay inside the extension's folder.
-                    if file.contains("..") || file.starts_with('/') || file.contains(':') {
+                    if file.contains("..") || file.starts_with('/') || file.contains([':', '\\']) {
                         return None;
                     }
                     Some(LayerDef {
@@ -261,7 +261,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let main = v.get("main").and_then(|x| x.as_str()).filter(|f| !f.contains("..") && !f.starts_with('/') && !f.contains(':')).map(str::to_string);
+    let main = v.get("main").and_then(|x| x.as_str()).filter(|f| !f.contains("..") && !f.starts_with('/') && !f.contains([':', '\\'])).map(str::to_string);
     let commands = v
         .pointer("/contributes/commands")
         .and_then(|x| x.as_array())
@@ -716,7 +716,7 @@ fn read_layers() -> Vec<(String, String, bool)> {
 /// An extension layer's file on disk, for an `ext:` source; anything else as it is.
 pub fn resolve(src: &str) -> String {
     match src.strip_prefix("ext:").and_then(|r| r.split_once('/')) {
-        Some((id, file)) if valid_id(id) && !file.contains("..") => {
+        Some((id, file)) if valid_id(id) && !file.contains("..") && !file.starts_with('/') && !file.contains([':', '\\']) => {
             root().map_or_else(|| src.to_string(), |r| r.join(id).join(file).to_string_lossy().into_owned())
         }
         _ => src.to_string(),
@@ -807,13 +807,26 @@ fn verify(data: &[u8], sig: &[u8]) -> Result<(), String> {
 
 /// Checks `data` against an ssh signature by one of `keys` in `namespace`.
 pub(crate) fn verify_with(data: &[u8], sig: &[u8], keys: &[&str], namespace: &str) -> Result<(), String> {
-    // In this user's own settings folder: in the shared temp folder another user could put
-    // their own allowed signers in its place.
-    let base = crate::hosts::config_dir().ok_or("no settings folder")?;
-    let dir = base.join(format!("verify-{}-{:?}", std::process::id(), std::thread::current().id()));
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    // A folder of its own that nobody else can put their own allowed signers in, or swap for
+    // theirs: on Unix one made new, named at random and open to this user alone, in the temporary
+    // folder (whose sticky bit keeps others from moving it; the settings folder may be another
+    // person's, for root's copy at the login screen); on Windows in the user's settings folder.
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("sshremote-verify-{}", crate::sys::hex(&crate::sys::random(16))));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = {
+        let base = crate::hosts::config_dir().ok_or("no settings folder")?;
+        let dir = base.join(format!("verify-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        dir
+    };
     let signers = dir.join("allowed_signers");
     let sig_file = dir.join("index.sig");
     let data_file = dir.join("index");

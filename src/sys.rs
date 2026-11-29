@@ -255,7 +255,6 @@ pub fn now_secs() -> u64 {
 }
 
 /// Bytes as lowercase hex.
-#[cfg(any(feature = "remote", test))]
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -269,7 +268,6 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// `n` bytes from the system's random source.
-#[cfg(feature = "remote")]
 pub fn random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
     getrandom::getrandom(&mut b).expect("system random source");
@@ -386,22 +384,24 @@ pub fn free_space(path: &std::path::Path) -> Option<u64> {
 }
 
 /// Writes a file only this user may read, made so from the start (as ssh insists on for its
-/// configuration and keys, and as secrets need).
+/// configuration and keys, and as secrets need): a new file, never one already there or a link
+/// planted in its place, then put where it goes.
 pub fn write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+    write_whole(path, data, true, false).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// [`write_private`] for a file of the person's that may be a link they made (a dotfile kept
+/// elsewhere): written where it leads, made private before anything is written to it.
+pub fn write_private_through(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return write_private(path, data);
     }
-    o.open(path).and_then(|mut f| std::io::Write::write_all(&mut f, data)).map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    Ok(())
+    std::fs::OpenOptions::new().write(true).truncate(true).open(path).and_then(|mut f| std::io::Write::write_all(&mut f, data)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Keeps this computer awake, its screen on, for as long as it lives: during a session, on the

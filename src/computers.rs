@@ -215,7 +215,14 @@ fn with<R>(f: impl FnOnce(&mut Vec<Computer>) -> R) -> R {
 fn read() -> Vec<Computer> {
     let Some(path) = file() else { return Vec::new() };
     let mut list = match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text),
+        Ok(text) => {
+            let list = parse(&text);
+            // A list that cannot be read is kept aside, never written over by an empty one.
+            if list.is_empty() && serde_json::from_str::<Value>(&text).ok().is_none_or(|v| !v.is_array()) && !text.trim().is_empty() {
+                let _ = std::fs::copy(&path, path.with_extension(format!("json.unreadable-{}", crate::sys::now_secs())));
+            }
+            list
+        }
         Err(_) => from_older_files(path.parent()),
     };
     if take_in_old_tunnels(path.parent(), &mut list) {
@@ -333,7 +340,8 @@ fn write(list: &[Computer]) {
     }
     let text = serde_json::to_string_pretty(&Value::Array(list.iter().map(Computer::to_json).collect())).unwrap_or_default();
     // Written whole, then put in place: a crash never leaves half a list.
-    let part = path.with_extension("json.part");
+    // A name of this process's own: two writing at once never mix their words.
+    let part = path.with_extension(format!("json.{}.part", std::process::id()));
     if std::fs::write(&part, text).is_ok() {
         let _ = std::fs::rename(&part, &path);
     }

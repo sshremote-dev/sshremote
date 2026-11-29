@@ -224,6 +224,8 @@ impl Viewer {
             } else {
                 format!("{} | paint {:.1} ms", self.ctl.status(&self.label, self.fb.w, self.fb.h), self.paint_ms)
             };
+            // Names and words the host sent are in it: never escape sequences to this terminal.
+            let what = super::clean(&what);
             let chat = if self.unread > 0 { format!(" | chat: {} new (Ctrl+] c)", self.unread) } else { String::new() };
             format!("{tabs}| {what}{chat} | Ctrl+] menu ")
         };

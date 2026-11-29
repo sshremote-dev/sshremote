@@ -204,7 +204,10 @@ pub(super) struct Remote {
     /// Files copied there coming over for the clipboard here: the folder, fetches left, and the
     /// paths to put on the clipboard.
     pub(super) clip_in: Option<(Vec<u32>, Vec<std::path::PathBuf>)>,
-    pub(super) batches: u32,
+    /// What this viewer asked the host for: the downloads' tags and pictures of the screen not yet
+    /// come. Files and pictures nobody here asked for are not kept.
+    pub(super) asked: std::collections::HashSet<u32>,
+    pub(super) snaps_asked: u32,
     /// A voice call (`chat::CALL_*`), and while talking the microphone here and a player for theirs.
     pub(super) call: u8,
     call_mic: Option<crate::audio::Capture>,
@@ -474,7 +477,8 @@ impl Remote {
             pasting: None,
             term_drops: Vec::new(),
             clip_in: None,
-            batches: 0,
+            asked: Default::default(),
+            snaps_asked: 0,
             call: crate::chat::CALL_ENDED,
             call_mic: None,
             call_player: None,
@@ -610,6 +614,13 @@ impl Remote {
     }
 
     pub(super) fn send(&mut self, m: ToAgent) -> Result<(), String> {
+        match &m {
+            ToAgent::Fetch { tag, .. } | ToAgent::FetchFrom { tag, .. } => {
+                self.asked.insert(*tag);
+            }
+            ToAgent::Snapshot => self.snaps_asked += 1,
+            _ => {}
+        }
         self.sess.send(m).map_err(|e| t!("connection lost: {}", e))
     }
 
@@ -654,7 +665,11 @@ impl Remote {
     }
 
     pub(super) fn notify(&mut self, text: &str) {
-        self.toasts.push(text);
+        // A notice is a line or two: a host's longer words are cut, never laid out whole each frame.
+        match text.char_indices().nth(600) {
+            Some((at, _)) => self.toasts.push(&format!("{}\u{2026}", &text[..at])),
+            None => self.toasts.push(text),
+        }
     }
 
     /// One UI pass: network, input, picture and toolbar. An error ends the session.
@@ -903,6 +918,7 @@ impl Remote {
                 Ok(Ev::Net(ToClient::Trusted(token))) => self.trusted(token),
                 Ok(Ev::Net(ToClient::Unelevated)) => self.unelevated = true,
                 Ok(Ev::Net(ToClient::FileFrom { id, from })) => self.file_from(id, from)?,
+                Ok(Ev::Net(ToClient::FetchStart { id, tag, .. } | ToClient::FetchAt { id, tag, .. })) if !self.asked.contains(&tag) => self.send(ToAgent::FetchCancel { id, tag })?,
                 Ok(Ev::Net(ToClient::FetchAt { id, size, tag, from, name })) => self.fetch_at(id, size, tag, from, name)?,
                 Ok(Ev::Net(ToClient::Frame(f))) => {
                     let resized = self.fb.apply(&f).map_err(|e| e.to_string())?;
@@ -917,6 +933,8 @@ impl Remote {
                     }
                 }
                 Ok(Ev::Net(ToClient::Pong(t))) => self.ctl.pong(t),
+                // A pointer of no size or bigger than any is left out (the graphics refuse it).
+                Ok(Ev::Net(ToClient::PointerShape { w, h, .. })) if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) => {}
                 Ok(Ev::Net(ToClient::PointerShape { w, h, hot_x, hot_y, rgba })) => {
                     let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let size = Vec2::new(w as f32, h as f32);
@@ -990,7 +1008,11 @@ impl Remote {
                         }
                     }
                 }
-                Ok(Ev::Net(ToClient::Snapshot(png))) => self.notify(&crate::lang::tr_msg(&crate::session::save_snapshot(&png))),
+                Ok(Ev::Net(ToClient::Snapshot(png))) if self.snaps_asked > 0 => {
+                    self.snaps_asked -= 1;
+                    self.notify(&crate::lang::tr_msg(&crate::session::save_snapshot(&png)));
+                }
+                Ok(Ev::Net(ToClient::Snapshot(_))) => {}
                 Ok(Ev::Net(ToClient::Chat(t))) => {
                     // A message is cut where a chat stops being one.
                     let t = crate::chat::trimmed(&t);
@@ -1769,8 +1791,13 @@ impl Remote {
     /// Where the call is now, as the computer says: answered (the microphone and speakers here
     /// join), declined or ended (they let go).
     pub(super) fn call_now(&mut self, state: u8) {
-        use crate::chat::{CALL_DECLINED, CALL_ENDED, CALL_TALKING};
+        use crate::chat::{CALL_DECLINED, CALL_ENDED, CALL_RINGING, CALL_TALKING};
         let was = self.call;
+        // Only a call made from here is answered there: a host never opens the microphone here
+        // by itself, nor twice.
+        if state == CALL_TALKING && was != CALL_RINGING || ![CALL_ENDED, CALL_TALKING, CALL_DECLINED].contains(&state) {
+            return;
+        }
         self.call = state;
         if state == CALL_TALKING {
             match crate::audio::microphone() {

@@ -966,6 +966,12 @@ fn new_session(s: &mut Store, user: &str, app: bool) -> (String, u64) {
     s.sessions.retain(|_, x| x.expires > now);
     let token = super::new_secret();
     let expires = now + if app { APP_SECS } else { CONSOLE_SECS };
+    // A person keeps a few dozen at most (each browser and app they sign in from): the one
+    // ending first goes, so signing in over and over never grows the record.
+    while s.sessions.values().filter(|x| x.user == user).count() >= 50 {
+        let Some(h) = s.sessions.iter().filter(|(_, x)| x.user == user).min_by_key(|(_, x)| x.expires).map(|(h, _)| h.clone()) else { break };
+        s.sessions.remove(&h);
+    }
     s.sessions.insert(secret_hash(&token), Session { user: user.to_string(), expires, app });
     (token, expires)
 }
@@ -1412,7 +1418,9 @@ impl Team {
     fn failed(&self, req: &Req, kind: &str, name: &str, words: &str) {
         let now = now();
         let name = clean(name, 64);
-        let key = format!("{kind}\n{}\n{}", address_key(req.who), name.to_lowercase());
+        // An address held off is written once a minute, whatever names it goes on typing.
+        let by_address = kind == "locked" && words == n!("too many wrong tries from this address");
+        let key = if by_address { format!("{kind}\n{}", address_key(req.who)) } else { format!("{kind}\n{}\n{}", address_key(req.who), name.to_lowercase()) };
         {
             let mut f = lock(&self.failed);
             f.retain(|_, at| now.saturating_sub(*at) < FAILED_SECS);
@@ -1454,9 +1462,13 @@ impl Team {
             at.retain(|x| now.saturating_sub(*x) < TRIES_SECS);
             !at.is_empty()
         });
-        // However many addresses someone has, the record of them stays small.
-        if t.len() >= 100_000 && !t.contains_key(key) {
-            return false;
+        // However many addresses someone has, the record of them stays small: the one tried
+        // longest ago makes room (refusing the new one would shut everyone else out).
+        if t.len() >= 100_000
+            && !t.contains_key(key)
+            && let Some(old) = t.iter().min_by_key(|(_, at)| at.last().copied().unwrap_or(0)).map(|(k, _)| k.clone())
+        {
+            t.remove(&old);
         }
         let at = t.entry(key.to_string()).or_default();
         if at.len() >= most {
@@ -1608,7 +1620,12 @@ fn listen(server: TcpListener, team: Arc<Team>) {
         });
     }
     static FROM: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-    for conn in server.incoming().flatten() {
+    for conn in server.incoming() {
+        // Out of descriptors, say: a moment's rest, not a loop that takes a whole core.
+        let Ok(conn) = conn else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         // Over the limit the connection is closed at once, before a thread is spent on it.
         if CONNECTIONS.fetch_add(1, Ordering::Relaxed) >= MOST_CONNECTIONS {
             CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
@@ -2283,13 +2300,14 @@ impl Team {
         let d = s.devices.get(&id).cloned().ok_or_else(|| fail(404, "that computer is not in the team (any more): it may have left it"))?;
         let got = s.reach(&me, &d);
         drop(s);
-        let from = if viewer.is_empty() { req.who.to_string() } else { viewer.clone() };
+        // Where the request came from, always; the computer the person says they use beside it.
+        let from = req.who.to_string();
         if d.disabled {
-            self.audit(&[json!({"time": now(), "kind": "refused", "how": "team", "user": me.name, "from": from, "device": d.id, "device_name": d.name, "words": "this computer is disabled in the team"})]);
+            self.audit(&[json!({"time": now(), "kind": "refused", "how": "team", "user": me.name, "from": from, "viewer": viewer, "device": d.id, "device_name": d.name, "words": "this computer is disabled in the team"})]);
             return Err(fail(403, "this computer is disabled in the team"));
         }
         let Some((rights, ask)) = got else {
-            self.audit(&[json!({"time": now(), "kind": "refused", "how": "team", "user": me.name, "from": from, "device": d.id, "device_name": d.name, "words": "no access rule"})]);
+            self.audit(&[json!({"time": now(), "kind": "refused", "how": "team", "user": me.name, "from": from, "viewer": viewer, "device": d.id, "device_name": d.name, "words": "no access rule"})]);
             return Err(fail(403, "no rule lets you reach this computer"));
         };
         let t = Ticket {
@@ -2305,7 +2323,7 @@ impl Team {
         };
         let ticket = t.encode();
         let tag = super::ticket_tag(&d.key, &ticket);
-        self.audit(&[json!({"time": now(), "kind": "ticket", "how": "team", "user": me.name, "from": from, "device": d.id, "device_name": d.name, "rights": rights, "ask": ask})]);
+        self.audit(&[json!({"time": now(), "kind": "ticket", "how": "team", "user": me.name, "from": from, "viewer": t.viewer, "device": d.id, "device_name": d.name, "rights": rights, "ask": ask})]);
         Ok(ok(json!({"ticket": ticket, "tag": tag, "expires": t.expires})))
     }
 
@@ -3194,6 +3212,7 @@ impl Team {
                 }
                 s.users.remove(name);
                 s.sessions.retain(|_, x| x.user != name);
+                s.links.retain(|_, l| l.user != name);
                 let who = format!("user:{name}");
                 s.rules.retain(|r| r.who != who);
                 // Their computers are nobody's now; the API tokens they made go with them.
@@ -3255,6 +3274,10 @@ impl Team {
                 if c.user.role != Role::Admin && s.rules.iter().any(|r| r.devices == format!("group:{g}")) {
                     return Err(fail(403, "access rules name this device group: only an administrator may remove it"));
                 }
+                // Its computers would be left without its policy, which is an administrator's too.
+                if c.user.role != Role::Admin && s.device_groups.get(g).is_some_and(|p| *p != Policy::default()) && s.devices.values().any(|d| d.group == g) {
+                    return Err(fail(403, "computers are in this device group and its policy holds them: only an administrator may remove it"));
+                }
                 if s.device_groups.remove(g).is_none() {
                     return Err(fail(404, "there is no such device group"));
                 }
@@ -3291,6 +3314,17 @@ impl Team {
                 let owner = v["owner"].as_str().map(str::trim);
                 if owner.is_some_and(|o| !o.is_empty() && !s.users.contains_key(o)) {
                     return Err(fail(400, "there is no such user"));
+                }
+                // Another group is another policy and other rules: who reaches the computer, and how,
+                // is an administrator's to change.
+                if c.user.role != Role::Admin
+                    && let (Some(g), Some(d)) = (group, s.devices.get(id))
+                    && g != d.group
+                {
+                    let named = |g: &str| !g.is_empty() && s.rules.iter().any(|r| r.devices == format!("group:{g}"));
+                    if s.policy(d) != s.device_groups.get(g).cloned().unwrap_or_default() || named(g) || named(&d.group) {
+                        return Err(fail(403, "only an administrator moves a computer to a group with another policy or access rules"));
+                    }
                 }
                 let d = s.devices.get_mut(id).ok_or_else(|| fail(404, "that computer is not in the team"))?;
                 let before = d.clone();
@@ -3563,6 +3597,10 @@ impl Team {
         if role != u.role && c.user.role != Role::Admin {
             return Err(fail(403, "only an administrator gives or takes a role"));
         }
+        // A role is a way to all a token is kept from (passwords, two-step sign-in, tokens).
+        if role != u.role && c.token.is_some() {
+            return Err(fail(403, "an API token cannot give or take a role"));
+        }
         u.role = role;
         if let Some(d) = v["disabled"].as_bool() {
             u.disabled = d;
@@ -3632,6 +3670,13 @@ impl Team {
         // A new password or a disabled account ends its sessions (but not the one making the change).
         if before.is_some() && (new_password || u.disabled) {
             s.sessions.retain(|h, x| x.user != name || *h == c.session);
+        }
+        // Links to set a password were for the account as it was: another name, address, role or
+        // password, or a disabled account, and they no longer work.
+        if let Some(b) = &before
+            && (b.name != u.name || !b.email.eq_ignore_ascii_case(&u.email) || b.role != u.role || new_password || u.disabled)
+        {
+            s.links.retain(|_, l| l.user != b.name);
         }
         self.saved(&s)?;
         if let Some(o) = old.filter(|o| *o != name) {
@@ -4578,7 +4623,7 @@ mod tests {
         let seen = |kind: &str| audit_lines(&team).iter().filter(|e| e["kind"] == json!(kind)).map(|e| format!("{} {} {}", e["from"].as_str().unwrap_or(""), e["user"].as_str().unwrap_or(""), e["words"].as_str().unwrap_or(""))).collect::<Vec<_>>();
         // By the account's own name; one line a minute for each address and name, however many tries.
         assert_eq!(seen("login-failed"), ["192.0.2.1 ana wrong password", "192.0.2.1 nobody no such user", "192.0.2.2 ana wrong password"]);
-        assert_eq!(seen("locked"), ["192.0.2.1 ana too many wrong tries from this address", "192.0.2.1 nobody too many wrong tries from this address"]);
+        assert_eq!(seen("locked"), ["192.0.2.1 ana too many wrong tries from this address"], "an address held off once, whatever names it types");
         // A minute on, the next one is written again.
         for at in lock(&team.failed).values_mut() {
             *at -= FAILED_SECS;

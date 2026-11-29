@@ -1547,6 +1547,8 @@ impl TermWindow {
 
 /// A shell's title made short for a tab: "Administrator: C:\...\powershell.exe" becomes "powershell".
 fn tab_title(raw: &str) -> String {
+    // A title is a few words: a program's megabyte of one is cut, never laid out each frame.
+    let raw: String = raw.chars().take(256).collect();
     let t = raw.trim().trim_start_matches("Administrator:").trim();
     if t.contains('\\') && !t.contains(' ') || t.ends_with(".exe") {
         let last = t.rsplit(['\\', '/']).next().unwrap_or(t);

@@ -42,9 +42,24 @@ pub fn downloads() -> PathBuf {
 pub fn clip_file(path: &Path) -> crate::proto::ClipFile {
     let dir = path.is_dir();
     let size = if dir {
-        let mut files = Vec::new();
-        walk(path, "", &mut files);
-        files.iter().take(20_000).filter_map(|(p, _)| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+        // Counted up to 20,000 entries, not the whole tree (a copied home folder or drive).
+        fn count(dir: &Path, left: &mut usize) -> u64 {
+            let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+            let mut size = 0;
+            for e in rd.flatten() {
+                if *left == 0 {
+                    break;
+                }
+                *left -= 1;
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => size += count(&e.path(), left),
+                    Ok(t) if t.is_file() => size += e.metadata().map_or(0, |m| m.len()),
+                    _ => {}
+                }
+            }
+            size
+        }
+        count(path, &mut 20_000)
     } else {
         std::fs::metadata(path).map_or(0, |m| m.len())
     };
@@ -120,6 +135,13 @@ pub fn drop_dir(batch: &str) -> PathBuf {
 /// folder; those of other days are cleared as a new one is made.
 pub fn clipboard_dir(batch: &str) -> PathBuf {
     let base = if cfg!(windows) { home().join(r"AppData\Local\Temp\sshremote-clipboard") } else { home().join(".cache/sshremote/clipboard") };
+    // What is copied over is the user's alone, as what is dropped.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base);
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
     if let Ok(rd) = std::fs::read_dir(&base) {
         for e in rd.flatten() {
             let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 24 * 3600);
@@ -157,6 +179,12 @@ const MAX_NAME: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
 /// A relative name such as "folder/sub/file.txt" as components that cannot climb out of the target folder.
+/// The last part of a path another computer named, as a file of its own here: never a way up or
+/// elsewhere (no "..", drive or stream), and a name this system takes.
+pub fn local_name(path: &str) -> String {
+    clean(path.rsplit(['/', '\\']).find(|s| !s.is_empty() && *s != "." && *s != "..").unwrap_or("file"))
+}
+
 fn clean_relative(name: &str) -> Vec<String> {
     let parts: Vec<String> =
         name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "." && *p != "..").map(clean).collect();
@@ -741,7 +769,6 @@ impl Outbox {
     }
 
     /// Whether the next step opens a file or a folder (rather than reading one already open).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn opens_next(&self) -> bool {
         match self.queue.front() {
             Some(Queued::File(o)) => o.file.is_none(),
@@ -781,11 +808,15 @@ impl Outbox {
     }
 
     /// Up to `budget` bytes of the current download, as messages to send. A file is sent at the
-    /// size it had when it started, so one that grows meanwhile still arrives whole.
-    pub fn pump(&mut self, budget: usize) -> Vec<ToClient> {
+    /// size it had when it started, so one that grows meanwhile still arrives whole. With `open`
+    /// false it stops before opening a file or folder (a turn not acting as the person).
+    pub fn pump(&mut self, budget: usize, open: bool) -> Vec<ToClient> {
         let mut out = Vec::new();
         let mut spent = 0;
         while spent < budget {
+            if !open && self.opens_next() {
+                break;
+            }
             let o = match self.queue.front_mut() {
                 None => break,
                 Some(Queued::Folder { .. }) => {
@@ -992,6 +1023,20 @@ pub fn op(op: FileOp, path: &str, arg: &str) -> ToClient {
 mod tests {
     use super::*;
 
+    /// A name another computer gives is a file of its own here: never a way up, a drive, a
+    /// stream or a device.
+    #[test]
+    fn names_from_elsewhere_stay_names() {
+        assert_eq!(local_name("/x/report.pdf"), "report.pdf");
+        assert_eq!(local_name("C:\\Users\\ana\\notes.txt"), "notes.txt");
+        assert_eq!(local_name("/x/.."), "x");
+        assert_eq!(local_name(".."), "file");
+        assert_eq!(local_name("../.config/autostart/x.desktop"), "x.desktop");
+        assert_eq!(local_name("C:secret.docx"), "Csecret.docx");
+        assert_eq!(local_name("con.txt"), "con_.txt");
+        assert_eq!(local_name("a:stream"), "astream");
+    }
+
     #[test]
     fn file_ops_work_and_report() {
         let dir = std::env::temp_dir().join(format!("sshremote-ops-{}", std::process::id()));
@@ -1114,11 +1159,11 @@ mod tests {
         std::fs::write(&path, vec![b'a'; 3 * CHUNK]).unwrap();
         let mut out = Outbox::default();
         assert!(out.fetch(path.to_str().unwrap(), 0).is_empty());
-        let first = out.pump(CHUNK);
+        let first = out.pump(CHUNK, true);
         assert!(matches!(first[0], ToClient::FetchStart { size, .. } if size == 3 * CHUNK as u64));
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[b'b'; 1000]).unwrap();
         let (mut sent, mut ended) = (0, None);
-        for m in first.into_iter().chain(out.pump(1 << 20)) {
+        for m in first.into_iter().chain(out.pump(1 << 20, true)) {
             match m {
                 ToClient::FetchData { data, .. } => sent += data.len(),
                 ToClient::FetchEnd { ok, .. } => ended = Some(ok),
@@ -1131,7 +1176,7 @@ mod tests {
         // A large one stops at the window until acknowledged.
         std::fs::write(&path, vec![0u8; 2 * WINDOW as usize]).unwrap();
         out.fetch(path.to_str().unwrap(), 0);
-        let sent: usize = out.pump(4 << 20).iter().map(|m| if let ToClient::FetchData { data, .. } = m { data.len() } else { 0 }).sum();
+        let sent: usize = out.pump(4 << 20, true).iter().map(|m| if let ToClient::FetchData { data, .. } = m { data.len() } else { 0 }).sum();
         assert_eq!(sent as u64, WINDOW);
         assert!(!out.busy(), "nothing to do until the other side takes some");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1158,7 +1203,7 @@ mod tests {
         let mut done = 0;
         let mut bytes = 0;
         for _ in 0..10 {
-            for m in out.pump(1 << 20) {
+            for m in out.pump(1 << 20, true) {
                 match m {
                     ToClient::FetchStart { name, .. } => names.push(name),
                     ToClient::FetchData { data, .. } => bytes += data.len(),
@@ -1273,7 +1318,7 @@ mod tests {
         let run = |out: &mut Outbox| {
             let mut got: Vec<(String, u64, usize)> = Vec::new();
             for _ in 0..20 {
-                for m in out.pump(1 << 20) {
+                for m in out.pump(1 << 20, true) {
                     match m {
                         ToClient::FetchStart { name, .. } => got.push((name, 0, 0)),
                         ToClient::FetchAt { name, from, .. } => got.push((name, from, 0)),

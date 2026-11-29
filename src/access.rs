@@ -203,7 +203,8 @@ impl Config {
 fn edit(change: impl FnOnce(&mut Config) -> bool) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut c = load();
+    // Settings that cannot be read now are never written over with new ones.
+    let Ok(Some(mut c)) = stored() else { return };
     if change(&mut c) {
         let _ = save(&c);
     }
@@ -798,6 +799,13 @@ fn visit_files() -> Vec<PathBuf> {
 /// Past this the older half of the record goes.
 const VISITS_MOST: u64 = 256 << 10;
 
+/// The record's newer half: from the first line that starts past its middle (never inside a
+/// character, which a name in another script would put there).
+fn newer_half(text: &str) -> &str {
+    let half = text.len() / 2;
+    text.as_bytes()[half..].iter().position(|b| *b == b'\n').map_or("", |i| &text[half + i + 1..])
+}
+
 fn note_visit(v: serde_json::Value) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -811,8 +819,7 @@ fn note_visit(v: serde_json::Value) {
     {
         let mut text = String::new();
         if t.read_to_string(&mut text).is_ok() {
-            let rest = &text[text.len() / 2..];
-            let _ = crate::sys::write_whole(&f, rest.find('\n').map_or("", |i| &rest[i + 1..]).as_bytes(), true, false);
+            let _ = crate::sys::write_whole(&f, newer_half(&text).as_bytes(), true, false);
         }
     }
     if let Ok(mut out) = crate::sys::open_own(&f, true) {
@@ -1137,10 +1144,12 @@ impl Welcome {
             && self.token.as_ref().is_none_or(|t| c.totp.is_empty() || c.trusts(t))
             // A list of IDs set or changed: one not on it goes, as one from another device than
             // the one its ID is kept with.
-            && (c.ids.trim().is_empty() || self.who.as_ref().is_some_and(|(id, key)| id_listed(&c.ids, id) && id_key(c, id).is_none_or(|k| k == *key)))
+            // (A team ticket's person is proved by the ticket's device, never by an ID.)
+            && (matches!(self.came, Came::Team) || c.ids.trim().is_empty() || self.who.as_ref().is_some_and(|(id, key)| id_listed(&c.ids, id) && id_key(c, id).is_none_or(|k| k == *key)))
             && match &self.came {
-                Came::Lasting(p) => c.passwords.lasting() && *p == c.password,
-                Came::OneTime(p) => c.passwords.one_time() && *p == c.one_time,
+                // A team policy that lets in its people alone ends password sessions too.
+                Came::Lasting(p) => c.passwords.lasting() && *p == c.password && crate::team::client::policy().is_none_or(|t| t.password),
+                Came::OneTime(p) => c.passwords.one_time() && *p == c.one_time && crate::team::client::policy().is_none_or(|t| t.password),
                 Came::Request => c.requests,
                 // While the computer stays in its team.
                 Came::Team => crate::team::client::state().joined.is_some(),
@@ -1463,7 +1472,9 @@ fn standby() -> bool {
             }
         };
         return match r {
-            Role::LoginScreen(owner) => console.is_none_or(|c| c.open_for(owner)) || effective().is_some_and(|c| c.ask),
+            // Any open desktop is its own person's: someone else's switched to never shows
+            // through root's (nor does anyone's own service serve it).
+            Role::LoginScreen(_) => console.is_none_or(|c| matches!(c, Console::Open(_))) || effective().is_some_and(|c| c.ask),
             Role::Owner(uid) => console.is_some_and(|c| !c.open_for(uid)),
             Role::Plain => false,
         };
@@ -1504,26 +1515,41 @@ pub fn with_policy(mut c: Config) -> Config {
 pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     // In a team, its policy over the settings; looked up each minute, with the record sent.
     let keep = move || keep().map(with_policy);
-    thread::spawn(|| {
-        loop {
-            if crate::team::client::state().joined.is_some() {
-                match crate::team::client::refresh() {
-                    // The console ended this computer's sessions.
-                    Ok(true) => end_sessions_but(None),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("team: {e}"),
+    // While this run lasts (the threads that follow the settings end with it).
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // One for the process, however often remote access is turned off and on.
+    static TEAM_LOOKS: std::sync::Once = std::sync::Once::new();
+    TEAM_LOOKS.call_once(|| {
+        thread::spawn(|| {
+            loop {
+                if crate::team::client::state().joined.is_some() {
+                    match crate::team::client::refresh() {
+                        // The console ended this computer's sessions.
+                        Ok(true) => end_sessions_but(None),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("team: {e}"),
+                    }
                 }
+                thread::sleep(Duration::from_secs(60));
             }
-            thread::sleep(Duration::from_secs(60));
-        }
+        });
     });
     // Computers on this network that ask are told this one's ID, while remote access is on and
-    // that is allowed (one process answers: another that runs it too finds the port taken).
-    thread::spawn(|| crate::lan::answer(|| effective().filter(|c| c.enabled && c.lan).map(|c| (c.id, c.relay, c.direct))));
+    // that is allowed (one process answers: another that runs it too finds the port taken, and
+    // tries again in a while); turned on again later, it answers again.
+    {
+        let watching = watching.clone();
+        thread::spawn(move || {
+            while watching.load(Ordering::Relaxed) {
+                crate::lan::answer(|| effective().filter(|c| c.enabled && c.lan && watching.load(Ordering::Relaxed)).map(|c| (c.id, c.relay, c.direct)));
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
     let guard = Arc::new(Guard::default());
     {
-        let guard = guard.clone();
-        thread::spawn(move || listen_direct(guard));
+        let (guard, watching) = (guard.clone(), watching.clone());
+        thread::spawn(move || listen_direct(guard, watching));
     }
     // The other relays it is reachable at, each a line of its own beside the first one's.
     {
@@ -1532,7 +1558,6 @@ pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     }
     // Viewers the settings no longer let in go, whichever way they came and whatever the lines
     // to the relays are doing (the first one may be down while others serve).
-    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
         let watching = watching.clone();
         thread::spawn(move || {
@@ -1644,8 +1669,14 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
             Ok("taken") if cfg.own_id => Some(crate::lang::fill(n!("Another computer has the ID {}: choose another, or take a new one."), &[&crate::computers::spaced(&cfg.id)])),
             Ok("taken") => {
                 // Another computer holds that ID: take a new one, if it can be kept.
-                cfg.id = new_id();
-                match save(&cfg) {
+                let id = new_id();
+                let mut kept = Err(String::from("no settings"));
+                edit(|c| {
+                    c.id.clone_from(&id);
+                    kept = Ok(());
+                    true
+                });
+                match kept.and_then(|()| stored().ok().flatten().filter(|c| c.id == id).map(|_| ()).ok_or_else(|| String::from("not written"))) {
                     Ok(()) => continue,
                     Err(e) => Some(crate::lang::fill(n!("The ID is taken and a new one could not be kept: {}"), &[&e])),
                 }
@@ -1672,11 +1703,12 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
             // Who is asked, what viewers may do and whether they may go straight apply to the next
             // call, with no new line.
             if let Some(k) = &now {
-                (cfg.ask, cfg.allow, cfg.punch, cfg.passwords, cfg.requests) = (k.ask, k.allow, k.punch, k.passwords, k.requests);
-                cfg.totp.clone_from(&k.totp);
-                cfg.trusted.clone_from(&k.trusted);
-                cfg.one_time.clone_from(&k.one_time);
-                cfg.from.clone_from(&k.from);
+                // All but what the line itself stands on (a change of those ends it below).
+                if k.id == cfg.id && k.password == cfg.password {
+                    let (relay, relay_key) = (std::mem::take(&mut cfg.relay), std::mem::take(&mut cfg.relay_key));
+                    cfg.clone_from(k);
+                    (cfg.relay, cfg.relay_key) = (relay, relay_key);
+                }
                 // Those the new settings would not let in go now (said once, by the first line).
                 if also.is_none() {
                     end_sessions_but(Some(k));
@@ -1805,16 +1837,14 @@ fn sealed_line(cfg: &mut Config, also: bool) -> Result<crate::relaylink::Link, S
                 cfg.relay_key = format!("{relay} {}", hex(&lasting));
                 // Into the settings as kept, that field alone: the lines of other relays pin
                 // theirs at the same moment (this configuration names this line's relay first).
-                static PINNING: Mutex<()> = Mutex::new(());
-                let _one = PINNING.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(Some(mut c)) = stored() {
+                edit(|c| {
                     if also {
                         c.relay_keys = with_pin(&c.relay_keys, &relay, &hex(&lasting));
                     } else if crate::computers::relay_name(&c.relay) == relay {
                         c.relay_key.clone_from(&cfg.relay_key);
                     }
-                    let _ = save(&c);
-                }
+                    true
+                });
             }
             Ok(link)
         }
@@ -1835,27 +1865,53 @@ fn sleep_while(keep: &impl Fn() -> Option<Config>, secs: u64) {
 
 /// Viewers on this network straight in, while remote access and that are on: the same password
 /// check, turn and limits as through the relay.
-fn listen_direct(guard: Arc<Guard>) {
-    // Another process running remote access holds it already.
-    let Ok(l) = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, crate::net::DIRECT_PORT)) else { return };
-    let _ = l.set_nonblocking(true);
-    while let Some(cfg) = effective().filter(|c| c.enabled && c.direct) {
-        match l.accept() {
-            Ok((mut s, _)) => {
-                let _ = s.set_nonblocking(false);
-                let Some(slot) = guard.take_call(&place(s.peer_addr().ok().map(|a| a.ip()))) else { continue };
-                let guard = guard.clone();
-                thread::spawn(move || {
-                    let _slot = slot;
-                    if crate::net::accept_direct(&mut s, &cfg.id) {
-                        let from = s.peer_addr().ok().map(|a| a.ip());
-                        serve_call(s, &cfg, &guard, false, from);
-                    }
-                });
+fn listen_direct(guard: Arc<Guard>, running: Arc<std::sync::atomic::AtomicBool>) {
+    // On while the settings say so and this process answers for the computer (the other of two
+    // services may, see `standby`); the port given up meanwhile, so that one can take it.
+    let on = || {
+        effective().filter(|c| c.enabled && c.direct && !standby()).map(|mut c| {
+            // At the login screen nobody can let a viewer in on request.
+            if at_login_screen() {
+                c.requests = false;
             }
-            Err(_) => thread::sleep(Duration::from_millis(200)),
+            c
+        })
+    };
+    while running.load(Ordering::Relaxed) {
+        if on().is_none() {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        // Another process running remote access holds it now: tried again in a while.
+        let Ok(l) = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, crate::net::DIRECT_PORT)) else {
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        let _ = l.set_nonblocking(true);
+        while running.load(Ordering::Relaxed)
+            && let Some(cfg) = on()
+        {
+            accept_direct(&l, &cfg, &guard);
         }
     }
+}
+
+/// One viewer straight in, if one waits; a short sleep otherwise.
+fn accept_direct(l: &std::net::TcpListener, cfg: &Config, guard: &Arc<Guard>) {
+    let Ok((mut s, _)) = l.accept() else {
+        thread::sleep(Duration::from_millis(200));
+        return;
+    };
+    let _ = s.set_nonblocking(false);
+    let Some(slot) = guard.take_call(&place(s.peer_addr().ok().map(|a| a.ip()))) else { return };
+    let (guard, cfg) = (guard.clone(), cfg.clone());
+    thread::spawn(move || {
+        let _slot = slot;
+        if crate::net::accept_direct(&mut s, &cfg.id) {
+            let from = s.peer_addr().ok().map(|a| a.ip());
+            serve_call(s, &cfg, &guard, false, from);
+        }
+    });
 }
 
 /// One viewer: a connection of its own through the relay at once (the relay waits only so
@@ -1909,9 +1965,9 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         };
         thread::sleep(guard.delay(&at));
         let right = check();
-        if right {
-            guard.passed(&at)
-        } else {
+        // Let in only once the whole sign-in is through (the code too, after the password), so
+        // a right password never wipes out the count of wrong codes.
+        if !right {
             guard.failed(&at);
             note_visit(serde_json::json!({ "refused": what, "at": crate::sys::now_secs(), "from": from_text }));
             crate::team::client::report(serde_json::json!({ "time": crate::sys::now_secs(), "kind": "refused", "words": what, "from": from.map(|a| a.to_string()) }));
@@ -1977,12 +2033,15 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         verdict
     };
     let ids = (!cfg.ids.trim().is_empty()).then_some(&check_id as crate::net::Ids);
-    let Ok((r, w, came)) = crate::net::handshake_agent_passwords(s, lasting, one_time, requests, totp, &judge, punch, ids, team) else {
+    let Ok((r, mut w, came)) = crate::net::handshake_agent_passwords(s, lasting, one_time, requests, totp, &judge, punch, ids, team) else {
         // Taken, then lost before the end of the exchange (or stopped short of showing its
         // part): the next request may come, after the same breath.
         request_done(took.get());
         return;
     };
+    if !matches!(came, crate::net::Came::Request(_)) {
+        guard.passed(&at);
+    }
     let once = came == crate::net::Came::OneTime;
     if once {
         ONE_TIME_IN.fetch_add(1, Ordering::AcqRel);
@@ -2008,9 +2067,11 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let by_device = by_device.into_inner();
-    // 0: no two-step code asked, 1: a trusted device instead of it, 2: with it.
+    // 0: no two-step code asked, 1: a trusted device instead of it, 2: with it. Only a password
+    // is followed by the code (a request and a team ticket never are).
+    let by_password = matches!(came, crate::net::Came::Lasting | crate::net::Came::OneTime);
     let step = match &by_device {
-        _ if cfg.totp.is_empty() => 0,
+        _ if cfg.totp.is_empty() || !by_password => 0,
         Some(token) => {
             trusted_came(token);
             1
@@ -2018,7 +2079,7 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         None => 2,
     };
     // One who gave the code may ask to be trusted for next time: the agent has a token to give.
-    let token = (!cfg.totp.is_empty() && by_device.is_none() && code.is_none()).then(|| crate::sys::hex(&crate::sys::random(32)));
+    let token = (!cfg.totp.is_empty() && by_device.is_none() && by_password).then(|| crate::sys::hex(&crate::sys::random(32)));
     let trust_offer = token.map(|t| (t, from_text.clone().unwrap_or_default()));
     let by_device = by_device.filter(|_| !cfg.totp.is_empty());
     let (at, ender) = (crate::sys::now_secs(), w.ender());
@@ -2038,7 +2099,14 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     // Files moved or changed in the session go to the team's audit log too, as who did it.
     let team_base = serde_json::json!({ "kind": "file", "session": n, "how": team_how, "user": team_user, "from": from.map(|a| a.to_string()) });
     let asking = Asking { code: code.as_deref(), how: &how, from: from_text.as_deref().unwrap_or("") };
-    let _ = serve_viewer(r, w, grant, asking, cfg, trust_offer, team_base);
+    if at_login_screen() && grant & crate::grant::ASK != 0 {
+        // Nobody at a login screen can let a viewer in, so one who is to be let in waits for the
+        // person's own desktop.
+        let (k, p) = crate::proto::ToClient::Error(n!("Nobody is signed in there to let you in: try again once someone is.").into()).encode();
+        let _ = crate::proto::write_msg(&mut w, k, &p).and_then(|()| w.flush());
+    } else {
+        let _ = serve_viewer(r, w, grant, asking, cfg, trust_offer, team_base);
+    }
     VIEWERS.fetch_sub(1, Ordering::Relaxed);
     let path = match ender.straight() {
         Some(a) => crate::lang::fill(n!("straight from {}"), &[&a.ip()]),
@@ -2216,14 +2284,13 @@ fn id_key(c: &Config, id: &str) -> Option<String> {
 
 /// Keeps `key` as the device `id` comes from (its first).
 fn pin_device(id: &str, key: &str) {
-    if let Ok(Some(mut c)) = stored()
-        && id_key(&c, id).is_none()
-    {
-        c.id_keys.push((id.to_string(), key.to_string(), crate::sys::now_secs()));
-        if let Err(e) = save(&c) {
-            eprintln!("remote access: the device of ID {id} was not kept: {e}");
+    edit(|c| {
+        let new = id_key(c, id).is_none();
+        if new {
+            c.id_keys.push((id.to_string(), key.to_string(), crate::sys::now_secs()));
         }
-    }
+        new
+    });
 }
 
 /// The devices of IDs no longer on the list are forgotten with them.
@@ -2422,6 +2489,10 @@ fn serve_viewer(
     cmd.args(["--clip-way", &cfg.clip_way.to_string(), "--files-way", &cfg.files_way.to_string()]);
     if cfg.plain_wallpaper {
         cmd.arg("--plain-wallpaper");
+    }
+    // A team's policy caps what the person at the screen may give, too.
+    if let Some(p) = crate::team::client::policy() {
+        cmd.args(["--cap", &(p.rights & crate::grant::ALL).to_string()]);
     }
     // Told to a viewer only with more than one: it came through one of them.
     let relays = online_relays();
@@ -2675,36 +2746,70 @@ fn unit_file() -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 const LOGIN_WINDOW_PLIST: &str = "/Library/LaunchAgents/dev.sshremote.loginwindow.plist";
 
+/// macOS: root's own copy of the program for the login window, which only an administrator can
+/// change (the person's app is theirs to change or replace, and never runs as root), and the
+/// variable that names the person's program, whose version it follows.
+#[cfg(target_os = "macos")]
+const LOGIN_WINDOW_DIR: &str = "/Library/Application Support/SSH Remote/login-window";
+#[cfg(target_os = "macos")]
+pub const OWNER_EXE_VAR: &str = "SSHREMOTE_OWNER_EXE";
+
+/// The program root's copy runs: in its app when the person's is one, else the program alone.
+#[cfg(target_os = "macos")]
+fn login_window_exe(app: bool) -> PathBuf {
+    let dir = std::path::Path::new(LOGIN_WINDOW_DIR);
+    if app { dir.join("SSH Remote.app/Contents/MacOS/sshremote") } else { dir.join("sshremote") }
+}
+
 /// Puts the login window's launch agent in place or takes it away, as root: directly when this
-/// runs as root, else through macOS's own question for an administrator's password.
+/// runs as root, else through macOS's own question for an administrator's password. Root's copy
+/// of the program goes in with it, made from this one.
 #[cfg(target_os = "macos")]
 pub fn login_window(on: bool) -> Result<(), String> {
     let f = std::path::Path::new(LOGIN_WINDOW_PLIST);
+    let dir = std::path::Path::new(LOGIN_WINDOW_DIR);
+    // It all goes into a shell line between single quotes (and that into AppleScript's quotes).
+    let unsafe_path = |p: &std::path::Path| p.display().to_string().contains(['\'', '"', '\\', '\n']);
     let script = if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Root's copy running this: the person's program is the one it was made from.
+        let ours = exe.starts_with(dir);
+        let owner = if ours { std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from).ok_or("whose program to follow was not said")? } else { exe.clone() };
+        let app = owner.parent().and_then(|m| m.parent()).and_then(|c| c.parent()).filter(|a| a.extension().is_some_and(|e| e == "app") && owner.parent().is_some_and(|m| m.ends_with("Contents/MacOS")));
+        let root_exe = login_window_exe(app.is_some());
         let base = crate::hosts::config_dir().and_then(|d| d.parent().map(PathBuf::from)).ok_or("no settings folder")?;
         let xml = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.sshremote.loginwindow</string>\n<key>ProgramArguments</key><array><string>{}</string><string>remote-access</string><string>run</string><string>--service</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>LimitLoadToSessionType</key><string>LoginWindow</string>\n<key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n",
-            xml(&exe.display().to_string()),
-            xml(&base.display().to_string())
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.sshremote.loginwindow</string>\n<key>ProgramArguments</key><array><string>{}</string><string>remote-access</string><string>run</string><string>--service</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>{OWNER_EXE_VAR}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>LimitLoadToSessionType</key><string>LoginWindow</string>\n<key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n",
+            xml(&root_exe.display().to_string()),
+            xml(&base.display().to_string()),
+            xml(&owner.display().to_string())
         );
-        // Already so (an update, a second install): nothing to ask for.
-        if std::fs::read_to_string(f).is_ok_and(|t| t == plist) {
+        // Already so (an update, a second install): nothing to ask for. Root's copy follows the
+        // person's program by itself from then on.
+        if std::fs::read_to_string(f).is_ok_and(|t| t == plist) && root_exe.is_file() {
             return Ok(());
         }
         let tmp = std::env::temp_dir().join(format!("dev.sshremote.loginwindow-{}.plist", std::process::id()));
-        // It goes into a shell line between single quotes (and that into AppleScript's quotes).
-        if tmp.display().to_string().contains(['\'', '"', '\\', '\n']) {
+        let from = app.map_or_else(|| owner.clone(), std::path::Path::to_path_buf);
+        let to = if app.is_some() { dir.join("SSH Remote.app") } else { root_exe.clone() };
+        if [&tmp, &from, &to].iter().any(|p| unsafe_path(p)) {
             return Err(crate::lang::fill(n!("{}: no place for the setting that can be passed on safely"), &[&tmp.display()]));
         }
         std::fs::write(&tmp, plist).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        format!("/usr/bin/install -o root -g wheel -m 644 '{}' '{}'", tmp.display(), f.display())
+        // A copy owned by root, written whole beside the old one and then put in its place.
+        let copy = if ours {
+            String::new()
+        } else {
+            let (from, to, dir) = (from.display(), to.display(), dir.display());
+            format!("/bin/mkdir -p '{dir}' && /bin/rm -rf '{to}.new' && /usr/bin/ditto '{from}' '{to}.new' && /usr/sbin/chown -R root:wheel '{to}.new' && /bin/chmod -R go-w '{to}.new' && /bin/rm -rf '{to}' && /bin/mv '{to}.new' '{to}' && ")
+        };
+        format!("{copy}/usr/bin/install -o root -g wheel -m 644 '{}' '{}'", tmp.display(), f.display())
     } else {
-        if !f.exists() {
+        if !f.exists() && !dir.exists() {
             return Ok(());
         }
-        format!("/bin/rm -f '{}'", f.display())
+        format!("/bin/rm -f '{}' && /bin/rm -rf '{}'", f.display(), dir.display())
     };
     // SAFETY: geteuid cannot fail.
     let out = if unsafe { libc::geteuid() } == 0 {
@@ -3243,6 +3348,29 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if service && unsafe { libc::getuid() } != 0 {
                 thread::spawn(|| crate::update::unattended(|| viewers_here() == 0));
             }
+            // Root's at the login window runs from its own copy (one set up before ran the
+            // person's app as root: moved over now, for the next time) and follows the person's
+            // program to newer releases.
+            // SAFETY: getuid cannot fail.
+            #[cfg(target_os = "macos")]
+            if service && unsafe { libc::getuid() } == 0 {
+                if std::env::current_exe().is_ok_and(|e| !e.starts_with(LOGIN_WINDOW_DIR))
+                    && std::path::Path::new(LOGIN_WINDOW_PLIST).exists()
+                    && let Err(e) = login_window(true)
+                {
+                    eprintln!("remote access at the login window: {e}");
+                }
+                if let Some(owner) = std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from) {
+                    thread::spawn(move || {
+                        loop {
+                            if crate::update::follow_owner(&owner) {
+                                std::process::exit(0);
+                            }
+                            thread::sleep(Duration::from_secs(6 * 3600));
+                        }
+                    });
+                }
+            }
             #[cfg(target_os = "linux")]
             {
                 // SAFETY: getuid cannot fail.
@@ -3400,6 +3528,20 @@ mod tests {
         assert_eq!((v[2].secs, v[2].path.as_str()), (None, "on this network"));
         assert!(v[1].describe().ends_with("let in with the lasting password, straight from 203.0.113.7, for 4 min"), "{}", v[1].describe());
         assert!(v[2].describe().contains("still here or cut off"));
+    }
+
+    /// The record is cut at a line, never inside a character: a team member's name in Korean
+    /// once put the middle of the file inside one, and every visit after panicked there.
+    #[test]
+    fn the_record_is_cut_at_a_line() {
+        let line = format!("{}\n", serde_json::json!({"in": 1, "how": "팀 티켓으로, 한글 님"}));
+        for pad in 0..3 {
+            let text = format!("{}{}", "x".repeat(pad), line.repeat(50));
+            let rest = newer_half(&text);
+            assert!(rest.len() < text.len() && text.ends_with(rest), "{pad}");
+            assert!(rest.is_empty() || rest.starts_with('{'), "{pad}: {rest:.20}");
+        }
+        assert_eq!(newer_half(""), "");
     }
 
     #[test]

@@ -341,8 +341,15 @@ pub(super) fn screen(
         }
         if ctrl && let Some(p) = resp.interact_pointer_pos() {
             let (pt, _) = cell_at(p);
-            let line =
-                t.term.bounds_to_string(Point::new(pt.line, Column(0)), Point::new(pt.line, Column(cols as usize - 1)));
+            // One character a column, as the row shows it: the column clicked is the character
+            // looked at (a wide character's second half, or hidden text, is a space).
+            let row = &t.term.grid()[pt.line];
+            let line: String = (0..cols as usize)
+                .map(|c| {
+                    let cell = &row[Column(c)];
+                    if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN) { ' ' } else { cell.c }
+                })
+                .collect();
             if let Some(url) = url_at(&line, pt.column.0) {
                 open_url(&url);
             }

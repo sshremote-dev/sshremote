@@ -81,7 +81,8 @@ fn free_display() -> Option<u32> {
 
 /// An X authority file of one cookie for display `n` (any host), only this user's to read.
 fn cookie_file(n: u32, dir: &Path) -> Result<PathBuf, String> {
-    let path = dir.join(format!("sshremote-desktop-{n}.xauth"));
+    // Named at random as well: in a shared temporary folder nobody can have put one there first.
+    let path = dir.join(format!("sshremote-desktop-{n}-{}.xauth", crate::sys::hex(&crate::sys::random(8))));
     let field = |b: &[u8]| [&(b.len() as u16).to_be_bytes()[..], b].concat();
     // Family "wild" (65535), no address, the display's number, the cookie.
     let mut data = 65535u16.to_be_bytes().to_vec();

@@ -432,7 +432,9 @@ fn note_crashes() {
                 std::backtrace::Backtrace::force_capture()
             );
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.txt")) {
+            // As itself only (never through a link): root's copy at the login screen writes in
+            // another person's folder.
+            if let Ok(mut f) = sys::open_own(&dir.join("crash.txt"), true) {
                 let _ = f.write_all(text.as_bytes());
             }
         }
@@ -621,6 +623,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     agent::set_who_hex(hf);
                 }
                 agent::set_plain(args.iter().any(|a| a == "--plain-wallpaper"));
+                if let Some(c) = get("--cap").and_then(|c| c.parse().ok()) {
+                    agent::set_cap(c);
+                }
                 if let Some(r) = get("--relays") {
                     agent::set_relays(r);
                 }

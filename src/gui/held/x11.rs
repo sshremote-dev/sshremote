@@ -306,9 +306,19 @@ mod catch {
         loop {
             {
                 let mut w = watch();
-                w.waits.retain(|x| x.since.elapsed() < Duration::from_secs(60));
+                // A wait given up on lets go of what it made see-through, the window it caught too
+                // (never left invisible for good).
+                let (gone, kept): (Vec<Wait>, Vec<Wait>) = std::mem::take(&mut w.waits).into_iter().partition(|x| x.since.elapsed() >= Duration::from_secs(60));
+                w.waits = kept;
+                for f in gone.iter().flat_map(|g| g.fresh.iter()) {
+                    x.unhush(*f);
+                }
+                for c in gone.iter().filter_map(|g| g.caught.as_ref()) {
+                    x.own(c.win, 0);
+                }
                 if w.waits.is_empty() {
                     w.running = false;
+                    let _ = x.conn.flush();
                     return;
                 }
             }

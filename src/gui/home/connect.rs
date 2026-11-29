@@ -123,6 +123,8 @@ const ROW_LINE_GAP: f32 = 3.0;
 
 /// A line of the list.
 #[derive(Clone)]
+// Without the team's kinds a computer is the one large line (a few of them in a list).
+#[cfg_attr(not(feature = "remote"), allow(clippy::large_enum_variant))]
 enum Entry {
     Here,
     Computer(Computer),

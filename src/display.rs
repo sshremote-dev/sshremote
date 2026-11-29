@@ -294,6 +294,11 @@ impl Session {
     /// Takes away screen `id`, one this session added.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         let i = self.added.iter().position(|a| a.id == id).ok_or("only a screen added from here can be taken away")?;
+        // Windows' driver takes away the screen added last, whichever is named: the others wait.
+        #[cfg(windows)]
+        if matches!(self.way, Some(Way::Windows)) && i + 1 != self.added.len() {
+            return Err(n!("On Windows the screens added go in turn: the one added last first.").into());
+        }
         let a = self.added.remove(i);
         self.own.retain(|(s, _)| s != id);
         self.way.as_ref().ok_or(NO_ADDING)?.remove(a)
@@ -848,6 +853,12 @@ pub(crate) mod amyuni {
 #[cfg(target_os = "linux")]
 pub(crate) use linux::MutterState;
 
+/// A desktop's tool run with a few seconds to answer (`linux::run`).
+#[cfg(target_os = "linux")]
+pub(crate) fn run_tool(cmd: &mut std::process::Command) -> Result<std::process::Output, String> {
+    linux::run(cmd)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
@@ -887,7 +898,7 @@ mod linux {
 
     /// What a desktop's tool says, given a few seconds (a tool that hangs does not hold the
     /// session).
-    fn run(cmd: &mut Command) -> Result<std::process::Output, String> {
+    pub(crate) fn run(cmd: &mut Command) -> Result<std::process::Output, String> {
         use std::io::Read;
         let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
         let mut stdout = child.stdout.take().ok_or("no output")?;

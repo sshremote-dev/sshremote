@@ -463,6 +463,9 @@ mod sni {
     struct Menu {
         status: Shared,
         revision: Arc<AtomicU32>,
+        /// The viewers the menu last showed, in its order: an "End" item ends the one it named,
+        /// even after the list changed under the open menu.
+        shown: std::sync::Mutex<Vec<u64>>,
     }
 
     #[zbus::interface(name = "com.canonical.dbusmenu")]
@@ -485,6 +488,10 @@ mod sni {
         }
         fn get_layout(&self, parent_id: i32, recursion_depth: i32, property_names: Vec<String>) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
             let s = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+            #[cfg(feature = "remote")]
+            {
+                *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = s.connected.iter().take(item::END_MOST).map(|v| v.n).collect();
+            }
             let r = root(&s);
             let n = if parent_id == 0 { Some(&r) } else { find(&r.children, parent_id) };
             let depth = if recursion_depth < 0 { i32::MAX } else { recursion_depth };
@@ -534,6 +541,16 @@ mod sni {
                 item::OPEN | item::SETTINGS | item::SHOW => open_app(),
                 item::QUIT => QUIT.store(true, Ordering::Relaxed),
                 n if n < 1000 => {
+                    // An "End" item: the viewer it showed, if still there, as the only one.
+                    #[cfg(feature = "remote")]
+                    let (n, s) = if (item::END..item::END + item::END_MOST).contains(&n) {
+                        let was = self.shown.lock().unwrap_or_else(|e| e.into_inner()).get(n - item::END).copied();
+                        let mut s = s;
+                        s.connected.retain(|v| Some(v.n) == was);
+                        (item::END, s)
+                    } else {
+                        (n, s)
+                    };
                     let _ = act(n, &s);
                     // Read again at once, and shown so.
                     *self.status.lock().unwrap_or_else(|e| e.into_inner()) = read_status();
@@ -560,7 +577,7 @@ mod sni {
         let conn = zbus::block_on(async {
             let conn = zbus::connection::Builder::session()
                 .serve_at("/StatusNotifierItem", Item { status: status.clone(), icon })
-                .serve_at("/MenuBar", Menu { status: status.clone(), revision: revision.clone() })
+                .serve_at("/MenuBar", Menu { status: status.clone(), revision: revision.clone(), shown: Default::default() })
                 .build()
                 .await
                 .map_err(e)?;

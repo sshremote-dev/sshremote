@@ -19,8 +19,14 @@ pub fn spool_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     // SAFETY: a plain call.
     return Some(PathBuf::from(format!("/var/spool/sshremote-print/{}", unsafe { libc::getuid() })));
+    // An agent run as SYSTEM: the jobs go to the folder of the person signed in, who fetches
+    // them as themselves (SYSTEM's own folder is not theirs to read).
     #[cfg(windows)]
-    return std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"SSH Remote\print"));
+    return match crate::console_user::acting() {
+        crate::console_user::Acting::User(u) => Some(u.profile.join(r"AppData\Local\SSH Remote\print")),
+        crate::console_user::Acting::Nobody => None,
+        crate::console_user::Acting::Myself => std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"SSH Remote\print")),
+    };
     #[cfg(not(any(target_os = "linux", windows)))]
     None
 }

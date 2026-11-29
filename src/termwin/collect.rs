@@ -315,6 +315,23 @@ fn merge(c: &mut Collect, t: &Tab, end: usize, skip: &[bool], scrolling: bool, t
     c.cleared = false;
     c.merged = taken;
     c.rev += 1;
+    // As many rows as a long scrollback at most: those farthest from the screen go (a program
+    // that fills the screen with new text all day never grows it without end).
+    const MOST_ROWS: usize = 20_000;
+    let mut total: usize = c.pieces.iter().map(Vec::len).sum();
+    while total > MOST_ROWS && c.pieces.len() > 1 {
+        let k = if c.cur > 0 { 0 } else { c.pieces.len() - 1 };
+        total -= c.pieces.remove(k).len();
+        if k < c.cur {
+            c.cur -= 1;
+        }
+    }
+    if total > MOST_ROWS {
+        let place = c.place.unwrap_or(0).max(0) as usize;
+        let cut = (total - MOST_ROWS).min(place);
+        c.pieces[c.cur].drain(..cut);
+        c.place = Some((place - cut) as i64);
+    }
 }
 
 /// Writes `rows` into `piece` with the first at `o` (before its start when negative). A screen

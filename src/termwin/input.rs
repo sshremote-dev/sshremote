@@ -185,7 +185,9 @@ pub(super) fn keyboard_with(
             Event::Cut => send.push(0x18),
             Event::Paste(s) => {
                 t.pasted = true;
-                let s = s.replace("\r\n", "\r").replace('\n', "\r").replace("\x1b[201~", "");
+                // No escape at all in what is pasted (as other terminals do): the end of a paste
+                // cannot be spelled inside one, however it is split ("\x1b[20\x1b[201~1~").
+                let s = s.replace("\r\n", "\r").replace('\n', "\r").replace('\x1b', "");
                 if mode.contains(TermMode::BRACKETED_PASTE) {
                     send.extend_from_slice(b"\x1b[200~");
                     send.extend_from_slice(s.as_bytes());

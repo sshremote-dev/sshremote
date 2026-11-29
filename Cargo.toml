@@ -127,6 +127,7 @@ strip = "debuginfo"
 wat = "1"
 
 # egui's text layout (epaint 0.37.0, MIT OR Apache-2.0) with right-to-left text drawn in reading
-# order: Arabic, Persian, Urdu and Hebrew mixed with other words, also over several lines.
+# order: Arabic, Persian, Urdu and Hebrew mixed with other words, also over several lines; a font
+# file it cannot read is left out instead of ending the program.
 [patch.crates-io]
 epaint = { path = "vendor/epaint" }

@@ -100,6 +100,7 @@ impl Viewer {
             'x' => {
                 self.close_overlay()?;
                 self.sess.send(ToAgent::Snapshot)?;
+                self.snaps_asked += 1;
                 self.notify("Taking a screenshot...")
             }
             'p' => {
@@ -391,6 +392,7 @@ impl Viewer {
             }
             'g' => {
                 self.sess.send(ToAgent::Fetch { tag: 0, path: text.clone() })?;
+                self.fetched = true;
                 self.notify(&format!("Downloading {text}..."))
             }
             _ => self.upload(&text),

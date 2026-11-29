@@ -588,8 +588,16 @@ impl Capture for WlrCopy {
             l.fresh = false;
             index
         };
-        (self.current, self.last) = (index, Image { w: 0, h: 0, stride: 0, data: Vec::new() });
-        self.take(Some(Duration::from_secs(5)))?;
+        let was = (self.current, std::mem::replace(&mut self.last, Image { w: 0, h: 0, stride: 0, data: Vec::new() }));
+        self.current = index;
+        // A monitor that shows nothing (asleep, or in no form this takes): the one before stays.
+        if !self.take(Some(Duration::from_secs(5)))? {
+            (self.current, self.last) = was;
+            let mut l = self.shared.lock();
+            l.want = (self.current, l.want.1 + 1);
+            l.fresh = false;
+            return Err("that monitor gave no picture".into());
+        }
         (self.desk, self.target, self.again) = ((self.last.w, self.last.h), (self.last.w, self.last.h), true);
         self.keep_pointer();
         Ok(())

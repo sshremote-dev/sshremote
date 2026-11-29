@@ -176,6 +176,15 @@ impl Sheet {
         if address != self.was && (crate::computers::get(&address).is_some() || (in_file && crate::tools::config_entry(&address).is_some())) {
             return Err(t!("{} is a computer of its own already: change that one instead.", address));
         }
+        // Checked before anything is written, as the rest is.
+        let mac = self.mac.trim().to_lowercase().replace('-', ":");
+        if !mac.is_empty() && crate::lan::parse_mac(&mac).is_none() {
+            return Err(t!("The hardware address is six pairs of hex digits, such as 3c:52:82:1a:2b:3c.").into());
+        }
+        let straight: Vec<String> = self.straight.split([',', ' ']).map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
+        if straight.iter().any(|a| a.chars().any(|c| c.is_control() || c == '/') || a.len() > 255) {
+            return Err(t!("A straight address is an IP or a host name, with :PORT or not, such as 10.8.0.5 or 10.8.0.5:7073.").into());
+        }
         if in_file && self.editable && self.entry != self.entry_was {
             let was_alias = if self.was_in_config { self.was.clone() } else { String::new() };
             crate::tools::save_config_entry(&was_alias, &self.entry)?;
@@ -190,14 +199,6 @@ impl Sheet {
             if crate::tools::config_entry(&self.was).is_some() && !self.in_config {
                 crate::tools::remove_config_entry(&self.was)?;
             }
-        }
-        let mac = self.mac.trim().to_lowercase().replace('-', ":");
-        if !mac.is_empty() && crate::lan::parse_mac(&mac).is_none() {
-            return Err(t!("The hardware address is six pairs of hex digits, such as 3c:52:82:1a:2b:3c.").into());
-        }
-        let straight: Vec<String> = self.straight.split([',', ' ']).map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
-        if straight.iter().any(|a| a.chars().any(|c| c.is_control() || c == '/') || a.len() > 255) {
-            return Err(t!("A straight address is an IP or a host name, with :PORT or not, such as 10.8.0.5 or 10.8.0.5:7073.").into());
         }
         let straight = straight.join(",");
         let (name, favorite, tags) = (self.name.trim().to_string(), self.favorite, crate::computers::tags(&self.tags));

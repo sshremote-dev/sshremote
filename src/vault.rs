@@ -40,11 +40,17 @@ fn ssh_destination(host: &str, port: Option<u16>) -> Option<String> {
 /// Whether askpass answers `prompt` (said by ssh) with the secret meant for `dest`: a password
 /// prompt of that destination (any, when it is not known), or a key's passphrase.
 pub fn askpass_answers(prompt: &str, dest: Option<&str>) -> bool {
-    let p = prompt.to_lowercase();
-    if p.contains("passphrase") {
+    let p = prompt.trim_start().to_lowercase();
+    // ssh's own words for a key of this computer's: a server never says them first (its
+    // keyboard-interactive words come after "(user@host) ", the server's own name).
+    if p.starts_with("enter passphrase for") {
         return true;
     }
-    p.contains("password") && dest.is_none_or(|d| p.contains(&format!("{}'s password", d.to_lowercase())))
+    p.contains("password")
+        && dest.is_none_or(|d| {
+            let d = d.to_lowercase();
+            p.starts_with(&format!("{d}'s password")) || p.starts_with(&format!("({d}) "))
+        })
 }
 
 /// The store's name, or None when this system has none sshremote can use.
@@ -170,15 +176,26 @@ mod sys {
             .args(["find-generic-password", "-s", "sshremote", "-a", host, "-w"])
             .output()
             .ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
+        let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+        // `security` prints a password with anything but plain ASCII in it as hex: decoded back,
+        // as one of plain ASCII never comes so.
+        let decoded = crate::sys::unhex(&text).filter(|b| b.iter().any(|c| !(0x20..0x7f).contains(c))).and_then(|b| String::from_utf8(b).ok());
+        out.status.success().then(|| decoded.unwrap_or(text))
     }
 
     pub fn set(host: &str, secret: &str) -> Result<(), String> {
-        let out = Command::new("security")
-            .args(["add-generic-password", "-U", "-s", "sshremote", "-a", host, "-w", secret])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
+        use std::io::Write;
+        // On its input, never on its command line, which anyone on this computer can read:
+        // `security -i` takes the command as a line, its words quoted.
+        if secret.contains(['\n', '\r']) || host.contains(['\n', '\r']) {
+            return Err("a password of more than one line cannot be kept".into());
+        }
+        let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut child = Command::new("security").arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let line = format!("add-generic-password -U -s sshremote -a {} -w {}\n", quoted(host), quoted(secret));
+        let wrote = child.stdin.take().ok_or("no input").and_then(|mut i| i.write_all(line.as_bytes()).map_err(|_| "no input"));
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        wrote?;
         if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
     }
 
@@ -353,14 +370,20 @@ mod tests {
         assert!(!super::askpass_answers("dev@bastion.example's password: ", dest));
         assert!(!super::askpass_answers("Are you sure you want to continue connecting (yes/no)? ", dest));
         assert!(super::askpass_answers("dev@bastion's password: ", None), "a destination not known: as before");
+        // A jump host's keyboard-interactive words, after ssh's "(user@host) " of that host.
+        assert!(super::askpass_answers("(dev@build.example) Password: ", dest));
+        assert!(!super::askpass_answers("(dev@bastion.example) Enter passphrase: ", dest));
+        assert!(!super::askpass_answers("(dev@bastion.example) dev@build.example's password: ", dest));
     }
     /// Writes to the real password store, so it runs only on request (cargo test -- --ignored).
     #[test]
     #[ignore]
     fn passwords_round_trip() {
         let host = format!("test-{}@example.invalid", std::process::id());
-        super::set(&host, "pa ss \u{D55C}").unwrap();
-        assert_eq!(super::get(&host).as_deref(), Some("pa ss \u{D55C}"));
+        // Quotes and a backslash too, as the Mac's store takes the words on its input.
+        let secret = "pa ss \"q\" \\ \u{D55C}";
+        super::set(&host, secret).unwrap();
+        assert_eq!(super::get(&host).as_deref(), Some(secret));
         assert!(super::list().contains(&host));
         super::delete(&host).unwrap();
         assert_eq!(super::get(&host), None);

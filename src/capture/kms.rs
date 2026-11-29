@@ -287,6 +287,12 @@ pub struct Card {
 impl Card {
     fn open(path: &str) -> Result<Card, String> {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+        // The first to open a card nobody drives becomes its master, and the login screen's own
+        // compositor starting then could not take it: given up at once (root reads the pictures
+        // without it). An error only says it was not master.
+        const DROP_MASTER: libc::c_ulong = 0x641f;
+        // SAFETY: an ioctl with no argument on this card's own descriptor.
+        unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&file), DROP_MASTER as _, 0) };
         let card = Card { file, path: path.to_string(), prop_names: Default::default() };
         // Every plane, the pointer's too, and the properties only atomic clients see (its place);
         // virtual machines' GPUs show their pointer plane only to those that know its hot spot.
@@ -799,20 +805,14 @@ impl Capture for Kms {
         }
         let signed = |v: Option<&u64>| v.map_or(0, |&v| v as i64 as i32);
         let (x, y) = (signed(props.get("CRTC_X")), signed(props.get("CRTC_Y")));
+        // In the screen's own pixels, as every capture gives it (the agent scales for the viewer).
         let at = (x + self.cursor.hot.0 as i32, y + self.cursor.hot.1 as i32);
-        // In the picture's pixels when it is shown smaller.
-        let o = self.output();
-        let at = ((at.0 as i64 * self.target.0 as i64 / o.w.max(1) as i64) as i32, (at.1 as i64 * self.target.1 as i64 / o.h.max(1) as i64) as i32);
         (shape, Some(at))
     }
 
     fn input(&mut self, ev: Input) -> Result<(), String> {
-        let (w, h) = (self.output().w, self.output().h);
-        let ev = match ev {
-            // The viewer's points are the picture's; the devices take the screen's.
-            Input::Move { x, y } => Input::Move { x: x * w as f64 / self.target.0 as f64, y: y * h as f64 / self.target.1 as f64 },
-            ev => ev,
-        };
+        // Points come in the screen's own pixels already (the agent turned the picture's into
+        // them), which the devices take.
         self.input.input(ev)
     }
 }

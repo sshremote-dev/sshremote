@@ -124,43 +124,9 @@ fn ask_root(on: bool) -> Result<(), String> {
     Err(why)
 }
 
-/// This program's version, findable in its file by `version_in` without running it.
-#[used]
-static VERSION_MARK: &str = concat!("\u{1}sshremote-version ", env!("CARGO_PKG_VERSION"), "\u{1}");
-
-/// The version of the program in `file`, read from its bytes.
-fn version_in(file: &Path) -> Option<String> {
-    let data = std::fs::read(file).ok()?;
-    // Made here, so this needle is not itself a copy of the mark.
-    let needle: Vec<u8> = [&[1u8][..], b"sshremote-version "].concat();
-    let at = data.windows(needle.len()).position(|w| w == needle.as_slice())? + needle.len();
-    let end = data[at..].iter().take(32).position(|&b| b == 1)?;
-    let v = std::str::from_utf8(&data[at..at + end]).ok()?;
-    v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-').then(|| v.to_string())
-}
-
-/// Root's copy follows the person's program to a newer release: the release is downloaded and
-/// checked against sshremote.dev's signature, as any update; their file itself is never run here.
+/// Root's copy follows the person's program to a newer release (`update::follow_owner`).
 /// Returns whether this copy was replaced (and should start again).
 pub fn follow() -> bool {
-    let _ = &VERSION_MARK;
     let Some(owner_exe) = std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from) else { return false };
-    let Some(theirs) = version_in(&owner_exe) else { return false };
-    let ours = env!("CARGO_PKG_VERSION");
-    if !crate::update::newer(&theirs, ours) {
-        return false;
-    }
-    match crate::update::check() {
-        Ok(Some(r)) if !crate::update::newer(&r.version, &theirs) => match crate::update::install(&r) {
-            Ok(_) => {
-                eprintln!("remote access at the login screen: updated to {}", r.version);
-                true
-            }
-            Err(e) => {
-                eprintln!("remote access at the login screen: the update to {} failed: {e}", r.version);
-                false
-            }
-        },
-        _ => false,
-    }
+    crate::update::follow_owner(&owner_exe)
 }

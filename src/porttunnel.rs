@@ -49,6 +49,10 @@ enum Event {
 
 /// Bytes read from a connection at a time.
 const CHUNK: usize = 32 << 10;
+/// Connections open at once through one session, and the viewer's pieces that wait to be
+/// written on one (a few MB).
+const MOST_OPEN: usize = 256;
+const WAITING: usize = 128;
 /// The agent ends a session it heard nothing from in two minutes.
 const PING: Duration = Duration::from_secs(30);
 
@@ -233,7 +237,7 @@ fn write_out(mut s: TcpStream, rx: Receiver<Vec<u8>>) {
 /// writing it, and what they read waiting to go out.
 #[derive(Default)]
 pub struct Ports {
-    open: HashMap<u32, Sender<Vec<u8>>>,
+    open: HashMap<u32, mpsc::SyncSender<Vec<u8>>>,
     /// Bounded: a connection that reads faster than the viewer takes waits, and so does its sender.
     events: Option<(mpsc::SyncSender<ToClient>, Receiver<ToClient>)>,
     /// Called as a connection has something, for a loop that waits rather than looks.
@@ -259,8 +263,12 @@ impl Ports {
 
     /// Connects to `host`:`port` for the viewer's connection `id`, in the background; what the
     /// viewer sends meanwhile waits for it.
-    pub fn open(&mut self, id: u32, host: String, port: u16) {
-        let (wtx, wrx) = mpsc::channel::<Vec<u8>>();
+    pub fn open(&mut self, id: u32, host: String, port: u16) -> Option<ToClient> {
+        if self.open.len() >= MOST_OPEN && !self.open.contains_key(&id) {
+            return Some(ToClient::PortOpened { id, ok: false, text: n!("too many connections at once").into() });
+        }
+        // What waits to be written is bounded: a connection that takes nothing is closed.
+        let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
         self.open.insert(id, wtx);
         let events = self.events().clone();
         let wake = self.wake.clone();
@@ -301,11 +309,19 @@ impl Ports {
             }
             let _ = tx(ToClient::PortClosed { id });
         });
+        None
     }
 
-    pub fn data(&mut self, id: u32, data: Vec<u8>) {
-        if let Some(w) = self.open.get(&id) {
-            let _ = w.send(data);
+    /// What the viewer sent on `id`, for its connection here; the connection's end, to tell the
+    /// viewer, when it takes no more.
+    pub fn data(&mut self, id: u32, data: Vec<u8>) -> Option<ToClient> {
+        let w = self.open.get(&id)?;
+        match w.try_send(data) {
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.open.remove(&id);
+                Some(ToClient::PortClosed { id })
+            }
+            _ => None,
         }
     }
 

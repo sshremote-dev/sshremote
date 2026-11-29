@@ -68,8 +68,12 @@ fn step_now() -> u64 {
 pub fn check(secret_b32: &str, code: &str) -> bool {
     let Some(secret) = base32_decode(secret_b32) else { return false };
     let code = code.trim().replace(' ', "");
+    // Six digits and nothing else ("+12345" parses too, as another spelling of a code).
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     let Ok(n) = code.parse::<u32>() else { return false };
-    code.len() == 6 && [-1i64, 0, 1].iter().any(|d| code_at(&secret, (step_now() as i64 + d) as u64) == n)
+    [-1i64, 0, 1].iter().any(|d| code_at(&secret, (step_now() as i64 + d) as u64) == n)
 }
 
 /// The code an app shows now, for tests.
@@ -132,6 +136,19 @@ fn base32_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six digits and nothing else: "+12345" parses as a number too, a second spelling of a code.
+    #[test]
+    fn a_code_is_six_digits() {
+        let secret = new_secret();
+        let code = now(&secret);
+        assert!(check(&secret, &code));
+        if let Some(rest) = code.strip_prefix('0') {
+            assert!(!check(&secret, &format!("+{rest}")));
+        }
+        assert!(!check(&secret, "+1234"));
+        assert!(!check(&secret, "-12345"));
+    }
 
     #[test]
     fn sha1_and_hmac_match_their_standards() {

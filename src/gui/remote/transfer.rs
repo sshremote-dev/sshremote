@@ -57,8 +57,7 @@ impl Remote {
             self.notify(t!("Files are not pasted there while the clipboard is not shared or the view is only for looking"));
             return Ok(());
         }
-        self.batches += 1;
-        let batch = format!("{}-{}", std::process::id(), self.batches);
+        let batch = crate::files::batch_name();
         let dir = format!("{}{batch}", crate::files::CLIPBOARD);
         let first = self.next_upload;
         self.upload_into(&paths, &dir)?;
@@ -84,12 +83,12 @@ impl Remote {
             self.notify(&t!("{} MB copied there: too much to bring over by itself; fetch it in Files", total >> 20));
             return Ok(());
         }
-        self.batches += 1;
-        let dir = crate::files::clipboard_dir(&format!("{}-in-{}", std::process::id(), self.batches));
+        // A folder of this batch's own, whatever other sessions of this process bring over.
+        let dir = crate::files::clipboard_dir(&format!("in-{}", crate::files::batch_name()));
         let mut tags = Vec::new();
         let mut paths = Vec::new();
         for f in list {
-            let name = f.path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("file").to_string();
+            let name = crate::files::local_name(&f.path);
             let tag = self.next_tag | crate::files::DONE_TAG;
             self.next_tag += 1;
             self.fetch_dirs.insert(tag, dir.clone());
@@ -104,8 +103,7 @@ impl Remote {
     /// Files dropped or pasted on this session's terminal: into a folder of their own in the
     /// host's drop folder, their paths then typed at that terminal's prompt.
     pub(in crate::gui) fn term_upload(&mut self, tab: u32, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
-        self.batches += 1;
-        let batch = format!("{}-{}", std::process::id(), self.batches);
+        let batch = crate::files::batch_name();
         let dir = format!("{}{batch}", crate::files::DROP);
         let first = self.next_upload;
         self.upload_into(&paths, &dir)?;
@@ -167,7 +165,7 @@ impl Remote {
             // DROPDIR/BATCH/NAME[/...]: the path of what was dropped is DROPDIR/BATCH/NAME.
             let after = at + d.batch.len();
             let sep = text[after..].chars().next().unwrap_or('/');
-            let rest = &text[after + sep.len_utf8()..];
+            let rest = text.get(after + sep.len_utf8()..).unwrap_or("");
             let name = rest.split(['/', '\\']).next().unwrap_or(rest);
             let top = format!("{}{sep}{name}", &text[..after]);
             if !d.tops.contains(&top) {
@@ -421,6 +419,10 @@ impl Remote {
     /// Copies changed pixels into the texture.
     pub(in crate::gui) fn upload(&mut self, ctx: &egui::Context, resized: bool, f: &crate::proto::Frame) {
         let (w, h) = (self.fb.w, self.fb.h);
+        // A picture of no size, or bigger than the graphics take, is never made a texture.
+        if w == 0 || h == 0 || w.max(h) > ctx.input(|i| i.max_texture_side) {
+            return;
+        }
         self.fb_dirty = true;
         let opts = self.tex_filter;
         match self.tex.as_mut() {

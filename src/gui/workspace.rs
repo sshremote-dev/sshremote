@@ -250,6 +250,9 @@ struct Pane {
     /// The screen quality chosen when it was opened (None: adapts to the connection).
     preset: Option<usize>,
     state: State,
+    /// When the connection was last lost, and how many times in a row it was soon after the
+    /// one before: a host that ends each session at once is tried again less and less often.
+    lost: Option<(Instant, u32)>,
 }
 
 struct Tab {
@@ -707,6 +710,7 @@ impl Workspace {
                 launch: None,
                 preset: self.opt.preset,
                 state: State::Shell(Box::new(crate::termwin::TermWindow::single(profile))),
+                lost: None,
             },
             Launch::Agent { target, label, ssh_cmd, mode } => {
                 // A program here, on Windows or in an X11 session: started, and its window held
@@ -719,7 +723,7 @@ impl Workspace {
                     Some((kind, text)) => State::Held(Box::new(super::held::Held::start(kind.parse().unwrap_or(crate::apps::COMMAND), text))),
                     None => State::Down(Down::new(false, String::new())),
                 };
-                Pane { id, label, target, ssh_cmd, mode, terms: None, start, prefs: None, carry: None, keep: None, trust: None, launch: None, preset: self.opt.preset, state }
+                Pane { id, label, target, ssh_cmd, mode, terms: None, start, prefs: None, carry: None, keep: None, trust: None, launch: None, preset: self.opt.preset, state, lost: None }
             }
         };
         self.panes.push(pane);
@@ -1284,6 +1288,12 @@ impl Workspace {
         let mut down = Down::new(true, why);
         if restarting {
             down.patience = GIVE_UP_RESTARTING;
+        }
+        let soon = p.lost.filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(15)).map_or(0, |(_, n)| n + 1);
+        p.lost = Some((Instant::now(), soon));
+        if soon > 0 && !restarting {
+            down.attempt = soon;
+            down.next = Instant::now() + std::time::Duration::from_secs(1u64 << soon.min(5));
         }
         p.state = State::Down(down);
     }

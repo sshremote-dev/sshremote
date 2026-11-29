@@ -118,7 +118,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     });
     let server = TcpListener::bind(&listen).map_err(|e| format!("{listen}: {e}"))?;
     eprintln!("sshremote web: on http://{listen}/");
-    for conn in server.incoming().flatten() {
+    for conn in server.incoming() {
+        // Out of descriptors, say: a moment's rest, not a loop that takes a whole core.
+        let Ok(conn) = conn else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         // Over the limit the connection is closed at once, before a thread is spent on it.
         if CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MOST_CONNECTIONS {
             CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -165,6 +170,36 @@ pub fn serve_team(conn: TcpStream, team: Arc<dyn TeamGate>) {
     let _ = conn.set_nodelay(true);
     if let Err(e) = serve(conn, gate) {
         eprintln!("web: {e}");
+    }
+}
+
+/// Ends a connection that has not done what it should within `secs` (a request, a page's first
+/// message): one trickled a byte at a time never holds a place for long.
+struct Hurry(Arc<std::sync::atomic::AtomicBool>);
+
+impl Hurry {
+    fn new(conn: &TcpStream, secs: u64) -> Hurry {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(c) = conn.try_clone() {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(secs);
+                while Instant::now() < until {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            });
+        }
+        Hurry(done)
+    }
+}
+
+impl Drop for Hurry {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -220,7 +255,7 @@ fn respond(s: &TcpStream, status: &str, kind: &str, body: &[u8]) -> Result<(), S
 fn respond_as(mut s: &TcpStream, status: &str, kind: &str, body: &[u8], with_body: bool) -> Result<(), String> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:\r\n\
+         Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:\r\n\
          Referrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
@@ -230,7 +265,10 @@ fn respond_as(mut s: &TcpStream, status: &str, kind: &str, body: &[u8], with_bod
 fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
     let peer = conn.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut r = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
+    // A request comes whole within seconds: one sent a byte at a time holds no place for long.
+    let hurry = Hurry::new(&conn, 10);
     let req = read_request(&mut r)?;
+    drop(hurry);
     // Behind a proxy on this computer the browser's address comes in its header: X-Real-IP for the
     // gateway's own nginx, the last X-Forwarded-For (the proxy's own word, as the team server
     // takes it) on a team's page.
@@ -494,13 +532,18 @@ fn ssh_open(host: &str, port: Option<u16>, password: Option<String>) -> Open {
 fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) -> Result<(), String> {
     let w = Arc::new(Mutex::new(w));
     // Signing in: five wrong tries from one address wait a quarter hour; each wrong one waits too.
+    // The page says it at once, never byte by byte.
+    let hurry = Hurry::new(r.get_ref(), 20);
     let Frame::Text(first) = read_frame(&mut r, &w)? else { return Err("expected a sign-in".into()) };
+    drop(hurry);
     // Signed in or not, it is a page now: it may stay quiet as long as it is open. On both
-    // handles: on Windows a clone keeps its own timeout.
+    // handles: on Windows a clone keeps its own timeout. A browser that went without a word
+    // (asleep, its network gone) is found out by the connection's keepalive.
     let _ = r.get_ref().set_read_timeout(None);
     if let Ok(w) = w.lock() {
         let _ = w.set_read_timeout(None);
     }
+    let _ = socket2::SockRef::from(r.get_ref()).set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10)));
     let v: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
     let blocked = gate
         .failures
@@ -508,15 +551,6 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         .map_err(|e| e.to_string())?
         .get(&who)
         .is_some_and(|(n, at)| *n >= 5 && at.elapsed() < Duration::from_secs(900));
-    let failed = || -> Result<(), String> {
-        std::thread::sleep(Duration::from_secs(2));
-        let mut f = gate.failures.lock().map_err(|e| e.to_string())?;
-        // Addresses quiet for a quarter of an hour are forgotten, so the list stays short.
-        f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(900));
-        let e = f.entry(who).or_insert((0, Instant::now()));
-        *e = (if e.1.elapsed() > Duration::from_secs(900) { 1 } else { e.0 + 1 }, Instant::now());
-        Ok(())
-    };
     let size = |k: &str, d: u64, lo: u64, hi: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(d).clamp(lo, hi) as u16;
     let view = (size("w", 1280, 64, 7680), size("h", 720, 64, 4320));
     let term = (size("cols", 80, 2, 500), size("rows", 24, 1, 500));
@@ -564,12 +598,32 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
             }
         };
         let open = Open { name: format!("ID {}", crate::computers::spaced(&id)), agent, lazy: false, shell: None };
-        // Only a password the computer refused counts against this address: an offline
-        // computer or a relay that is down is nobody's guess.
+        // A try is counted before it is made, under one lock: tries made at the same time all
+        // count. Only a password the computer refused stays counted against this address: an
+        // offline computer or a relay that is down is nobody's guess.
+        let reserved = {
+            let mut f = gate.failures.lock().map_err(|e| e.to_string())?;
+            f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(900));
+            let e = f.entry(who).or_insert((0, Instant::now()));
+            let free = e.0 < 5;
+            if free {
+                *e = (e.0 + 1, Instant::now());
+            }
+            free
+        };
+        if !reserved {
+            return send_json(&w, serde_json::json!({ "error": n!("Too many failed tries; try again later.") }));
+        }
+        let give_back = || -> Result<(), String> {
+            if let Some(e) = gate.failures.lock().map_err(|e| e.to_string())?.get_mut(&who) {
+                e.0 = e.0.saturating_sub(1);
+            }
+            Ok(())
+        };
         match client(r, w, open, view, term)? {
             Opened::Yes => drop(gate.failures.lock().map_err(|e| e.to_string())?.remove(&who)),
-            Opened::WrongPassword => failed()?,
-            Opened::No => {}
+            Opened::WrongPassword => std::thread::sleep(Duration::from_secs(2)),
+            Opened::No => give_back()?,
         }
         return Ok(());
     }
@@ -873,12 +927,30 @@ fn merge_areas(areas: &[Area], w: usize, h: usize) -> Vec<Area> {
     let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut sorted: Vec<Area> = areas.iter().filter(|a| a.2 > 0 && a.3 > 0 && a.0 < w && a.1 < h).copied().collect();
     sorted.sort_by_key(|a| (a.1, a.0));
-    for (x, y, aw, ah) in sorted {
-        let (l, t, r, b) = (x, y, (x + aw).min(w), (y + ah).min(h));
+    let edges = sorted.into_iter().map(|(x, y, aw, ah)| (x, y, (x + aw).min(w), (y + ah).min(h)));
+    // Many apart (a host's thousands of specks): one rectangle per part of a coarse grid, as the
+    // merging below takes time that grows with the cube of their number.
+    let grid = |all: &mut dyn Iterator<Item = (usize, usize, usize, usize)>| {
+        let (cols, rows) = (4, 3);
+        let mut cells = [None::<(usize, usize, usize, usize)>; 12];
+        for (l, t, r, b) in all {
+            let (cx, cy) = (((l + r) / 2 * cols / w.max(1)).min(cols - 1), ((t + b) / 2 * rows / h.max(1)).min(rows - 1));
+            let c = &mut cells[cy * cols + cx];
+            *c = Some(c.map_or((l, t, r, b), |o| (o.0.min(l), o.1.min(t), o.2.max(r), o.3.max(b))));
+        }
+        cells.into_iter().flatten().collect::<Vec<_>>()
+    };
+    if areas.len() > 1024 {
+        return grid(&mut edges.clone()).into_iter().map(|(l, t, r, b)| (l, t, r - l, b - t)).collect();
+    }
+    for (l, t, r, b) in edges {
         match out.iter_mut().find(|o| l <= o.2 + NEAR && o.0 <= r + NEAR && t <= o.3 + NEAR && o.1 <= b + NEAR) {
             Some(o) => *o = (o.0.min(l), o.1.min(t), o.2.max(r), o.3.max(b)),
             None => out.push((l, t, r, b)),
         }
+    }
+    if out.len() > 64 {
+        out = grid(&mut out.into_iter());
     }
     // Merged rectangles can now touch others: again until none do, then down to the most kept.
     loop {
@@ -1666,6 +1738,23 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thousands of specks apart, as a host may send in one picture, are merged at once into a
+    /// few rectangles covering them all, never in time that grows with their cube.
+    #[test]
+    fn many_specks_merge_at_once() {
+        let specks: Vec<Area> = (0..216).flat_map(|y| (0..384).map(move |x| (x * 10, y * 10, 1, 1))).collect();
+        let at = Instant::now();
+        let out = merge_areas(&specks, 3840, 2160);
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+        assert!(!out.is_empty() && out.len() <= 12, "{}", out.len());
+        for &(x, y, _, _) in &specks {
+            assert!(out.iter().any(|&(l, t, w, h)| (l..l + w).contains(&x) && (t..t + h).contains(&y)), "({x}, {y}) covered");
+        }
+        // A few apart merge as before.
+        let few = merge_areas(&[(0, 0, 10, 10), (200, 200, 10, 10)], 3840, 2160);
+        assert_eq!(few.len(), 2);
+    }
 
     /// A request line longer than any browser's is refused instead of read on and on.
     #[test]

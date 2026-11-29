@@ -20,6 +20,12 @@ pub struct Release {
 
 /// The list's address: the site's, or another a setting names (a company's own mirror, a test).
 fn index_url() -> String {
+    // Root's copy at the login screen reads another person's settings: never their address.
+    #[cfg(unix)]
+    // SAFETY: geteuid cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return INDEX.to_string();
+    }
     crate::hosts::setting("update_url").filter(|u| !u.trim().is_empty()).unwrap_or_else(|| INDEX.to_string())
 }
 
@@ -101,13 +107,28 @@ pub fn managed_by(exe: &Path) -> Option<&'static str> {
     } else if p.starts_with("/usr/bin/") {
         // The .deb or .rpm, which the system's package manager keeps.
         Some("the newer .deb or .rpm from https://sshremote.dev")
-    } else if cfg!(windows) && p.ends_with("/ssh remote/sshremote.exe") && from_msi() && !crate::admin::elevated() {
+    } else if p.ends_with("/applications/ssh remote.app/contents/macos/sshremote") && cask_installed() {
+        // Homebrew's cask puts the app among the Applications (its own folder only keeps notes).
+        Some("brew upgrade --cask sshremote")
+    } else if cfg!(windows) && msi_copy(&p) && from_msi() && !crate::admin::elevated() {
         // The MSI's copy in Program Files, which only an administrator changes (the service
         // updates it by itself).
         Some("the newer .msi from https://sshremote.dev")
     } else {
         None
     }
+}
+
+/// Whether Homebrew's cask of this program is installed (its notes in a Caskroom).
+fn cask_installed() -> bool {
+    cfg!(target_os = "macos") && ["/opt/homebrew/Caskroom/sshremote", "/usr/local/Caskroom/sshremote"].iter().any(|d| Path::new(d).is_dir())
+}
+
+/// Whether `p` (as `managed_by` writes it) is the MSI's copy, in Program Files: not the one the
+/// installer script puts in the person's own programs folder.
+fn msi_copy(p: &str) -> bool {
+    let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()).replace('\\', "/").to_ascii_lowercase();
+    p == format!("{programs}/ssh remote/sshremote.exe")
 }
 
 /// Whether the MSI package installed this computer's copy (its value in the registry).
@@ -155,6 +176,59 @@ pub fn unattended(idle: impl Fn() -> bool) {
             }
         }
         std::thread::sleep(Duration::from_secs(6 * 3600));
+    }
+}
+
+/// This program's version, findable in its file by `version_in` without running it.
+#[cfg(unix)]
+#[used]
+static VERSION_MARK: &str = concat!("\u{1}sshremote-version ", env!("CARGO_PKG_VERSION"), "\u{1}");
+
+/// The version of the program in `file`, read from its bytes.
+#[cfg(unix)]
+fn version_in(file: &Path) -> Option<String> {
+    // The person's file, read by root: a program's file only (not a device or a pipe that never
+    // ends), and no more of it than a program has.
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    f.take(512 << 20).read_to_end(&mut data).ok()?;
+    // Made here, so this needle is not itself a copy of the mark.
+    let needle: Vec<u8> = [&[1u8][..], b"sshremote-version "].concat();
+    let at = data.windows(needle.len()).position(|w| w == needle.as_slice())? + needle.len();
+    let end = data[at..].iter().take(32).position(|&b| b == 1)?;
+    let v = std::str::from_utf8(&data[at..at + end]).ok()?;
+    v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-').then(|| v.to_string())
+}
+
+/// Root's copy (at a Linux login screen, a Mac's login window) follows the person's program in
+/// `owner_exe` to a newer release: the release is downloaded and checked against sshremote.dev's
+/// signature, as any update; their file itself is never run here. Returns whether this copy was
+/// replaced (and should start again).
+#[cfg(unix)]
+pub fn follow_owner(owner_exe: &Path) -> bool {
+    let _ = &VERSION_MARK;
+    let Some(theirs) = version_in(owner_exe) else { return false };
+    let ours = env!("CARGO_PKG_VERSION");
+    if !newer(&theirs, ours) {
+        return false;
+    }
+    match check() {
+        Ok(Some(r)) if !newer(&r.version, &theirs) => match install(&r) {
+            Ok(_) => {
+                eprintln!("remote access at the login screen: updated to {}", r.version);
+                true
+            }
+            Err(e) => {
+                eprintln!("remote access at the login screen: the update to {} failed: {e}", r.version);
+                false
+            }
+        },
+        _ => false,
     }
 }
 
@@ -273,8 +347,10 @@ fn place(exe: &Path, data: &[u8]) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let old = aside(exe);
-        let _ = std::fs::remove_file(&old);
+        let Some(old) = aside(exe) else {
+            let _ = std::fs::remove_file(&new);
+            return Err(crate::lang::fill(n!("this program could not be moved aside ({})"), &[&"no free name"]));
+        };
         if let Err(e) = std::fs::rename(exe, &old) {
             let _ = std::fs::remove_file(&new);
             return Err(crate::lang::fill(n!("this program could not be moved aside ({})"), &[&e]));
@@ -294,15 +370,26 @@ fn place(exe: &Path, data: &[u8]) -> Result<(), String> {
 
 /// Where the program that ran before an update waits to be removed (Windows).
 #[cfg(windows)]
-fn aside(exe: &Path) -> PathBuf {
-    exe.with_extension("old.exe")
+/// Removes the programs earlier updates moved aside beside `exe` that nothing runs any more (a
+/// running one cannot be removed, and stays), then gives a name free for this one.
+#[cfg(windows)]
+fn aside(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("sshremote") && name.ends_with(".old.exe") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // A program from the last update may still run (a tray of a person signed in all along).
+    (0..20).map(|n| dir.join(if n == 0 { "sshremote.old.exe".to_string() } else { format!("sshremote-{n}.old.exe") })).find(|p| !p.exists())
 }
 
-/// Removes what an update left behind: the program it replaced, no longer running.
+/// Removes what an update left behind: the programs it replaced, no longer running.
 pub fn tidy() {
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(aside(&exe));
+        let _ = aside(&exe);
     }
 }
 
@@ -407,8 +494,18 @@ mod tests {
         place(&exe, b"new").unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert!(!dir.join(".sshremote-update.new").exists());
+        // The one moved aside stays while it runs (here: a file nobody runs, so the next tidy
+        // takes it); a second update finds a name free all the same.
         #[cfg(windows)]
-        assert_eq!(std::fs::read(aside(&exe)).unwrap(), b"old");
+        {
+            assert_eq!(std::fs::read(dir.join("sshremote.old.exe")).unwrap(), b"old");
+            // Held as a running program's file is: not to be removed or replaced.
+            use std::os::windows::fs::OpenOptionsExt;
+            let running = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("sshremote.old.exe")).unwrap();
+            place(&exe, b"newer").unwrap();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"newer");
+            drop(running);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

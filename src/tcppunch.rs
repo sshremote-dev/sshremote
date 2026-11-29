@@ -105,7 +105,10 @@ impl Punch {
                 }
             });
         }
-        for &p in peers.iter().filter(|p| p.is_ipv4() && p.port() != 0).take(8) {
+        // Addresses on the way across networks only (none of this computer's own or its
+        // network's broadcast), but with a relay on this computer, its own (tests).
+        let here = self.mine.iter().any(|m| m.ip().is_loopback());
+        for &p in peers.iter().filter(|p| p.is_ipv4() && p.port() != 0 && (crate::udp::usable(p.ip()) || here && p.ip().is_loopback())).take(8) {
             let (tx, done, hand, local) = (tx.clone(), done.clone(), hand.clone(), self.local);
             std::thread::spawn(move || {
                 while Instant::now() < until && !done.load(Ordering::Acquire) {

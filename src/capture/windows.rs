@@ -608,16 +608,53 @@ fn gap_for(fps: u8) -> u32 {
 /// Moves this thread to the desktop that receives input, so the lock screen and
 /// UAC prompts keep working; fails harmlessly without the rights to do so.
 fn follow_input_desktop() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{GetThreadDesktop, HDESK};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    /// The desktop this thread was moved to, opened here and closed as it moves on or ends, and
+    /// the one it had first (the system's, never closed).
+    struct Moved {
+        mine: std::cell::Cell<HDESK>,
+        first: std::cell::Cell<HDESK>,
+    }
+    impl Drop for Moved {
+        fn drop(&mut self) {
+            let mine = self.mine.get();
+            if !mine.is_null() {
+                // SAFETY: handles of this thread's own; back on its first desktop, the one it
+                // was moved to is no longer in use.
+                unsafe {
+                    if !self.first.get().is_null() {
+                        SetThreadDesktop(self.first.get());
+                    }
+                    CloseDesktop(mine);
+                }
+            }
+        }
+    }
+    thread_local! {
+        static MOVED: Moved = const { Moved { mine: std::cell::Cell::new(null_mut()), first: std::cell::Cell::new(null_mut()) } };
+    }
     unsafe {
         let d = OpenInputDesktop(0, 0, DESKTOP_ALL);
         if d.is_null() {
             return false;
         }
-        let ok = SetThreadDesktop(d) != 0;
-        if !ok {
+        let first = GetThreadDesktop(GetCurrentThreadId());
+        if SetThreadDesktop(d) == 0 {
             CloseDesktop(d);
+            return false;
         }
-        ok
+        MOVED.with(|m| {
+            if m.first.get().is_null() {
+                m.first.set(first);
+            }
+            // The one it was on before, opened here, is in nobody's use now.
+            let old = m.mine.replace(d);
+            if !old.is_null() {
+                CloseDesktop(old);
+            }
+        });
+        true
     }
 }
 
@@ -858,7 +895,9 @@ impl Capture for Gdi {
                 ReleaseDC(null_mut::<core::ffi::c_void>() as HWND, self.screen);
                 self.screen = GetDC(null_mut());
             }
+            // Followed and still not shown: tried again in a while too, not at every turn.
             if !self.blit() {
+                self.shut_out = Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
                 return Ok(None);
             }
         }

@@ -384,6 +384,10 @@ fn queue(s: &mut State, ext: &str, line: String) {
             keep_log(s, format!("{ext}: stopped reading its input, so it was stopped"));
             s.notices.push(format!("{}: stopped answering, so it was stopped", s.running[i].name));
             let r = s.running.remove(i);
+            // Its items, panels and questions go with it, as with one that ended (`forget`).
+            s.asks.retain(|a| a.ext != ext);
+            s.items.retain(|i| i.ext != ext);
+            s.panels.retain(|p| p.ext != ext);
             std::thread::spawn(move || end_all(vec![r]));
         }
     }

@@ -166,6 +166,10 @@ impl<const N: usize> Shrink<N> {
 impl Shrink<4> {
     /// [`Shrink::run`] as an [`super::Image`].
     pub fn image(&mut self, src: &[u8], sw: usize, sh: usize, stride: usize, w: usize, h: usize) -> super::Image {
+        // Nothing to shrink (no picture came yet): black, never a division by nothing.
+        if sw == 0 || sh == 0 || src.len() < stride * (sh - 1) + sw * 4 {
+            return super::Image { w: w.max(1), h: h.max(1), stride: w.max(1) * 4, data: vec![0; w.max(1) * h.max(1) * 4] };
+        }
         let data = self.run(src, sw, sh, stride, w, h).to_vec();
         super::Image { w: w.max(1), h: h.max(1), stride: w.max(1) * 4, data }
     }
@@ -174,6 +178,14 @@ impl Shrink<4> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing to shrink (no picture came yet): black at the size asked, never a panic.
+    #[test]
+    fn nothing_shrinks_to_black() {
+        let img = Shrink::default().image(&[], 0, 0, 0, 16, 16);
+        assert_eq!((img.w, img.h, img.data.len()), (16, 16, 16 * 16 * 4));
+        assert!(img.data.iter().all(|b| *b == 0));
+    }
 
     fn picture(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
         let mut v = Vec::with_capacity(w * h * 4);

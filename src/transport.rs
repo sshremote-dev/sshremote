@@ -69,6 +69,11 @@ impl Drop for Link {
 /// tokens of devices computers trust, where computers were found) is not theirs to use.
 static FOR_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// This process connects for others (a web gateway's visitors): nothing of its own person's goes.
+pub fn for_others() -> bool {
+    FOR_OTHERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn serve_others() {
     FOR_OTHERS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -94,7 +99,12 @@ fn note_way(c: &crate::computers::Computer, way: &crate::net::Way) {
 pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
     if let Target::Direct { addr, password } = target {
         let own = !FOR_OTHERS.load(std::sync::atomic::Ordering::Relaxed);
-        let known = crate::computers::all().into_iter().filter(|_| own).find(|c| c.id() == Some(addr.id.as_str()));
+        // The computer saved with this ID at this relay: another one may have the same ID elsewhere.
+        let relay = crate::computers::relay_name(&addr.relay);
+        let known = crate::computers::all()
+            .into_iter()
+            .filter(|_| own)
+            .find(|c| c.id() == Some(addr.id.as_str()) && crate::net::Address::parse(&c.address).is_some_and(|a| crate::computers::relay_name(&a.relay) == relay));
         let list = |s: &str| s.split(',').map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect::<Vec<_>>();
         // Straight, before the relay: where its password got in before, then where it was last
         // found on this network unless an address found there was caught answering for it.
@@ -112,7 +122,10 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
         let relays = known.as_ref().map(|c| list(&c.relays)).unwrap_or_default();
         // A device the computer trusts gives its token where the two-step code is asked.
         let trust = crate::vault::trust_name(&crate::access::address(&addr.id, &addr.relay));
-        let token = own.then(|| crate::vault::get(&trust)).flatten().filter(|t| !t.trim().is_empty());
+        // Only with a password: a request gives none, and the token is never handed to whoever
+        // answers one.
+        let asked = password.split(crate::net::CODE_SEP).next().is_none_or(str::is_empty);
+        let token = (own && !asked).then(|| crate::vault::get(&trust)).flatten().filter(|t| !t.trim().is_empty());
         let given = match &token {
             Some(t) => format!("{}{}{}{t}", password.split(crate::net::CODE_SEP).next().unwrap_or(""), crate::net::CODE_SEP, crate::net::TRUST_MARK),
             None => password.clone(),

@@ -1004,6 +1004,10 @@ fn font_info(path: &std::path::Path) -> Option<(String, bool)> {
     let mono = find(b"post").and_then(|(at, n)| (n >= 16).then_some(at)).and_then(|at| read(at + 12, 4)).is_some_and(|b| be32(&b, 0) != 0);
     let (at, n) = find(b"name")?;
     let t = read(at, n.min(1 << 20))?;
+    // A damaged font's table too short to hold its own header.
+    if t.len() < 6 {
+        return None;
+    }
     let (count, strings) = (be16(&t, 2), be16(&t, 4));
     let mut best: Option<(u8, String)> = None;
     for i in 0..count {

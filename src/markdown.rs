@@ -354,6 +354,14 @@ pub fn mono_job(text: &str, font: &FontId, color: Color32, fonts: &mut egui::epa
 
 /// Parses Markdown into blocks.
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_in(text, 0)
+}
+
+/// Quotes in quotes this deep at most: past it a `>` is text (a program's line of thousands of
+/// them never nests, nor recurses, that far).
+const MOST_QUOTES: usize = 8;
+
+fn parse_in(text: &str, depth: usize) -> Vec<Block> {
     let lines: Vec<&str> = text.lines().collect();
     let mut blocks = Vec::new();
     let mut para: Vec<&str> = Vec::new();
@@ -447,7 +455,9 @@ pub fn parse(text: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        if let Some(q) = t.strip_prefix('>') {
+        if let Some(q) = t.strip_prefix('>')
+            && depth < MOST_QUOTES
+        {
             flush(&mut para, &mut blocks);
             let mut inner = vec![q.strip_prefix(' ').unwrap_or(q).to_string()];
             i += 1;
@@ -457,7 +467,7 @@ pub fn parse(text: &str) -> Vec<Block> {
                 inner.push(q.strip_prefix(' ').unwrap_or(q).to_string());
                 i += 1;
             }
-            blocks.push(Block::Quote(parse(&inner.join("\n"))));
+            blocks.push(Block::Quote(parse_in(&inner.join("\n"), depth + 1)));
             continue;
         }
         if t.is_empty() {
@@ -1544,6 +1554,17 @@ mod tests {
         assert_eq!(b[4], Block::Rule);
         assert!(matches!(&b[5], Block::Table { rows, .. } if rows.len() == 2), "{b:?}");
         assert_eq!(b.len(), 6, "{b:?}");
+    }
+
+    #[test]
+    fn a_line_of_thousands_of_quote_marks_nests_only_so_deep() {
+        let b = parse(&">".repeat(30_000));
+        let (mut depth, mut at) = (0, &b);
+        while let Some(Block::Quote(inner)) = at.first() {
+            depth += 1;
+            at = inner;
+        }
+        assert!(depth <= MOST_QUOTES, "{depth}");
     }
 
     #[test]

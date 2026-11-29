@@ -97,7 +97,9 @@ pub fn install() -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = run("sc", &["delete", NAME]);
+    // Kept and changed rather than deleted and made again: a service deleted while something
+    // holds it open stays "marked for deletion", and one of the same name cannot be made then.
+    let exists = run("sc", &["query", NAME]).is_ok();
     let same = std::fs::canonicalize(&here).ok().zip(std::fs::canonicalize(&exe).ok()).is_some_and(|(a, b)| a == b);
     let mut failed = None;
     if !same {
@@ -140,7 +142,7 @@ pub fn install() -> Result<(), String> {
     run(
         "sc",
         &[
-            "create",
+            if exists { "config" } else { "create" },
             NAME,
             "binPath=",
             &bin,

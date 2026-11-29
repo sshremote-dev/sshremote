@@ -186,13 +186,26 @@ impl App {
     #[cfg(feature = "remote")]
     pub(super) fn save_access(&mut self, mut cfg: crate::access::Config) {
         // What remote access itself wrote since this window read them (devices trusted, a new
-        // one-time password) stays, unless changed here.
+        // one-time password, a new ID for a taken one, devices and relay keys pinned) stays,
+        // unless changed here.
         if let (Some(was), Ok(Some(now))) = (self.access.cfg.as_ref(), crate::access::stored()) {
             if cfg.trusted == was.trusted {
                 cfg.trusted = now.trusted;
             }
             if cfg.one_time == was.one_time {
                 cfg.one_time = now.one_time;
+            }
+            if cfg.id == was.id {
+                cfg.id = now.id;
+            }
+            if cfg.id_keys == was.id_keys {
+                cfg.id_keys = now.id_keys;
+            }
+            if cfg.relay_key == was.relay_key {
+                cfg.relay_key = now.relay_key;
+            }
+            if cfg.relay_keys == was.relay_keys {
+                cfg.relay_keys = now.relay_keys;
             }
         }
         match crate::access::save(&cfg) {

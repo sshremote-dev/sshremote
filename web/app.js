@@ -1664,6 +1664,8 @@ class Client {
   // Where the call is: answered there (voices both ways), not answered, or ended.
   async callState(state) {
     const was = this.call;
+    // Only a call made from here is answered there: the host never opens this microphone itself.
+    if ((state === 2 && was !== 1) || ![0, 2, 3].includes(state)) return;
     this.call = state;
     if (state === 2) {
       this.callPlayer = soundPlayer();

@@ -280,7 +280,11 @@ impl Line {
     /// opening only its own router.
     fn agent_can(self: &Arc<Self>) {
         let Some(p) = self.punch.clone().filter(|p| p.viewer) else { return };
-        if self.tried.fetch_add(1, Ordering::AcqRel) > 0 {
+        // Counted without wrapping round: the 256th word never starts the rounds again (the
+        // stream's reader alone counts).
+        let n = self.tried.load(Ordering::Acquire);
+        self.tried.store(n.saturating_add(1), Ordering::Release);
+        if n > 0 {
             return;
         }
         let line = self.clone();
@@ -334,7 +338,9 @@ impl Line {
         if self.held.load(Ordering::Acquire) {
             return;
         }
-        if self.tried.fetch_add(1, Ordering::AcqRel) >= 3 || self.moved.load(Ordering::Acquire) != 0 {
+        let n = self.tried.load(Ordering::Acquire);
+        self.tried.store(n.saturating_add(1), Ordering::Release);
+        if n >= 3 || self.moved.load(Ordering::Acquire) != 0 {
             return;
         }
         let line = self.clone();
@@ -513,7 +519,18 @@ impl SealedReader {
 
     /// The other side's word about the straight path.
     fn control(&mut self, msg: &[u8]) -> io::Result<()> {
+        // A frame's mark as one of these is not sealed (the top bit of its length): someone on
+        // the way could mark one of the stream's frames so, to have it dropped unseen. Only the
+        // two sides' own words are taken (plain text, one of these first); anything else ends
+        // the stream as tampered with. None comes before the exchange is over, either.
+        let tampered = || io::Error::new(io::ErrorKind::PermissionDenied, "wrong password or tampered stream");
+        if self.limit < MAX_FRAME || !msg.iter().all(|b| (0x20..0x7f).contains(b)) {
+            return Err(tampered());
+        }
         let text = String::from_utf8_lossy(msg);
+        if !matches!(text.split_whitespace().next(), Some("move" | "offer" | "answer")) {
+            return Err(tampered());
+        }
         let mut words = text.split_whitespace();
         match words.next() {
             // From here on its frames come on the straight path.
@@ -680,14 +697,16 @@ fn who_is_it(r: &mut SealedReader, w: &mut SealedWriter, hk: &hkdf::Hkdf<sha2::S
 
 /// The viewer's side: this computer's ID and its device's key shown, with the proof it holds
 /// the key; the computer's answer after.
-fn show_who(r: &mut SealedReader, w: &mut SealedWriter, hk: &hkdf::Hkdf<sha2::Sha256>) -> io::Result<[u8; CONFIRM.len()]> {
+fn show_who(r: &mut SealedReader, w: &mut SealedWriter, hk: &hkdf::Hkdf<sha2::Sha256>, own: bool) -> io::Result<[u8; CONFIRM.len()]> {
     r.limit = 32;
     let mut theirs = [0u8; 32];
     r.read_exact(&mut theirs)?;
     r.limit = CONFIRM.len();
-    let id = crate::access::own_id().unwrap_or_default();
+    // Someone else's connection (a web gateway's visitor) never goes as this computer's ID.
+    let id = if own { crate::access::own_id().unwrap_or_default() } else { String::new() };
     let (secret, key) = crate::relaylink::keypair(crate::access::device_key());
-    let proof = crate::relaylink::dh(&secret, &theirs).map_or([0u8; 32], |s| who_proof(hk, &s, &id, &key));
+    let proof = if own { crate::relaylink::dh(&secret, &theirs).map_or([0u8; 32], |s| who_proof(hk, &s, &id, &key)) } else { [0u8; 32] };
+    let key = if own { key } else { [0u8; 32] };
     w.write_all(&[&[id.len() as u8], id.as_bytes(), &key, &proof].concat())?;
     w.flush()?;
     let mut got = [0u8; CONFIRM.len()];
@@ -1139,8 +1158,12 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         if got == BUSY {
             return Err(io::Error::other(REQUEST_BUSY));
         }
-        // The password was right; the computer wants the code too.
+        // The password was right; the computer wants the code too. Never for a request, which
+        // gave no password: only someone playing the computer asks then (for a device's token).
         if got == CODE_PLEASE {
+            if matches!(came, Came::Request(_)) {
+                return Err(io::Error::other("bad key exchange"));
+            }
             let Some(code) = code.filter(|c| !c.is_empty()) else {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, CODE_WANTED));
             };
@@ -1154,7 +1177,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         }
         // A computer that lets in only some IDs: this one's shown.
         if got == WHO {
-            got = show_who(&mut r, &mut w, &hk)?;
+            // A team ticket is made for this device, which shows itself for it.
+            got = show_who(&mut r, &mut w, &hk, matches!(came, Came::Team(_)) || !crate::transport::for_others())?;
         }
     } else if let Came::Request(_) = &came {
         // No password to check (and no guess to count): the request is taken or not, and the
@@ -1392,6 +1416,10 @@ fn seen_at(addr: &Address, others: &[String]) -> Address {
 /// joined, which a ticket does not need): a fresh ticket from the team server, at each connection.
 fn with_ticket<'a>(addr: &Address, password: &'a str) -> Result<std::borrow::Cow<'a, str>, String> {
     if password.split(CODE_SEP).next() == Some(TEAM_MARK) {
+        // The person's own team sign-in is theirs alone, never a web gateway's visitors'.
+        if crate::transport::for_others() {
+            return Err("wrong password".into());
+        }
         crate::team::client::ticket_password(&addr.id).map(std::borrow::Cow::Owned)
     } else {
         Ok(std::borrow::Cow::Borrowed(password))

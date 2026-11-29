@@ -322,8 +322,23 @@ pub fn policy() -> Option<Policy> {
 pub fn refresh() -> Result<bool, String> {
     let Some(j) = state().joined else { return Ok(false) };
     let v = device_call(&j, "GET", "/api/device/policy", None)?;
+    // An answer without one (a proxy's page, another site at the address) keeps the last policy:
+    // never none, which would let everything.
+    if !v["policy"].is_object() {
+        return Err(n!("the team server's answer held no policy").into());
+    }
     let policy = Policy::from_json(&v["policy"]);
     let team = if v["team"].is_object() { v["team"].clone() } else { j.team.clone() };
+    // The team moved to another relay: this computer is reached there from now on, as its people
+    // look for it there.
+    let relay = |t: &Value| t["relay"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
+    if let Some(r) = relay(&team).filter(|r| relay(&j.team).as_ref() != Some(r)) {
+        let mut cfg = crate::access::load();
+        if cfg.relay != r {
+            cfg.relay = r;
+            crate::access::save(&cfg)?;
+        }
+    }
     // Written when something changed, else every few minutes (when it was read, for the window).
     if policy != j.policy || team != j.team || super::now().saturating_sub(j.policy_at) >= 300 {
         change(|s| {

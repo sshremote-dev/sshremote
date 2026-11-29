@@ -203,7 +203,12 @@ pub(super) fn question(ctx: &egui::Context, side: &mut Side) {
 pub(super) fn keys(ctx: &egui::Context) -> bool {
     let mut ran = false;
     for (mods, key, ext, cmd) in crate::exthost::keys() {
-        let name = if key.len() == 1 { key.to_ascii_uppercase() } else { format!("{}{}", key[..1].to_ascii_uppercase(), &key[1..]) };
+        // Its first letter in capitals, by letters (a key named in another script has no ASCII one).
+        let mut letters = key.chars();
+        let name = match letters.next() {
+            Some(c) => format!("{}{}", c.to_ascii_uppercase(), letters.as_str()),
+            None => continue,
+        };
         let Some(k) = egui::Key::from_name(&name) else { continue };
         let want = egui::Modifiers { ctrl: mods & 1 != 0, shift: mods & 2 != 0, alt: mods & 4 != 0, command: mods & 1 != 0, mac_cmd: false };
         let hit = ctx.input_mut(|i| {

@@ -47,8 +47,10 @@ impl Family {
                         chain.push(key);
                     }
                 }
+                // A font file that cannot be read (a damaged one among the system's, one picked
+                // that is not a font) is left out rather than ending the program at every start.
                 Err(err) => {
-                    panic!("Error parsing {:?} TTF/OTF font file: {err}", insert.name);
+                    log::error!("Error parsing {:?} TTF/OTF font file: {err}", insert.name);
                 }
             }
         }

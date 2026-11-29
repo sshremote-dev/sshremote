@@ -50,7 +50,7 @@ pub fn run(wasm: &[u8], id: &str, input: &str) -> Result<String, String> {
     config.consume_fuel(true);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, wasm).map_err(|e| crate::lang::fill(n!("the script cannot be read: {}"), &[&e]))?;
-    let limits = StoreLimitsBuilder::new().memory_size(MEMORY).instances(1).memories(1).tables(4).build();
+    let limits = StoreLimitsBuilder::new().memory_size(MEMORY).instances(1).memories(1).tables(4).table_elements(10_000).build();
     let mut store = Store::new(&engine, State { limits, log: String::new() });
     store.limiter(|s| &mut s.limits);
     store.set_fuel(FUEL).map_err(|e| e.to_string())?;

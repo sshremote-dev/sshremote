@@ -359,7 +359,9 @@ impl Inner {
     /// Sends what the window allows: what was lost first, then what is waiting.
     fn pump(&self, st: &mut State) {
         let Phase::Up(to) = st.phase else { return };
-        let limit = (st.cwnd as usize).min(st.window as usize);
+        // A shut window still lets one go (the oldest lost first): the probe that the packet the
+        // other side waits for is, which it always takes.
+        let limit = (st.cwnd as usize).min(st.window.max(1) as usize);
         let now = Instant::now();
         while st.flight.len().saturating_sub(st.lost.len()) < limit {
             if let Some(seq) = st.lost.pop_first() {
@@ -488,7 +490,11 @@ impl Inner {
         if st.fin {
             return;
         }
-        if seq < st.expect || st.ahead.contains_key(&seq) || payload.len() > st.room() {
+        // The one waited for is taken whenever what is ready to read leaves room for it: a room
+        // filled with what came after it would otherwise never let it in, and the stream would
+        // stall (what nobody reads still holds the sender back).
+        let fits = payload.len() <= st.room() || (seq == st.expect && st.ready.len() + payload.len() <= RECV_LIMIT);
+        if seq < st.expect || st.ahead.contains_key(&seq) || !fits {
             // Had already, or no room: the other side hears where things stand.
             self.send_ack(st);
             return;

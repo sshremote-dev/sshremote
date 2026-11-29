@@ -180,6 +180,10 @@ struct Viewer {
     target: Option<String>,
     files: RemoteFiles,
     transfers: Vec<Transfer>,
+    /// Screenshots asked for and not come yet, and whether any file was asked for: what the host
+    /// sends unasked is not kept.
+    snaps_asked: u32,
+    fetched: bool,
     /// Messages from the person at the screen not read yet.
     unread: usize,
     host: String,
@@ -472,7 +476,11 @@ impl Viewer {
                     }
                 }
             }
-            ToClient::Snapshot(png) => self.notify(&crate::session::save_snapshot(&png))?,
+            ToClient::Snapshot(png) if self.snaps_asked > 0 => {
+                self.snaps_asked -= 1;
+                self.notify(&crate::session::save_snapshot(&png))?;
+            }
+            ToClient::Snapshot(_) => {}
             ToClient::Hello { w, h, backend } => {
                 self.sess.hello(w, h, backend);
                 self.label = format!("{} {w}x{h} {}", self.host, self.sess.backend);
@@ -558,6 +566,7 @@ impl Viewer {
                     self.files_go(path)?;
                 }
             }
+            ToClient::FetchStart { id, tag, .. } if !self.fetched => self.sess.send(ToAgent::FetchCancel { id, tag })?,
             ToClient::FetchStart { id, size, name, .. } => {
                 if let Some(crate::files::Note::Done { text, .. }) = self.sess.fetch_start(&mut self.inbox, id, size, &crate::files::downloads(), &name)? {
                     self.notify(&format!("Download of {name} failed: {text}"))?;
@@ -853,6 +862,8 @@ impl Viewer {
         target: None,
         files: RemoteFiles::default(),
         transfers: Vec::new(),
+        snaps_asked: 0,
+        fetched: opt.probe_fetch.is_some(),
         unread: 0,
         peer: crate::chat::Peer::new(&host),
         host: host.clone(),

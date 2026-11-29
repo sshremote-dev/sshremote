@@ -176,6 +176,11 @@ jobs:
           sha256sum * > ../SHA256SUMS
           cd ..
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # A published release keeps its files: the signed list of downloads names their sums.
+            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "release $TAG is published already; its files are left as they are" >&2
+              exit 1
+            fi
             gh release upload "$TAG" files/* SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" files/* SHA256SUMS --draft --verify-tag --title "SSH Remote ${TAG#v}" --notes-file release/notes.md --repo "$GITHUB_REPOSITORY"

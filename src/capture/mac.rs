@@ -861,7 +861,12 @@ impl Mac {
             self.content = Some(c);
         }
         let all = displays_now(self.content.as_deref());
-        let Some(i) = all.iter().position(|x| x.id == d.id) else { return };
+        // The display shown is gone (unplugged, the lid closed): the main one is shown instead.
+        let i = match all.iter().position(|x| x.id == d.id) {
+            Some(i) => i,
+            None if !all.is_empty() => 0,
+            None => return,
+        };
         (self.displays, self.current) = (all, i);
         self.area = match self.scope {
             Scope::Window { id, .. } => listed(Some(id)).into_iter().find(|w| w.id == id).and_then(|w| self.area_of(w.rect)).map_or_else(|| self.display().clone(), |(_, a)| a),
@@ -1334,8 +1339,18 @@ impl Capture for Mac {
         }
         let all = displays_now(self.content.as_deref());
         let id = self.display().id;
-        if let Some(i) = all.iter().position(|x| x.id == id) {
-            (self.displays, self.current) = (all, i);
+        match all.iter().position(|x| x.id == id) {
+            Some(i) => (self.displays, self.current) = (all, i),
+            // The display shown went: the main one is shown, with its own size.
+            None if !all.is_empty() => {
+                (self.displays, self.current) = (all, 0);
+                self.area = self.display().clone();
+                self.resized = Some(Instant::now());
+                if let Err(e) = self.restart() {
+                    eprintln!("sshremote: {e}");
+                }
+            }
+            None => {}
         }
     }
 

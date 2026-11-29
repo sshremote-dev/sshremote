@@ -794,8 +794,12 @@ impl Capture for Browser {
         // A window the page opened shows in its place; when it closes, the page again.
         let popup = self.shared.popup.lock().unwrap_or_else(|e| e.into_inner()).take();
         let gone = std::mem::take(&mut *self.shared.popup_gone.lock().unwrap_or_else(|e| e.into_inner()));
+        // A window gone again before it showed (a sign-in that closes itself) leaves the page.
         if let Some(id) = popup {
-            self.show(&id)?;
+            if self.show(&id).is_err() {
+                let main = self.main.1.clone();
+                self.show(&main)?;
+            }
         } else if gone && self.target != self.main.1 {
             let main = self.main.1.clone();
             self.show(&main)?;

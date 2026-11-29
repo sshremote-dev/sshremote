@@ -345,10 +345,15 @@ pub fn restore(path: &Path, passphrase: Option<&str>, ssh_config: bool, ssh_file
         let computers = match files.get("computers.json").and_then(Value::as_str) {
             Some(text) => crate::computers::parse(text),
             None if older.iter().any(|n| files.contains_key(*n)) => {
-                let from = std::env::temp_dir().join(format!("sshremote-restore-{}", std::process::id()));
-                let _ = std::fs::create_dir_all(&from);
-                for n in older {
-                    if let Some(t) = files.get(n).and_then(Value::as_str) {
+                // A folder made new, named at random and this user's alone: never one another
+                // user put in the shared temporary folder first.
+                let from = std::env::temp_dir().join(format!("sshremote-restore-{}", crate::sys::hex(&crate::sys::random(16))));
+                #[cfg(unix)]
+                let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&from);
+                #[cfg(not(unix))]
+                let made = std::fs::create_dir(&from);
+                for n in older.iter().filter(|_| made.is_ok()) {
+                    if let Some(t) = files.get(*n).and_then(Value::as_str) {
                         let _ = std::fs::write(from.join(n), t);
                     }
                 }
@@ -389,7 +394,7 @@ pub fn restore(path: &Path, passphrase: Option<&str>, ssh_config: bool, ssh_file
     private_dir(&ssh)?;
     if let Some(known) = v["ssh"]["known_hosts"].as_str() {
         let here = std::fs::read_to_string(ssh.join("known_hosts")).unwrap_or_default();
-        write_private(&ssh.join("known_hosts"), union(&here, known).as_bytes())?;
+        crate::sys::write_private_through(&ssh.join("known_hosts"), union(&here, known).as_bytes())?;
         done.push("known_hosts".into());
     }
     if ssh_config && let Some(config) = v["ssh"]["config"].as_str() {
@@ -401,7 +406,7 @@ pub fn restore(path: &Path, passphrase: Option<&str>, ssh_config: bool, ssh_file
         } else {
             String::new()
         };
-        write_private(&path, config.as_bytes())?;
+        crate::sys::write_private_through(&path, config.as_bytes())?;
         done.push(format!("~/.ssh/config{kept}"));
     }
     // The sealed part: ~/.ssh's files first (they need nothing else), then the passwords, whose

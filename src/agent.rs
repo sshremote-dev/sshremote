@@ -203,6 +203,9 @@ pub fn helper_words() -> String {
     if PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
         s += " plain";
     }
+    if most() != crate::grant::ALL {
+        s += &format!(" cap={}", most());
+    }
     s
 }
 
@@ -218,6 +221,7 @@ pub fn helper_args(words: &[&str]) -> Result<String, String> {
             Some(("who", hf)) if hf.len() <= 1024 && hf.split('.').count() == 2 && hf.split('.').all(|x| crate::sys::unhex(x).is_some()) => s += &format!(" --who-hex {hf}"),
             Some(("relays", list)) if list.split(',').all(relay_word) => s += &format!(" --relays {list}"),
             None if *w == "plain" => s += " --plain-wallpaper",
+            Some(("cap", n)) if n.len() <= 3 && n.parse::<u8>().is_ok() => s += &format!(" --cap {n}"),
             _ => return Err("bad request".into()),
         }
     }
@@ -275,6 +279,21 @@ fn mac_signed_out() -> bool {
 
 #[cfg(target_os = "macos")]
 const MAC_NOBODY: &str = n!("Nobody is signed in at that Mac: its terminals, files, programs and chat open once someone signs in.");
+/// Root's agent with nobody signed in (a Mac's login window, a Linux login or lock screen): no
+/// shells, files, programs or chat are handed out, as they would be root's.
+#[cfg(target_os = "macos")]
+const NOBODY: &str = MAC_NOBODY;
+#[cfg(not(target_os = "macos"))]
+const NOBODY: &str = n!("This is the computer's login or lock screen: the keyboard and mouse work here, and the rest once someone signs in.");
+
+fn nobody_signed_in(cap: &dyn crate::capture::Capture) -> bool {
+    #[cfg(target_os = "macos")]
+    let _ = cap;
+    #[cfg(target_os = "macos")]
+    return mac_signed_out();
+    #[cfg(not(target_os = "macos"))]
+    return cap.name() == "kms";
+}
 
 /// The viewer came by this computer's remote access ID (rather than over ssh as its owner).
 static BY_ID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -317,6 +336,16 @@ fn open_viewer_here(address: &str, password: &str) -> Result<(), String> {
 
 /// What such a viewer may do, and whether the person at the screen is asked first (`grant`).
 static GRANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::grant::ALL);
+/// The most anyone may be given here, the person at the screen too: a team's policy.
+static CAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::grant::ALL);
+
+pub fn set_cap(cap: u8) {
+    CAP.store(cap & crate::grant::ALL, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn most() -> u8 {
+    CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn mark_by_id(grant: u8, cameras: bool) {
     BY_ID.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -486,7 +515,7 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
             // Asked before the screen is opened: nothing of it is seen until then.
             send(enc, &ToClient::Notice(crate::chat::WAITING.into())).and_then(|()| enc.flush()).map_err(|e| e.to_string())?;
             allowed = match chat.ask(allowed, ASK_FOR) {
-                Ok(Some(a)) => a,
+                Ok(Some(a)) => a & most(),
                 Ok(None) => return Err(n!("The person at that computer did not let you in.").into()),
                 Err(e) => return Err(crate::lang::fill(n!("Nobody could let you in at that computer: {}"), &[&e])),
             };
@@ -733,7 +762,7 @@ fn serve_with(
         send(enc, &ToClient::Allowed(allowed)).map_err(io_err)?;
         let told = if cap.name() == "kms" {
             // Root's remote access on a Linux login or lock screen: nobody chose this.
-            n!("This is the computer's login or lock screen: the keyboard and mouse work here, and the rest once someone signs in.").to_string()
+            NOBODY.to_string()
         } else {
             crate::lang::fill(n!("The person at that computer lets you use: {}."), &[&crate::grant::words(allowed)])
         };
@@ -846,8 +875,7 @@ fn serve_with(
                 }
                 continue;
             }
-            #[cfg(target_os = "macos")]
-            if mac_signed_out()
+            if nobody_signed_in(cap.as_ref())
                 && matches!(
                     m,
                     ToAgent::ListDir { .. }
@@ -861,16 +889,21 @@ fn serve_with(
                         | ToAgent::PasteFiles { .. }
                         | ToAgent::TermOpen { .. }
                         | ToAgent::Launch { .. }
+                        | ToAgent::Apps
+                        | ToAgent::SwitchSides { .. }
+                        | ToAgent::InstallHelper
                         | ToAgent::Chat(_)
                         | ToAgent::Call(_)
                 )
             {
-                for r in refused(&m, MAC_NOBODY) {
+                for r in refused(&m, NOBODY) {
                     send(enc, &r).map_err(io_err)?;
                 }
                 match m {
-                    ToAgent::TermOpen { id, .. } => send(enc, &ToClient::TermExit { id, text: MAC_NOBODY.into() }).map_err(io_err)?,
-                    ToAgent::Launch { .. } | ToAgent::PasteFiles { .. } | ToAgent::Chat(_) => send(enc, &ToClient::Notice(MAC_NOBODY.into())).map_err(io_err)?,
+                    ToAgent::TermOpen { id, .. } => send(enc, &ToClient::TermExit { id, text: NOBODY.into() }).map_err(io_err)?,
+                    ToAgent::Launch { .. } | ToAgent::PasteFiles { .. } | ToAgent::Chat(_) | ToAgent::SwitchSides { .. } => send(enc, &ToClient::Notice(NOBODY.into())).map_err(io_err)?,
+                    ToAgent::Apps => send(enc, &ToClient::AppList { list: Vec::new(), error: NOBODY.into() }).map_err(io_err)?,
+                    ToAgent::InstallHelper => send(enc, &ToClient::HelperInstalled { ok: false, text: NOBODY.into() }).map_err(io_err)?,
                     ToAgent::Call(_) => send(enc, &ToClient::CallState(crate::chat::CALL_ENDED)).map_err(io_err)?,
                     _ => {}
                 }
@@ -967,13 +1000,23 @@ fn serve_with(
                         player.push(&p);
                     }
                 }
-                ToAgent::PortOpen { id, host, port } => ports.open(id, host, port),
-                ToAgent::PortData { id, data } => ports.data(id, data),
+                ToAgent::PortOpen { id, host, port } => {
+                    if let Some(m) = ports.open(id, host, port) {
+                        send(enc, &m).map_err(io_err)?;
+                    }
+                }
+                ToAgent::PortData { id, data } => {
+                    if let Some(m) = ports.data(id, data) {
+                        send(enc, &m).map_err(io_err)?;
+                    }
+                }
                 ToAgent::PortClose { id } => ports.close(id),
                 // Files copied at the viewer and sent over: on the clipboard here, then pasted.
                 ToAgent::PasteFiles { batch, names } => {
                     let dir = crate::files::clipboard_dir(&batch);
-                    let paths: Vec<_> = names.iter().map(|n| dir.join(n)).filter(|p| p.starts_with(&dir) && p.exists()).collect();
+                    // Names in the batch's folder alone: no part that climbs out of it.
+                    let inside = |n: &str| !n.is_empty() && std::path::Path::new(n).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                    let paths: Vec<_> = names.iter().filter(|n| inside(n)).map(|n| dir.join(n)).filter(|p| p.starts_with(&dir) && p.exists()).collect();
                     if allowed & crate::grant::CLIPBOARD == 0 {
                         send(enc, &ToClient::Notice(n!("The person at that computer does not let you use the clipboard.").into())).map_err(io_err)?;
                     } else if paths.is_empty() || !clip.set_files(paths) {
@@ -1426,7 +1469,7 @@ fn serve_with(
             }
             // The person at the screen changed what the viewer may do: what was taken away stops.
             if let Some(now) = text.strip_prefix(crate::chat::ALLOW).and_then(|b| b.parse::<u8>().ok()) {
-                let now = now & crate::grant::ALL;
+                let now = now & crate::grant::ALL & most();
                 let taken = allowed & !now;
                 allowed = now;
                 told_off = 0;
@@ -1480,7 +1523,11 @@ fn serve_with(
         // A file or folder is opened as the person signed in (an agent run as SYSTEM); one who
         // signed out ends what is left of the downloads.
         #[cfg(windows)]
-        let _as_user = if outbox.opens_next() {
+        let opens = outbox.opens_next();
+        #[cfg(not(windows))]
+        let opens = true;
+        #[cfg(windows)]
+        let _as_user = if opens {
             match files_as_user() {
                 Ok(g) => g,
                 Err(why) => {
@@ -1493,7 +1540,9 @@ fn serve_with(
         } else {
             None
         };
-        for m in outbox.pump(256 << 10) {
+        // Only a turn that acts as the person opens the next file or folder (never one that
+        // began in the middle of a file).
+        for m in outbox.pump(256 << 10, opens) {
             send(enc, &m).map_err(io_err)?;
         }
         for m in ports.pump(256 << 10) {
@@ -1541,6 +1590,14 @@ fn serve_with(
             None => {}
         }
         let (Some(s), Some(red)) = (settings, reducer.as_ref()) else {
+            // Recorded all the same before the viewer asks for pictures (one that drives the
+            // computer by its keys and accessibility tree alone).
+            if let Some(r) = rec.0.as_mut().filter(|r| r.wants())
+                && let Ok(Some(img)) = cap.grab()
+            {
+                r.picture(&img);
+                cap.recycle(img);
+            }
             continue;
         };
         let now = Instant::now();

@@ -15,6 +15,11 @@ pub(super) struct Fetching {
 impl Remote {
     /// A print job the host has: asked about once the pane is shown.
     pub(super) fn print_job(&mut self, id: u32, size: u64, name: String, path: String) {
+        // A few wait to be asked about; the host's others are let go there.
+        if self.print_asks.len() >= 8 {
+            let _ = self.send(ToAgent::Printed(id));
+            return;
+        }
         self.print_asks.push((id, size, name, path));
     }
 
@@ -53,7 +58,7 @@ impl Remote {
                 let tag = self.next_tag | crate::files::DONE_TAG;
                 self.next_tag += 1;
                 let dir = crate::files::clipboard_dir(&format!("print-{}-{id}", std::process::id()));
-                let file = dir.join(path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("job.pdf"));
+                let file = dir.join(crate::files::local_name(&path));
                 self.fetch_dirs.insert(tag, dir);
                 self.print_fetching.insert(tag, Fetching { job: id, name, print, file });
                 self.send(ToAgent::Fetch { tag, path })
@@ -85,7 +90,8 @@ impl Remote {
         } else {
             let keep = || -> std::io::Result<std::path::PathBuf> {
                 std::fs::create_dir_all(crate::files::downloads())?;
-                let (mut out, to) = crate::files::create_free(&crate::files::downloads(), &f.name)?;
+                // The host names the job: only a name of its own in Downloads, never a path.
+                let (mut out, to) = crate::files::create_free(&crate::files::downloads(), &crate::files::local_name(&f.name))?;
                 std::io::copy(&mut std::fs::File::open(&f.file)?, &mut out)?;
                 Ok(to)
             };

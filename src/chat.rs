@@ -1216,6 +1216,10 @@ pub const MAX_MESSAGE: usize = 16 << 10;
 
 /// `text` cut to `MAX_MESSAGE` bytes, at a character's edge, with an ellipsis when cut.
 pub fn trimmed(text: &str) -> String {
+    // No control characters but line breaks and tabs: a message never passes for the window's
+    // own words (they start with NUL).
+    let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let text = text.as_str();
     if text.len() <= MAX_MESSAGE {
         return text.to_string();
     }
@@ -1410,6 +1414,15 @@ pub fn input_row(ui: &mut egui::Ui, input: &mut String, enabled: bool) -> Option
 
 #[cfg(test)]
 mod tests {
+    /// A message never passes for the window's own words, which start with NUL: control
+    /// characters go, line breaks stay.
+    #[test]
+    fn a_message_has_no_control_characters() {
+        assert_eq!(super::trimmed("\u{0}"), "");
+        assert_eq!(super::trimmed("\u{0}ring"), "ring");
+        assert_eq!(super::trimmed("a\nb\tc\u{7}"), "a\nb\tc");
+    }
+
     /// What the window writes reaches the agent: messages unescaped, and the end of the
     /// connection as itself, which no typed message can be.
     #[test]
