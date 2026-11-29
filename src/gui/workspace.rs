@@ -1188,12 +1188,12 @@ impl Workspace {
     }
 
     #[cfg(not(feature = "remote"))]
-    fn go_live(&mut self, _: usize, sess: Session, _: mpsc::Receiver<Ev>, _: &egui::Context) {
+    fn go_live(&mut self, _: usize, sess: Session, _: Events, _: &egui::Context) {
         match sess {}
     }
 
     #[cfg(feature = "remote")]
-    fn go_live(&mut self, i: usize, sess: Session, rx: mpsc::Receiver<Ev>, ctx: &egui::Context) {
+    fn go_live(&mut self, i: usize, sess: Session, rx: Events, ctx: &egui::Context) {
         // The quality chosen for this pane when it was opened, not the workspace's first one.
         let mut opt = self.opt.clone();
         opt.preset = self.panes[i].preset;

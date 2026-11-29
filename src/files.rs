@@ -369,6 +369,9 @@ fn prune(list: &Path) {
 #[derive(Default)]
 pub struct Inbox {
     open: HashMap<u32, Incoming>,
+    /// What arrived of transfers that failed on the way, deleted on the next turn that acts as
+    /// the person whose files they are (`tidy`).
+    broken: Vec<PathBuf>,
     pub keep_broken: bool,
     /// What a file whose name is taken there does: kept beside it ("name (2)"), in its place, or
     /// not at all.
@@ -415,6 +418,7 @@ impl Drop for Inbox {
         for (_, u) in self.open.drain() {
             u.discard();
         }
+        self.tidy();
     }
 }
 
@@ -521,15 +525,20 @@ impl Inbox {
             .collect()
     }
 
+    /// A piece of file `id`. Unlike the rest, this runs as whoever runs the agent (SYSTEM on
+    /// Windows, too often to act as the person each time): what arrived of one that fails is
+    /// deleted later, by `tidy`.
     pub fn data(&mut self, id: u32, data: &[u8]) -> Option<Note> {
         let u = self.open.get_mut(&id)?;
         if u.received + data.len() as u64 > u.size {
-            self.open.remove(&id)?.discard();
+            let u = self.open.remove(&id)?;
+            self.broken.push(u.part);
             return Some(Note::Done { id, ok: false, text: n!("more data than the file's size").into() });
         }
         if let Err(e) = u.file.write_all(data) {
             let text = format!("{}: {e}", u.dir.join(&u.name).display());
-            self.open.remove(&id)?.discard();
+            let u = self.open.remove(&id)?;
+            self.broken.push(u.part);
             return Some(Note::Done { id, ok: false, text });
         }
         u.received += data.len() as u64;
@@ -584,6 +593,26 @@ impl Inbox {
 
     pub fn received(&self, id: u32) -> Option<(u64, u64)> {
         self.open.get(&id).map(|u| (u.received, u.size))
+    }
+
+    /// Whether transfers that failed left what arrived of them, for `tidy`.
+    pub fn left_broken(&self) -> bool {
+        !self.broken.is_empty()
+    }
+
+    /// Deletes what transfers that failed left; to be called as the person whose files they are.
+    pub fn tidy(&mut self) {
+        for p in self.broken.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Lets go of every transfer and deletes nothing (nobody to act as, to delete it).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn forget(&mut self) {
+        self.open.clear();
+        self.broken.clear();
+        self.keep_broken = false;
     }
 }
 

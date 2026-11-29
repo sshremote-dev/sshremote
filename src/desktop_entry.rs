@@ -108,11 +108,10 @@ pub fn ensure() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 
-    #[cfg(not(windows))]
     #[test]
     fn the_entry_starts_this_program_quoted_as_the_spec_says() {
         let e = entry(Path::new("/home/ana/My $apps/ssh\"remote"));

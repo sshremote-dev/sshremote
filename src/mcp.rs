@@ -31,7 +31,7 @@ struct View {
 struct Server {
     /// Where the host is; it is reached on the first tool call, and again after the link is lost.
     target: crate::transport::Target,
-    link: Option<(Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>)>,
+    link: Option<(Session, mpsc::Sender<Ev>, crate::session::Events)>,
     screen: (u32, u32),
     /// The host said its screen's size again since this was cleared.
     resized: bool,
@@ -284,7 +284,7 @@ impl Server {
     }
 
     /// The link to the host: made when first needed, and made again after it was lost.
-    fn link(&mut self) -> Result<&mut (Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>), String> {
+    fn link(&mut self) -> Result<&mut (Session, mpsc::Sender<Ev>, crate::session::Events), String> {
         if self.link.is_none() {
             let (mut sess, tx, rx) = Session::open(&self.target, true)?;
             let desk = sess.desk;

@@ -67,7 +67,7 @@ impl Wayland {
         // Keys through a virtual keyboard where the compositor offers one (it types any character;
         // COSMIC's portal may not pass keys on), the rest through the portal.
         let wl = super::wlinput::WlInput::open().ok().filter(|w| w.has_pointer() || portal.controls());
-        Ok(Wayland {
+        let mut w = Wayland {
             controls: portal.controls(),
             live: Some(Live { feed, portal }),
             wl,
@@ -79,7 +79,18 @@ impl Wayland {
             apart: false,
             sent_shape: 0,
             wake: Default::default(),
-        })
+        };
+        w.keep_pointer();
+        Ok(w)
+    }
+
+    /// The compositor's own virtual pointer kept to the screen shown, which the portal says the
+    /// place of: unkept, it would go over every monitor as one.
+    fn keep_pointer(&mut self) {
+        let at = self.origin();
+        if let Some(wl) = self.wl.as_mut().filter(|w| w.has_pointer()) {
+            wl.keep_at(at);
+        }
     }
 
     /// Whether input reaches the desktop (it has the remote-desktop portal).
@@ -226,6 +237,7 @@ impl Capture for Wayland {
                 portal.node = s.node;
                 self.live = Some(Live { feed, portal });
                 (self.desk, self.last, self.again, self.sent_shape) = ((img.w, img.h), img, true, 0);
+                self.keep_pointer();
                 Ok(())
             }
             Err(e) => {

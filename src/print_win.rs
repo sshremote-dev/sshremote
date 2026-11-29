@@ -1,8 +1,10 @@
 //! Windows' side of printing. The host's printer is Windows' own "Microsoft Print To PDF" driver
-//! on a local port that is a named pipe: each job opens it once, so the agent of a viewer that
-//! prints, listening there, has each PDF whole and apart (`listen`); with nobody listening the
-//! spooler keeps the job and tries again. Here, a PDF is printed by drawing its pages with
-//! Windows' own PDF renderer onto the default printer.
+//! on a local port that is a named pipe: each job opens it once, so whoever listens there has
+//! each PDF whole and apart (`listen`), and puts it in the folder of the person who printed it,
+//! as them. The service listens from the start (nobody else can take the pipe's name first);
+//! without it an agent does while it runs, and with nobody listening the spooler keeps the job
+//! and tries again. Here, a PDF is printed by drawing its pages with Windows' own PDF renderer
+//! onto the default printer.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -66,8 +68,8 @@ pub fn uninstall() -> Result<String, String> {
     Ok(format!("The printer \"{}\" is gone.", super::NAME))
 }
 
-/// The name of the job the printer prints now, if Windows says.
-fn printing_now() -> Option<String> {
+/// The name of the job the printer prints now and who printed it, if Windows says.
+fn printing_now() -> Option<(String, String)> {
     use windows_sys::Win32::Graphics::Printing::{ClosePrinter, EnumJobsW, JOB_INFO_1W, JOB_STATUS_PRINTING, OpenPrinterW, PRINTER_HANDLE};
     let name = wide(super::NAME);
     let mut h = PRINTER_HANDLE::default();
@@ -82,13 +84,17 @@ fn printing_now() -> Option<String> {
         let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
         let found = if EnumJobsW(h, 0, 64, 1, buf.as_mut_ptr().cast(), need, &mut need, &mut count) != 0 {
             let jobs = std::slice::from_raw_parts(buf.as_ptr() as *const JOB_INFO_1W, count as usize);
-            jobs.iter().find(|j| j.Status & JOB_STATUS_PRINTING != 0).or(jobs.first()).filter(|j| !j.pDocument.is_null()).map(|j| {
+            let text = |p: *mut u16| {
+                if p.is_null() {
+                    return String::new();
+                }
                 let mut n = 0;
-                while *j.pDocument.add(n) != 0 {
+                while *p.add(n) != 0 {
                     n += 1;
                 }
-                String::from_utf16_lossy(std::slice::from_raw_parts(j.pDocument, n))
-            })
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+            };
+            jobs.iter().find(|j| j.Status & JOB_STATUS_PRINTING != 0).or(jobs.first()).map(|j| (text(j.pDocument), text(j.pUserName)))
         } else {
             None
         };
@@ -104,14 +110,41 @@ fn file_name(title: &str) -> String {
     if t.is_empty() { "document".into() } else { t }
 }
 
-/// While it lives, the jobs the printer sends through its pipe become PDFs in `dir`
-/// ("N-title.pdf", whole once renamed so), unless another agent listens there first.
+/// Puts job `n`'s PDF in the folder of `owner`, who printed it, written as them (never as
+/// SYSTEM, whom a link of theirs could lead elsewhere); a job of someone this process cannot
+/// act as, or of nobody signed in, goes nowhere.
+fn deliver(owner: &str, title: &str, data: &[u8], n: u64) {
+    use crate::console_user::{User, own_name, running_as_system};
+    if !data.starts_with(b"%PDF") || owner.is_empty() {
+        return;
+    }
+    let write = |dir: &Path| {
+        let part = dir.join(format!("{n}-{}.pdf.part", file_name(title)));
+        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&part, data).is_ok() {
+            let _ = std::fs::rename(&part, part.with_extension(""));
+        }
+    };
+    if running_as_system() {
+        let Some(u) = User::all().into_iter().find(|u| u.name().is_some_and(|n| n.eq_ignore_ascii_case(owner))) else { return };
+        let dir = super::user_spool(&u.profile);
+        if let Some(_as_them) = u.impersonate() {
+            write(&dir);
+        }
+    } else if own_name().is_some_and(|me| me.eq_ignore_ascii_case(owner))
+        && let Some(dir) = super::spool_dir()
+    {
+        write(&dir);
+    }
+}
+
+/// While it lives, the jobs the printer sends through its pipe become PDFs ("N-title.pdf",
+/// whole once renamed so) in the folders of those who printed them (`deliver`), unless another
+/// process listens there first.
 pub struct Listener {
     stop: Arc<AtomicBool>,
 }
 
-pub fn listen(dir: &Path) -> Option<Listener> {
-    std::fs::create_dir_all(dir).ok()?;
+pub fn listen() -> Option<Listener> {
     let name = wide(PIPE);
     // SAFETY: a pipe made here, handed to the thread that serves it and closes it.
     let pipe: HANDLE = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 1 << 16, 0, std::ptr::null()) };
@@ -119,7 +152,7 @@ pub fn listen(dir: &Path) -> Option<Listener> {
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (halt, dir, pipe) = (stop.clone(), dir.to_path_buf(), pipe as usize);
+    let (halt, pipe) = (stop.clone(), pipe as usize);
     std::thread::Builder::new()
         .name("print-jobs".into())
         .spawn(move || {
@@ -133,8 +166,7 @@ pub fn listen(dir: &Path) -> Option<Listener> {
                 }
                 if connected {
                     n += 1;
-                    let title = printing_now().unwrap_or_default();
-                    let part = dir.join(format!("{n}-{}.pdf.part", file_name(&title)));
+                    let (title, owner) = printing_now().unwrap_or_default();
                     let mut data = Vec::new();
                     let mut chunk = vec![0u8; 1 << 16];
                     loop {
@@ -149,9 +181,7 @@ pub fn listen(dir: &Path) -> Option<Listener> {
                             break;
                         }
                     }
-                    if data.starts_with(b"%PDF") && std::fs::write(&part, &data).is_ok() {
-                        let _ = std::fs::rename(&part, part.with_extension(""));
-                    }
+                    deliver(&owner, &title, &data, n);
                 }
                 // SAFETY: the pipe this thread owns.
                 unsafe { DisconnectNamedPipe(pipe) };

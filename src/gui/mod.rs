@@ -57,8 +57,10 @@ mod toast;
 pub(crate) mod drive;
 
 use remote::Remote;
+#[cfg(feature = "remote")]
+use crate::session::Events;
 #[cfg(not(feature = "remote"))]
-use remote::{Ev, Session};
+use remote::{Ev, Events, Session};
 use theme::filled;
 pub(crate) use theme::primary;
 pub use theme::{set_theme, style};
@@ -263,7 +265,7 @@ struct Form {
 
 /// A connection being made in the background, and what its agent said before it answered.
 struct Pending {
-    rx: mpsc::Receiver<Result<(Session, mpsc::Receiver<Ev>), String>>,
+    rx: mpsc::Receiver<Result<(Session, Events), String>>,
     note: std::sync::Arc<std::sync::Mutex<String>>,
 }
 

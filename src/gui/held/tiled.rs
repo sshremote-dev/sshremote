@@ -167,12 +167,6 @@ fn near(a: i32, b: i32, by: i32) -> bool {
     (a - b).abs() <= by
 }
 
-/// Whether process `pid` still runs.
-fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
-}
-
 impl Keep {
     /// How long the thread may wait before looking again (never, with nothing held).
     fn pace(&self) -> Option<Duration> {
@@ -212,7 +206,7 @@ impl Keep {
         // Windows no pane waits for: of panes closed before they came, or of a program that ended.
         for w in wins {
             let late = self.dead.iter().any(|(s, _)| *s == w.space);
-            let orphan = w.tag.is_some_and(|p| p != me && !alive(p)) || (w.tag == Some(me) && !held.contains(&w.id) && !stray(w) && !catching(w));
+            let orphan = w.tag.is_some_and(|p| p != me && !crate::sys::alive(p)) || (w.tag == Some(me) && !held.contains(&w.id) && !stray(w) && !catching(w));
             let closing = self.closing.iter().any(|(id, _)| *id == w.id);
             if (late || orphan) && !closing && let Some(front) = wm.focused_space() {
                 wm.free(w, &front, None);

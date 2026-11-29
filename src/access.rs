@@ -2622,28 +2622,6 @@ pub fn service_runs_cached() -> bool {
     }
 }
 
-/// Whether a process still runs.
-fn alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if h.is_null() {
-            return false;
-        }
-        let mut code = 0u32;
-        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
-        unsafe { CloseHandle(h) };
-        return ok != 0 && code == 259;
-    }
-    #[cfg(unix)]
-    {
-        return unsafe { libc::kill(pid as i32, 0) } == 0;
-    }
-    #[allow(unreachable_code)]
-    true
-}
 
 /// Whether a service (Windows) or a user unit (Linux) keeps remote access on at start.
 pub fn service_installed() -> bool {
@@ -3428,7 +3406,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 });
             }
             let keep = move || {
-                if parent.is_some_and(|p| !alive(p)) {
+                if parent.is_some_and(|p| !crate::sys::alive(p)) {
                     std::process::exit(0);
                 }
                 recent().filter(|c| c.enabled && (service || !service_runs_cached()))

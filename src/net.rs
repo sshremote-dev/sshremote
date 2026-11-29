@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 
@@ -45,6 +45,9 @@ impl Address {
 /// older versions pass over).
 const CONTROL: u32 = 1 << 31;
 const MOST_CONTROL: usize = 4096;
+/// How long a viewer waits to hear that the agent seals its frames' lengths too, before its
+/// first offer of a straight path (an older agent never says so).
+const HEADERS_WAIT: Duration = Duration::from_secs(3);
 /// How long a reader told the other side moved waits for this side's end of the path.
 const MOVE_WAIT: Duration = Duration::from_secs(15);
 
@@ -122,14 +125,23 @@ fn lost_lately(id: &str) -> bool {
 struct Out {
     seal: Sealer,
     wire: Wire,
+    /// Each frame's length (and its mark as a control frame) is sealed with it: the other side
+    /// opens such frames. Older versions seal only what follows the length.
+    headers: bool,
 }
 
 impl Out {
     fn frame(&mut self, plain: &[u8], control: bool) -> io::Result<()> {
         let nonce = self.seal.nonce();
-        let ct = self.seal.cipher.encrypt(&nonce, plain).map_err(|_| io::Error::other("seal"))?;
+        let head = ((plain.len() + 16) as u32 | if control { CONTROL } else { 0 }).to_le_bytes();
+        let ct = if self.headers {
+            self.seal.cipher.encrypt(&nonce, Payload { msg: plain, aad: &head })
+        } else {
+            self.seal.cipher.encrypt(&nonce, plain)
+        }
+        .map_err(|_| io::Error::other("seal"))?;
         let mut f = Vec::with_capacity(4 + ct.len());
-        f.extend_from_slice(&(ct.len() as u32 | if control { CONTROL } else { 0 }).to_le_bytes());
+        f.extend_from_slice(&head);
         f.extend_from_slice(&ct);
         self.wire.write_all(&f)
     }
@@ -142,6 +154,7 @@ const MOVED_IN: u8 = 2;
 /// between the stream's), the first connection, and the straight path once there is one.
 struct Line {
     out: Mutex<Out>,
+    viewer: bool,
     tcp: TcpStream,
     udp: Mutex<Option<crate::udp::Stream>>,
     /// A straight TCP path through the routers (`tcppunch`), once one came up.
@@ -190,6 +203,21 @@ fn addresses(list: &[SocketAddr]) -> String {
 impl Line {
     fn frame(&self, plain: &[u8], control: bool) -> io::Result<()> {
         guard(&self.out).frame(plain, control)
+    }
+
+    /// The agent heard that the viewer opens frames with their lengths sealed: from here on
+    /// this side's are sealed so, the first a word that says it.
+    fn seal_headers(&self) -> io::Result<()> {
+        let mut out = guard(&self.out);
+        if out.headers {
+            return Ok(());
+        }
+        out.headers = true;
+        if self.viewer { Ok(()) } else { out.frame(b"sealed", true) }
+    }
+
+    fn headers_sealed(&self) -> bool {
+        guard(&self.out).headers
     }
 
     fn moved(&self, bit: u8) {
@@ -289,6 +317,12 @@ impl Line {
         }
         let line = self.clone();
         std::thread::spawn(move || {
+            // The offer is a control frame: sealed whole once the agent said it opens such
+            // frames, which a newer one does as soon as it heard this side does.
+            let asked = std::time::Instant::now();
+            while !line.headers_sealed() && asked.elapsed() < HEADERS_WAIT && !line.ended.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             for first in ["viewer", "agent", "both"] {
                 if line.ended.load(Ordering::Acquire) {
                     return;
@@ -480,12 +514,14 @@ pub struct SealedReader {
     at: usize,
     /// The largest frame taken: the confirmation's size until the password is proven.
     limit: usize,
+    /// The other side seals its frames' lengths: one that does not is tampered with.
+    headers: bool,
 }
 
 impl SealedReader {
-    /// The next frame as it came, still sealed, and whether it is a control frame; None at the
-    /// end of the stream.
-    fn sealed_frame(&mut self) -> io::Result<Option<(bool, Vec<u8>)>> {
+    /// The next frame as it came, still sealed, and its length as written (the mark of a
+    /// control frame in its top bit); None at the end of the stream.
+    fn sealed_frame(&mut self) -> io::Result<Option<(u32, Vec<u8>)>> {
         let mut len = [0u8; 4];
         match self.wire.read_exact(&mut len) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -499,14 +535,14 @@ impl SealedReader {
         }
         let mut ct = vec![0u8; len];
         self.wire.read_exact(&mut ct)?;
-        Ok(Some((control, ct)))
+        Ok(Some((raw, ct)))
     }
 
     /// The next frame of the stream itself, still sealed (the password check reads it so).
     fn stream_frame(&mut self) -> io::Result<Vec<u8>> {
         match self.sealed_frame()? {
-            Some((false, ct)) => Ok(ct),
-            Some((true, _)) => Err(io::Error::other("bad key exchange")),
+            Some((head, ct)) if head & CONTROL == 0 => Ok(ct),
+            Some(_) => Err(io::Error::other("bad key exchange")),
             None => Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
@@ -515,6 +551,27 @@ impl SealedReader {
     fn open(&mut self, ct: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = self.seal.nonce();
         self.seal.cipher.decrypt(&nonce, ct).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "wrong password or tampered stream"))
+    }
+
+    /// Opens a frame of the stream, its length sealed with it or (until the other side's first
+    /// so sealed) not; from that first one on, this side's lengths are sealed too.
+    fn open_framed(&mut self, head: u32, ct: &[u8]) -> io::Result<Vec<u8>> {
+        let nonce = self.seal.nonce();
+        if !self.headers
+            && let Ok(plain) = self.seal.cipher.decrypt(&nonce, ct)
+        {
+            return Ok(plain);
+        }
+        let plain = self
+            .seal
+            .cipher
+            .decrypt(&nonce, Payload { msg: ct, aad: &head.to_le_bytes() })
+            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "wrong password or tampered stream"))?;
+        if !self.headers {
+            self.headers = true;
+            self.line.seal_headers()?;
+        }
+        Ok(plain)
     }
 
     /// The other side's word about the straight path.
@@ -528,7 +585,7 @@ impl SealedReader {
             return Err(tampered());
         }
         let text = String::from_utf8_lossy(msg);
-        if !matches!(text.split_whitespace().next(), Some("move" | "offer" | "answer")) {
+        if !matches!(text.split_whitespace().next(), Some("move" | "offer" | "answer" | "sealed")) {
             return Err(tampered());
         }
         let mut words = text.split_whitespace();
@@ -588,15 +645,20 @@ impl Read for SealedReader {
                 }
                 r => r?,
             };
-            let Some((control, ct)) = frame else { return Ok(0) };
-            let plain = self.open(&ct)?;
-            if control {
+            let Some((head, ct)) = frame else { return Ok(0) };
+            let plain = self.open_framed(head, &ct)?;
+            if head & CONTROL != 0 {
                 self.control(&plain)?;
                 continue;
             }
-            // Empty: the agent can look for a straight path (an older viewer passes over it).
+            // Empty: the agent can look for a straight path (an older viewer passes over it); the
+            // viewer opens frames with their lengths sealed (an older agent passes over that).
             if plain.is_empty() {
-                self.line.agent_can();
+                if self.line.viewer {
+                    self.line.agent_can();
+                } else {
+                    self.line.seal_headers()?;
+                }
                 continue;
             }
             self.plain = plain;
@@ -1117,7 +1179,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         *code = format!("{:03} {:03}", n / 1000, n % 1000);
     }
     let line = Arc::new(Line {
-        out: Mutex::new(Out { seal: Sealer::new(&send), wire: Wire::Tcp(s.try_clone()?) }),
+        out: Mutex::new(Out { seal: Sealer::new(&send), wire: Wire::Tcp(s.try_clone()?), headers: false }),
+        viewer,
         tcp: s.try_clone()?,
         udp: Mutex::new(None),
         tcp_path: Mutex::new(None),
@@ -1135,7 +1198,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         idle: Mutex::new(None),
     });
     let mut w = SealedWriter { line: line.clone(), buf: Vec::new() };
-    let mut r = SealedReader { line, wire: Wire::Tcp(s), seal: Sealer::new(&recv), plain: Vec::new(), at: 0, limit: CONFIRM.len() };
+    let mut r = SealedReader { line, wire: Wire::Tcp(s), seal: Sealer::new(&recv), plain: Vec::new(), at: 0, limit: CONFIRM.len(), headers: false };
     // The viewer proves the password first: the agent answers only a right one, so a guess
     // cannot be checked against the agent's answer and dropped before it counts as wrong.
     let mut got = [0u8; CONFIRM.len()];
@@ -1255,6 +1318,11 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
     }
     if got != CONFIRM {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong password"));
+    }
+    // An empty frame: this viewer opens frames whose lengths are sealed too. A newer agent
+    // answers with its own so sealed from then on, and then this side's are sealed so as well.
+    if viewer {
+        w.line.frame(&[], false)?;
     }
     r.limit = MAX_FRAME;
     Ok((r, w, came))
@@ -1670,6 +1738,66 @@ mod tests {
         assert_eq!(r2.join().unwrap().unwrap(), sent2);
         ve.end();
         assert_eq!(r1.join().unwrap().unwrap(), sent1);
+    }
+
+    /// Reads until `want` bytes came, or the stream failed.
+    fn read_some(r: &mut SealedReader, want: usize) -> io::Result<Vec<u8>> {
+        let mut got = vec![0u8; want];
+        r.read_exact(&mut got).map(|()| got)
+    }
+
+    /// Writes one frame as someone on the way would leave it: sealed as `sealed_as` says (a
+    /// control frame or not), its length marked as `marked`.
+    fn forged(w: &SealedWriter, plain: &[u8], sealed_as: bool, marked: bool) {
+        let mut out = guard(&w.line.out);
+        let nonce = out.seal.nonce();
+        let head = |c: bool| ((plain.len() + 16) as u32 | if c { CONTROL } else { 0 }).to_le_bytes();
+        let ct = out.seal.cipher.encrypt(&nonce, Payload { msg: plain, aad: &head(sealed_as) }).unwrap();
+        out.wire.write_all(&head(marked)).unwrap();
+        out.wire.write_all(&ct).unwrap();
+    }
+
+    /// Two newer sides seal each frame's length with it once each heard the other can open such
+    /// frames: a frame whose mark as a control frame was changed on the way is refused, either way.
+    #[test]
+    fn newer_sides_seal_their_frames_lengths() {
+        for (sealed_as, marked, plain) in [(false, true, &b"move"[..]), (true, false, &b"answer mac"[..])] {
+            let ((mut vr, mut vw), (mut ar, mut aw)) = sealed_pair(false);
+            // The agent's answer to the viewer's word is its first frame sealed whole.
+            aw.write_all(b"first").unwrap();
+            aw.flush().unwrap();
+            assert_eq!(read_some(&mut vr, 5).unwrap(), b"first");
+            vw.write_all(b"hello").unwrap();
+            vw.flush().unwrap();
+            assert_eq!(read_some(&mut ar, 5).unwrap(), b"hello");
+            aw.write_all(b"again").unwrap();
+            aw.flush().unwrap();
+            assert_eq!(read_some(&mut vr, 5).unwrap(), b"again");
+            vw.write_all(b"after").unwrap();
+            vw.flush().unwrap();
+            assert_eq!(read_some(&mut ar, 5).unwrap(), b"after");
+            assert!(vw.line.headers_sealed() && aw.line.headers_sealed() && vr.headers && ar.headers, "both seal lengths");
+            forged(&aw, plain, sealed_as, marked);
+            let e = read_some(&mut vr, 1).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        }
+    }
+
+    /// A newer viewer's frames open as an older agent opens them (lengths not sealed) for as long
+    /// as the agent does not say it can open more: one that never says so reads all of them.
+    #[test]
+    fn an_older_agent_reads_a_newer_viewer() {
+        let ((_vr, mut vw), (mut ar, _aw)) = sealed_pair(false);
+        vw.write_all(b"hello").unwrap();
+        vw.flush().unwrap();
+        // As an older agent reads: lengths outside the seal, an empty frame passed over.
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let (head, ct) = ar.sealed_frame().unwrap().unwrap();
+            frames.push((head, ar.open(&ct).unwrap()));
+        }
+        assert_eq!(frames, vec![(16, Vec::new()), (21, b"hello".to_vec())]);
+        assert!(!vw.line.headers_sealed());
     }
 
     /// A write larger than a frame goes out in several, and arrives whole.

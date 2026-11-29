@@ -60,7 +60,7 @@ pub(super) struct Remote {
     /// In a pane: its shell ended, and with it the pane.
     pub(super) pane_closed: bool,
     sess: Session,
-    rx: mpsc::Receiver<Ev>,
+    rx: crate::session::Events,
     ctl: Control,
     fb: Framebuffer,
     tex: Option<TextureHandle>,
@@ -362,7 +362,7 @@ enum Quality {
 impl Remote {
     pub(super) fn new(
         sess: Session,
-        rx: mpsc::Receiver<Ev>,
+        rx: crate::session::Events,
         ctl: Control,
         label: String,
         ssh_cmd: Option<Vec<String>>,

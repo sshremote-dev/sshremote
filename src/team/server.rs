@@ -1512,6 +1512,11 @@ impl Team {
     fn caller(&self, req: &Req) -> Result<Caller, Answer> {
         let Some(token) = bearer(req).filter(|t| t.starts_with(API_PREFIX)) else {
             let (session, user) = self.person(req)?;
+            // The app's sign-in lasts a month on a computer of the person's: it reaches their own
+            // computers and books, never the administration (the console's own sign-in does).
+            if self.store().sessions.get(&session).is_some_and(|x| x.app) {
+                return Err(fail(403, "the app's sign-in does not reach the administration: sign in to the team's console"));
+            }
             return Ok(Caller { user, session, token: None });
         };
         let hash = secret_hash(token);
@@ -4321,6 +4326,9 @@ mod tests {
         let app = v["token"].as_str().unwrap().to_string();
         assert_eq!(take(&handed, &verifier).0, 404, "once");
         assert_eq!(call("GET", &format!("{url}/api/me"), Some(&app), None).1["user"]["name"].as_str(), Some("ana"));
+        // The app's month-long sign-in reaches the person's computers, never the administration.
+        assert_eq!(call("GET", &format!("{url}/api/devices"), Some(&app), None).0, 200);
+        assert_eq!(call("GET", &format!("{url}/api/admin/users"), Some(&app), None).0, 403);
         assert_eq!(call("POST", &api, None, Some(json!({"name": "ana", "password": "x", "app": challenge, "port": 80}))).0, 400, "a port below 1024");
         assert_eq!(call("POST", &api, None, Some(json!({"name": "ana", "password": "x", "app": "12", "port": 40123}))).0, 400);
         // A code works once (a wrong try), spaced out too, and three wrong passwords more lock

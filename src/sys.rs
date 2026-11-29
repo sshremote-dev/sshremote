@@ -636,6 +636,35 @@ pub fn write_whole(path: &std::path::Path, data: &[u8], private: bool, durable: 
     done
 }
 
+/// Whether process `pid` still runs (one of another user's too).
+pub fn alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle opened to ask its exit code, and closed again.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            // One this account may not look at still runs.
+            return std::io::Error::last_os_error().raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32);
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == 259
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Today in UTC as YYYY-MM-DD.
 pub fn today() -> String {
     let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400) as i64;

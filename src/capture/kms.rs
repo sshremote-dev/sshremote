@@ -555,6 +555,32 @@ pub struct Kms {
     cursor: Cursor,
     apart: bool,
     input: uinput::Devices,
+    /// The range of the pointer the compositor spreads over every screen as one, and where each
+    /// screen is in it (`arrange`).
+    range: (usize, usize),
+    areas: Vec<uinput::Area>,
+}
+
+/// Samples of where the pointer showed, for each screen: the point given in the pointer's range,
+/// and where on the screen it then points (its hardware pointer's place and hotspot).
+type Seen = Vec<Vec<((f64, f64), (f64, f64))>>;
+
+/// Where a screen `size` large is in a pointer's range `range` large, from its samples: each
+/// axis a line through them (screens of different scales go at different rates). None where
+/// they say too little, or put the screen outside the range.
+fn fit_area(seen: &[((f64, f64), (f64, f64))], range: (usize, usize), size: (usize, usize)) -> Option<uinput::Area> {
+    let line = |a: usize| -> Option<(f64, f64)> {
+        let pick = |v: &((f64, f64), (f64, f64))| if a == 0 { (v.0.0, v.1.0) } else { (v.0.1, v.1.1) };
+        let n = seen.len() as f64;
+        let (mx, mp) = (seen.iter().map(|v| pick(v).0).sum::<f64>() / n, seen.iter().map(|v| pick(v).1).sum::<f64>() / n);
+        let (num, den) = seen.iter().map(pick).fold((0.0, 0.0), |(n, d), (x, p)| (n + (x - mx) * (p - mp), d + (x - mx) * (x - mx)));
+        // Pixels for each step of the range, and where the range's 0 points on the screen.
+        let k = num / den;
+        (den > 0.0 && k > 0.0).then(|| (1.0 / k, mx - mp / k))
+    };
+    let ((sx, ox), (sy, oy)) = (line(0)?, line(1)?);
+    let inside = |o: f64, s: f64, px: usize, r: usize| o >= -2.0 && o + px as f64 * s <= r as f64 + 2.0;
+    (inside(ox, sx, size.0, range.0) && inside(oy, sy, size.1, range.1)).then_some(uinput::Area { at: (ox, oy), scale: (sx, sy), size })
 }
 
 impl Kms {
@@ -593,9 +619,83 @@ impl Kms {
             cursor: Cursor::default(),
             apart: false,
             input,
+            range: (w, h),
+            areas: Vec::new(),
         };
         k.find_cursor();
+        k.arrange();
         Ok(k)
+    }
+
+    /// Where each screen is on the desktop the compositor spreads the pointer over: side by side
+    /// in turn as a guess; with several and a hardware pointer to watch, found by moving the
+    /// pointer about and seeing which screen shows it where (then left in the middle of the one
+    /// shown).
+    fn arrange(&mut self) {
+        let mut x = 0;
+        self.areas = self
+            .outputs
+            .iter()
+            .map(|o| {
+                let at = uinput::Area::plain((x, 0), (o.w, o.h));
+                x += o.w as i32;
+                at
+            })
+            .collect();
+        self.range = (x.max(1) as usize, self.outputs.iter().map(|o| o.h).max().unwrap_or(1));
+        if self.outputs.len() > 1 {
+            self.find_layout();
+        }
+        let _ = self.place_input();
+        if self.outputs.len() > 1 {
+            let o = self.output().clone();
+            let _ = self.input.input(Input::Move { x: o.w as f64 / 2.0, y: o.h as f64 / 2.0 });
+        }
+    }
+
+    /// The screen shown, where it is on the desktop, for the pointer.
+    fn place_input(&mut self) -> Result<(), String> {
+        let o = self.output().clone();
+        let area = self.areas.get(self.current).copied().unwrap_or(uinput::Area::plain((0, 0), (o.w, o.h)));
+        self.input.place(self.range, area)
+    }
+
+    /// `arrange`'s looking: the pointer put at sixteen points of its range in turn.
+    fn find_layout(&mut self) {
+        let cursors: Vec<u32> = self.card.planes().into_iter().filter(|&id| self.card.named_props(id).get("type") == Some(&2)).collect();
+        if cursors.is_empty() || self.input.place(self.range, uinput::Area::plain((0, 0), self.range)).is_err() {
+            return;
+        }
+        let (gw, gh) = (self.range.0 as f64, self.range.1 as f64);
+        let mut seen: Seen = vec![Vec::new(); self.outputs.len()];
+        for fy in [1.0, 3.0, 5.0, 7.0] {
+            for fx in [1.0, 3.0, 5.0, 7.0] {
+                let a = ((gw * fx / 8.0).round(), (gh * fy / 8.0).round());
+                if self.input.point_at(a.0 as i32, a.1 as i32).is_err() {
+                    return;
+                }
+                // Shown with the compositor's next picture.
+                std::thread::sleep(Duration::from_millis(80));
+                for &id in &cursors {
+                    let Some(p) = self.card.plane(id).filter(|p| p.fb_id != 0) else { continue };
+                    let Some(i) = self.outputs.iter().position(|o| o.crtc == p.crtc_id) else { continue };
+                    let props = self.card.named_props(id);
+                    let signed = |k: &str| props.get(k).map_or(0, |&v| v as i64 as i32) as f64;
+                    // Its own on each screen (one of another scale has a larger picture).
+                    let hot = match (props.get("HOTSPOT_X"), props.get("HOTSPOT_Y")) {
+                        (Some(&x), Some(&y)) if x > 0 || y > 0 => (x as usize, y as usize),
+                        _ => self.cursor_shape(p.fb_id).map_or((0, 0), |s| tip(&s)),
+                    };
+                    seen[i].push((a, (signed("CRTC_X") + hot.0 as f64, signed("CRTC_Y") + hot.1 as f64)));
+                    break;
+                }
+            }
+        }
+        for (i, o) in self.outputs.iter().enumerate() {
+            if let Some(a) = fit_area(&seen[i], self.range, (o.w, o.h)) {
+                self.areas[i] = a;
+            }
+        }
     }
 
     fn output(&self) -> &Output {
@@ -714,8 +814,7 @@ impl Capture for Kms {
         }
         self.current = index;
         self.last.clear();
-        let o = self.output().clone();
-        self.input.resize(o.w, o.h)?;
+        self.place_input()?;
         self.find_cursor();
         Ok(())
     }
@@ -728,10 +827,14 @@ impl Capture for Kms {
         if let Ok(o) = self.card.outputs()
             && !o.is_empty()
         {
+            let same = o.len() == self.outputs.len() && o.iter().zip(&self.outputs).all(|(a, b)| (a.crtc, a.w, a.h) == (b.crtc, b.w, b.h));
             self.outputs = o;
             self.current = self.current.min(self.outputs.len() - 1);
-            let o = self.output().clone();
-            let _ = self.input.resize(o.w, o.h);
+            if same {
+                let _ = self.place_input();
+            } else {
+                self.arrange();
+            }
             self.find_cursor();
         }
     }
@@ -868,6 +971,42 @@ fn tip(p: &Pointer) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    /// Two screens of different scales side by side the other way round from the guess: where
+    /// the pointer showed on each tells where each is in the pointer's range, and at what rate.
+    #[test]
+    fn screens_are_found_where_the_pointer_shows_them() {
+        // A range of 6400x2160 spread over a desktop of 3200x810: screen 1 (5120x2160, scale 8/3)
+        // at 0,0, screen 0 (1280x800, scale 1) right of it.
+        let range = (6400usize, 2160usize);
+        let to_desk = |a: (f64, f64)| (a.0 * 3200.0 / 6400.0, a.1 * 810.0 / 2160.0);
+        let screens = [((1920.0, 0.0), 1.0, (1280usize, 800usize)), ((0.0, 0.0), 8.0 / 3.0, (5120, 2160))];
+        let mut seen: Seen = vec![Vec::new(); 2];
+        for fy in [1.0, 3.0, 5.0, 7.0] {
+            for fx in [1.0, 3.0, 5.0, 7.0] {
+                let a: (f64, f64) = (6400.0 * fx / 8.0, 2160.0 * fy / 8.0);
+                let d = to_desk(a);
+                let i = usize::from(d.0 < 1920.0);
+                let ((ox, oy), k, (w, h)) = screens[i];
+                let p = ((d.0 - ox) * k, (d.1 - oy) * k);
+                if p.0 < w as f64 && p.1 < h as f64 {
+                    seen[i].push((a, p));
+                }
+            }
+        }
+        for (i, &(_, _, size)) in screens.iter().enumerate() {
+            let area = fit_area(&seen[i], range, size).expect("found");
+            // The middle of the screen, put in the range and back on the desktop, is the middle.
+            let mid = (size.0 as f64 / 2.0, size.1 as f64 / 2.0);
+            let a = (area.at.0 + mid.0 * area.scale.0, area.at.1 + mid.1 * area.scale.1);
+            let d = to_desk(a);
+            let ((ox, oy), k, _) = screens[i];
+            let back = ((d.0 - ox) * k, (d.1 - oy) * k);
+            assert!((back.0 - mid.0).abs() < 1.0 && (back.1 - mid.1).abs() < 1.0, "screen {i}: {back:?} for {mid:?} ({area:?})");
+        }
+        // Nothing seen (a pointer drawn into the picture): none.
+        assert_eq!(fit_area(&[], range, (1280, 800)), None);
+    }
+
     #[test]
     fn the_structs_are_the_kernels_size() {
         assert_eq!(std::mem::size_of::<CardRes>(), 64);
@@ -898,7 +1037,7 @@ mod tests {
             eprintln!("plane {id}: crtc {} fb {} possible {:b} props {:?}", p.crtc_id, p.fb_id, p.possible_crtcs, props);
         }
         let apart = k.pointer_apart(true);
-        eprintln!("outputs {:?}, cursor plane {:?}, apart {apart}", k.outputs, k.cursor.plane);
+        eprintln!("outputs {:?}, cursor plane {:?}, apart {apart}; pointer range {:?}, screens {:?}", k.outputs, k.cursor.plane, k.range, k.areas);
         let shot = |k: &mut Kms, file: &str| {
             k.last.clear();
             k.last_at = None;
@@ -927,6 +1066,16 @@ mod tests {
                     }
                 }
                 "enter" => k.input(Input::Key { keysym: 0xff0d, mods: 0 }).unwrap(),
+                "select" => k.select(rest.parse().unwrap()).unwrap(),
+                // The pointer put at a point of the screen shown, and where that screen shows it.
+                "move" => {
+                    let (x, y) = rest.split_once(' ').unwrap();
+                    k.input(Input::Move { x: x.parse().unwrap(), y: y.parse().unwrap() }).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    k.cursor.shape_sent = false;
+                    let at = k.pointer().1;
+                    eprintln!("moved to {rest} of screen {}: shown at {at:?}", k.current);
+                }
                 "wait" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap())),
                 "shot" => {
                     shot(&mut k, rest);

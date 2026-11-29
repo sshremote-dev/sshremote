@@ -23,12 +23,42 @@ pub fn spool_dir() -> Option<PathBuf> {
     // them as themselves (SYSTEM's own folder is not theirs to read).
     #[cfg(windows)]
     return match crate::console_user::acting() {
-        crate::console_user::Acting::User(u) => Some(u.profile.join(r"AppData\Local\SSH Remote\print")),
+        crate::console_user::Acting::User(u) => Some(user_spool(&u.profile)),
         crate::console_user::Acting::Nobody => None,
         crate::console_user::Acting::Myself => std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"SSH Remote\print")),
     };
     #[cfg(not(any(target_os = "linux", windows)))]
     None
+}
+
+/// On Windows, the folder of the person whose profile is `profile`.
+#[cfg(windows)]
+fn user_spool(profile: &Path) -> PathBuf {
+    profile.join(r"AppData\Local\SSH Remote\print")
+}
+
+/// On Windows, an agent run as SYSTEM works in the person's folder as them (SYSTEM's renames and
+/// deletes there could be led elsewhere by a link of theirs); None while nobody is signed in.
+#[cfg(windows)]
+fn as_them() -> Option<Option<crate::console_user::AsUser>> {
+    match crate::console_user::acting() {
+        crate::console_user::Acting::Myself => Some(None),
+        crate::console_user::Acting::Nobody => None,
+        crate::console_user::Acting::User(u) => u.impersonate().map(Some),
+    }
+}
+
+/// The service's part on Windows: SSH Remote's printer's pipe listened to from the start, so no
+/// other program takes its name first; looked for again while the printer is not there.
+#[cfg(windows)]
+pub fn serve_jobs() {
+    let mut held = None;
+    loop {
+        if held.is_none() && os::installed() {
+            held = os::listen();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
 }
 
 /// Whether SSH Remote's printer is there for jobs to come from (this user's folder comes with
@@ -50,7 +80,7 @@ pub struct Spool {
     dir: PathBuf,
     told: HashMap<u32, Told>,
     next: u32,
-    /// On Windows, the printer's pipe served while this lives (another agent may serve it).
+    /// On Windows, the printer's pipe served while this lives, where the service does not.
     #[cfg(windows)]
     _listen: Option<os::Listener>,
 }
@@ -73,7 +103,7 @@ impl Spool {
     pub fn new() -> Option<Spool> {
         let dir = spool_dir()?;
         #[cfg(windows)]
-        let _listen = os::listen(&dir);
+        let _listen = os::listen();
         Some(Spool {
             dir,
             told: HashMap::new(),
@@ -96,6 +126,8 @@ impl Spool {
 
     /// The jobs that came since last asked, taken for this viewer: (id, name, size, path).
     pub fn poll(&mut self) -> Vec<(u32, String, u64, PathBuf)> {
+        #[cfg(windows)]
+        let Some(_as_them) = as_them() else { return Vec::new() };
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
         let mut out = Vec::new();
         let mut found: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| whole(p)).collect();
@@ -117,6 +149,8 @@ impl Spool {
 
     /// The viewer has job `id`: its file goes.
     pub fn done(&mut self, id: u32) {
+        #[cfg(windows)]
+        let Some(_as_them) = as_them() else { return };
         if let Some(t) = self.told.remove(&id) {
             let _ = std::fs::remove_file(t.path);
         }
@@ -125,6 +159,8 @@ impl Spool {
 
 impl Drop for Spool {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let Some(_as_them) = as_them() else { return };
         for t in self.told.values() {
             let _ = std::fs::rename(&t.path, &t.was);
         }

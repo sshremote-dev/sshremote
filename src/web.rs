@@ -262,6 +262,18 @@ fn respond_as(mut s: &TcpStream, status: &str, kind: &str, body: &[u8], with_bod
     s.write_all(head.as_bytes()).and_then(|_| if with_body { s.write_all(body) } else { Ok(()) }).map_err(|e| e.to_string())
 }
 
+/// Whether a Host header (a name or an address, perhaps with a port) names this computer as its
+/// loopback: "localhost", or 127.0.0.1 or [::1].
+fn loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    let name = match h.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => h.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(h, |(n, _)| n),
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
     let peer = conn.peer_addr().map_err(|e| e.to_string())?.ip();
     let mut r = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
@@ -269,6 +281,12 @@ fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
     let hurry = Hurry::new(&conn, 10);
     let req = read_request(&mut r)?;
     drop(hurry);
+    // Reached at this computer's loopback and not through a proxy here: a page by one of this
+    // computer's own names only, never one whose site's DNS was turned to point here (rebinding).
+    let proxied = req.headers.contains_key("x-real-ip") || req.headers.contains_key("x-forwarded-for");
+    if conn.local_addr().is_ok_and(|a| a.ip().is_loopback()) && !proxied && !req.headers.get("host").is_some_and(|h| loopback_host(h)) {
+        return respond(&conn, "421 Misdirected Request", "text/plain", b"not this computer's name");
+    }
     // Behind a proxy on this computer the browser's address comes in its header: X-Real-IP for the
     // gateway's own nginx, the last X-Forwarded-For (the proxy's own word, as the team server
     // takes it) on a team's page.
@@ -907,7 +925,7 @@ fn reach(
     target: crate::transport::Target,
     s: crate::proto::Settings,
     w: Arc<Mutex<TcpStream>>,
-) -> Result<(crate::session::Session, mpsc::Receiver<crate::session::Ev>), String> {
+) -> Result<(crate::session::Session, crate::session::Events), String> {
     use crate::proto::ToAgent;
     let tell = |t: &str| drop(send_json(&w, serde_json::json!({ "status": t })));
     let (mut sess, _tx, rx) = crate::session::Session::open_noting(&target, true, &tell)?;
@@ -1079,8 +1097,8 @@ enum Opened {
 // One per page, moved between its states: no need to box the session.
 #[allow(clippy::large_enum_variant)]
 enum Agent {
-    Up(crate::session::Session, mpsc::Receiver<crate::session::Ev>),
-    Connecting(mpsc::Receiver<Result<(crate::session::Session, mpsc::Receiver<crate::session::Ev>), String>>),
+    Up(crate::session::Session, crate::session::Events),
+    Connecting(mpsc::Receiver<Result<(crate::session::Session, crate::session::Events), String>>),
     /// Not wanted yet (an SSH host's screen and files are reached when first shown).
     Idle,
     Failed(String),
@@ -1764,7 +1782,7 @@ mod tests {
         let sender = std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
             let _ = s.write_all(format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(20_000)).as_bytes());
-            let _ = s.write_all(b"GET /fine HTTP/1.1\r\nHost: x\r\n\r\n");
+            let _ = s.write_all(b"GET /fine HTTP/1.1\r\nHost: localhost\r\n\r\n");
         });
         let (conn, _) = l.accept().unwrap();
         let mut r = BufReader::new(conn);
@@ -1813,14 +1831,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let addr = format!("127.0.0.1:{port}");
         let mut page = TcpStream::connect(&addr).unwrap();
-        page.write_all(b"GET /web/ HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        page.write_all(b"GET /web/ HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut body = String::new();
         page.read_to_string(&mut body).unwrap();
         assert!(body.starts_with("HTTP/1.1 200") && body.contains("xterm.js"));
         // The page's script comes as a file, which the page's policy lets run.
         let mut script = TcpStream::connect(&addr).unwrap();
         script.write_all(b"GET /web/app.js HTTP/1.1
-Host: x
+Host: localhost
 
 ").unwrap();
         let mut js = String::new();
@@ -1829,7 +1847,7 @@ Host: x
         // The page's words in the visitor's language, for the app's languages only.
         let get_file = |path: &str| {
             let mut s = TcpStream::connect(&addr).unwrap();
-            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
@@ -1838,6 +1856,19 @@ Host: x
         assert!(ko.starts_with("HTTP/1.1 200") && ko.contains("Content-Type: application/json") && ko.contains("connect-src 'self'"), "{ko}");
         assert!(get_file("/web/lang/en.json").ends_with("\r\n\r\n{}"));
         assert!(get_file("/web/lang/xx.json").starts_with("HTTP/1.1 404") && get_file("/lang/../app.js").starts_with("HTTP/1.1 404"));
+        // Another site's name turned to point here (DNS rebinding): its page and socket are
+        // refused, even with its own origin; through a proxy here the name is the proxy's to check.
+        let ask = |head: &str| {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.write_all(format!("GET /web/ws HTTP/1.1\r\n{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            line
+        };
+        assert!(ask("Host: evil.example:8080\r\nOrigin: http://evil.example:8080\r\n").starts_with("HTTP/1.1 421"));
+        assert!(ask("Host: localhost\r\nOrigin: http://localhost\r\n").starts_with("HTTP/1.1 101"));
+        assert!(ask(&format!("Host: [::1]:{port}\r\nOrigin: http://[::1]:{port}\r\n")).starts_with("HTTP/1.1 101"));
+        assert!(ask("Host: remote.example\r\nOrigin: https://remote.example\r\nX-Real-IP: 203.0.113.9\r\n").starts_with("HTTP/1.1 101"));
 
         let open = || {
             let mut s = TcpStream::connect(&addr).unwrap();

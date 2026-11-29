@@ -120,6 +120,48 @@ fn files_as_user() -> Result<Option<crate::console_user::AsUser>, &'static str> 
     }
 }
 
+/// The files a session receives, let go of as the person signed in (an agent run as SYSTEM): what
+/// is deleted of them is what they may delete, never what a link of theirs leads to.
+#[derive(Default)]
+struct Received(crate::files::Inbox);
+
+impl std::ops::Deref for Received {
+    type Target = crate::files::Inbox;
+    fn deref(&self) -> &crate::files::Inbox {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Received {
+    fn deref_mut(&mut self) -> &mut crate::files::Inbox {
+        &mut self.0
+    }
+}
+
+impl Received {
+    /// Deletes what transfers that failed left, as the person whose files they are.
+    fn tidy(&mut self) {
+        #[cfg(windows)]
+        let Ok(_as_user) = files_as_user() else { return };
+        self.0.tidy();
+    }
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _as_user = match files_as_user() {
+            Ok(g) => g,
+            // Nobody to act as: what arrived stays rather than be deleted as SYSTEM.
+            Err(_) => {
+                self.0.forget();
+                return;
+            }
+        };
+        drop(std::mem::take(&mut self.0));
+    }
+}
+
 /// The folder an upload into `dir` goes to (empty: Downloads; a clipboard or drop batch) and its
 /// name there.
 fn upload_place(dir: &str, name: String) -> (std::path::PathBuf, String) {
@@ -745,7 +787,7 @@ fn serve_with(
         };
     }
     let mut clip = crate::clip::Clip::with_files();
-    let mut inbox = crate::files::Inbox::default();
+    let mut inbox = Received::default();
     let mut terms = crate::pty::Terms::waking(poke.clone());
     let mut ui = crate::ui::Ui::new();
     // When the viewer was last told its click fell outside the shared window (not before boot:
@@ -1174,6 +1216,9 @@ fn serve_with(
                 ToAgent::FileData { id, data } => {
                     if let Some(m) = inbox.data(id, &data) {
                         send(enc, &m.into_client()).map_err(io_err)?;
+                    }
+                    if inbox.left_broken() {
+                        inbox.tidy();
                     }
                 }
                 ToAgent::FileEnd { id } => {

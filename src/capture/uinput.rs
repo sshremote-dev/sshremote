@@ -124,12 +124,31 @@ fn send(f: &mut File, events: &[(u16, u16, i32)]) -> Result<(), String> {
     f.write_all(&buf).map_err(|e| format!("uinput: {e}"))
 }
 
+/// Where a screen is in the pointer's range: its point `p` at `at + p * scale`, `size` its own
+/// pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub at: (f64, f64),
+    pub scale: (f64, f64),
+    pub size: (usize, usize),
+}
+
+impl Area {
+    /// A screen `size` large at `at`, one of its pixels one of the range's.
+    pub fn plain(at: (i32, i32), size: (usize, usize)) -> Area {
+        Area { at: (at.0 as f64, at.1 as f64), scale: (1.0, 1.0), size }
+    }
+}
+
 pub struct Devices {
     keyboard: File,
     pointer: File,
     /// For the mouse for games: moves by steps, made when first used.
     relative: Option<File>,
+    /// The pointer's range: the whole desktop, which the compositor spreads it over.
     size: (usize, usize),
+    /// The screen shown in that range: a point of it is at `at + p * scale`; points come in its own pixels.
+    area: Area,
     keys: Keymap,
     held: Vec<u16>,
 }
@@ -141,16 +160,29 @@ impl Devices {
         let all: Vec<u16> = (1..=248).collect();
         let keyboard = device("SSH Remote keyboard", &all, &[], None)?;
         let pointer = device("SSH Remote pointer", &BUTTONS, &[REL_WHEEL, REL_HWHEEL], Some((w, h)))?;
-        Ok(Devices { keyboard, pointer, relative: None, size: (w, h), keys: Keymap::system(), held: Vec::new() })
+        Ok(Devices { keyboard, pointer, relative: None, size: (w, h), area: Area::plain((0, 0), (w, h)), keys: Keymap::system(), held: Vec::new() })
     }
 
-    /// The screen shown changed size: the pointer's range follows (set only as it is made).
+    /// The one screen there is changed size: the pointer's range follows.
     pub fn resize(&mut self, w: usize, h: usize) -> Result<(), String> {
-        if (w, h) != self.size {
-            self.pointer = device("SSH Remote pointer", &BUTTONS, &[REL_WHEEL, REL_HWHEEL], Some((w, h)))?;
-            self.size = (w, h);
+        self.place((w, h), Area::plain((0, 0), (w, h)))
+    }
+
+    /// The screen shown is `area` of a desktop `range` large: the pointer's range follows (set
+    /// only as it is made).
+    pub fn place(&mut self, range: (usize, usize), area: Area) -> Result<(), String> {
+        if range != self.size {
+            self.pointer = device("SSH Remote pointer", &BUTTONS, &[REL_WHEEL, REL_HWHEEL], Some(range))?;
+            self.size = range;
         }
+        self.area = area;
         Ok(())
+    }
+
+    /// Puts the pointer at `(x, y)` of the whole range, to find where the screens are.
+    pub fn point_at(&mut self, x: i32, y: i32) -> Result<(), String> {
+        let (w, h) = self.size;
+        send(&mut self.pointer, &[(EV_ABS, 0, x.clamp(0, w.saturating_sub(1) as i32)), (EV_ABS, 1, y.clamp(0, h.saturating_sub(1) as i32))])
     }
 
     /// Wakes a sleeping display, as a key nobody types does (Shift alone).
@@ -193,9 +225,9 @@ impl Devices {
     pub fn input(&mut self, ev: Input) -> Result<(), String> {
         match ev {
             Input::Move { x, y } => {
-                let (w, h) = self.size;
-                let (x, y) = (x.clamp(0.0, w.saturating_sub(1) as f64) as i32, y.clamp(0.0, h.saturating_sub(1) as f64) as i32);
-                send(&mut self.pointer, &[(EV_ABS, 0, x), (EV_ABS, 1, y)])
+                let Area { at, scale, size: (w, h) } = self.area;
+                let (x, y) = (x.clamp(0.0, w.saturating_sub(1) as f64), y.clamp(0.0, h.saturating_sub(1) as f64));
+                self.point_at((at.0 + x * scale.0).round() as i32, (at.1 + y * scale.1).round() as i32)
             }
             Input::MoveBy { dx, dy } => {
                 if self.relative.is_none() {

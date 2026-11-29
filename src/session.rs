@@ -24,6 +24,66 @@ pub fn save_snapshot(png: &[u8]) -> String {
     }
 }
 
+/// The most of the agent's messages, in bytes, waiting to be taken: past it the agent's next
+/// waits (a window not drawn, minimized, takes none), so it cannot fill this computer's memory.
+const QUEUED_MOST: usize = 256 << 20;
+
+/// The sizes of the agent's messages waiting, in turn, and their sum; told when one is taken.
+#[derive(Default)]
+struct Gate {
+    queued: Mutex<(std::collections::VecDeque<usize>, usize)>,
+    room: std::sync::Condvar,
+}
+
+/// Waits until a message of `n` bytes fits among those waiting (one alone always does), and
+/// counts it; false once nobody takes them any more.
+fn wait_room(gate: &std::sync::Weak<Gate>, n: usize) -> bool {
+    let Some(g) = gate.upgrade() else { return false };
+    let mut q = g.queued.lock().unwrap_or_else(|e| e.into_inner());
+    while q.1 > 0 && q.1 + n > QUEUED_MOST {
+        q = g.room.wait_timeout(q, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        // Only this reader holds it: what took the messages is gone.
+        if Arc::strong_count(&g) == 1 {
+            return false;
+        }
+    }
+    q.0.push_back(n);
+    q.1 += n;
+    true
+}
+
+/// What a session hears, taken as from a channel; each of the agent's messages taken makes room
+/// for the next (`QUEUED_MOST`).
+pub struct Events {
+    rx: mpsc::Receiver<Ev>,
+    gate: Arc<Gate>,
+}
+
+impl Events {
+    fn took(&self, ev: Ev) -> Ev {
+        if matches!(ev, Ev::Net(_)) {
+            let mut q = self.gate.queued.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = q.0.pop_front() {
+                q.1 -= n;
+            }
+            self.gate.room.notify_one();
+        }
+        ev
+    }
+
+    pub fn try_recv(&self) -> Result<Ev, mpsc::TryRecvError> {
+        self.rx.try_recv().map(|e| self.took(e))
+    }
+
+    pub fn recv_timeout(&self, d: Duration) -> Result<Ev, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(d).map(|e| self.took(e))
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = Ev> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+}
+
 pub enum Ev {
     Net(ToClient),
     Closed(String),
@@ -111,7 +171,7 @@ fn windows_shell(error: &str) -> bool {
 impl Session {
     /// Starts the agent and waits for its hello.
     #[cfg(test)]
-    pub fn connect(opt: &Options) -> Result<(Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>), String> {
+    pub fn connect(opt: &Options) -> Result<(Session, mpsc::Sender<Ev>, Events), String> {
         Session::open(&opt.target()?, opt.gui)
     }
 
@@ -119,13 +179,13 @@ impl Session {
     /// An SSH host given the usual agent command that turns out to run Windows' shell (which
     /// takes `PATH=...` as its own command and says nothing) is tried with Windows' commands, and
     /// the one that worked is kept for the next time.
-    pub fn open(target: &Target, hidden: bool) -> Result<(Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>), String> {
+    pub fn open(target: &Target, hidden: bool) -> Result<(Session, mpsc::Sender<Ev>, Events), String> {
         Session::open_noting(target, hidden, &|_| {})
     }
 
     /// `open`, telling `note` what the agent says before its hello (that it waits for the person
     /// at the screen to let the viewer in, say).
-    pub fn open_noting(target: &Target, hidden: bool, note: &dyn Fn(&str)) -> Result<(Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>), String> {
+    pub fn open_noting(target: &Target, hidden: bool, note: &dyn Fn(&str)) -> Result<(Session, mpsc::Sender<Ev>, Events), String> {
         let Target::Ssh { host, remote, .. } = target else { return Session::open_once(target, hidden, note) };
         if remote != crate::options::REMOTE {
             return Session::open_once(target, hidden, note);
@@ -163,7 +223,7 @@ impl Session {
         Err(crate::lang::fill(n!("{}\nsshremote was not found on that Windows computer: install SSH Remote there (This computer, Start with the computer), or put sshremote.exe on its PATH."), &[&last]))
     }
 
-    fn open_once(target: &Target, hidden: bool, note: &dyn Fn(&str)) -> Result<(Session, mpsc::Sender<Ev>, mpsc::Receiver<Ev>), String> {
+    fn open_once(target: &Target, hidden: bool, note: &dyn Fn(&str)) -> Result<(Session, mpsc::Sender<Ev>, Events), String> {
         let mut link = transport::open(target, hidden)?;
         // Asked without a password: this side's own code goes with every word from there, so the
         // two can be compared (never one the other side sends, which someone between could copy).
@@ -190,9 +250,10 @@ impl Session {
         }
         let rx_bytes = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
+        let rx = Events { rx, gate: Arc::new(Gate::default()) };
         let waker: Waker = Arc::new(Mutex::new(None));
         {
-            let (tx, n, waker) = (tx.clone(), rx_bytes.clone(), waker.clone());
+            let (tx, n, waker, gate) = (tx.clone(), rx_bytes.clone(), waker.clone(), Arc::downgrade(&rx.gate));
             thread::spawn(move || {
                 let reader = BufReader::with_capacity(1 << 16, Counting { inner: reader, n });
                 let mut dec = match zstd::stream::read::Decoder::with_buffer(reader) {
@@ -202,26 +263,32 @@ impl Session {
                 let _ = dec.window_log_max(27);
                 let mut told = std::collections::HashSet::new();
                 loop {
-                    let msg = match read_msg(&mut dec) {
-                        Ok(Some((k, p))) => match ToClient::decode(k, &p) {
-                            Ok(m) => Ok(m),
-                            // A newer agent's message: it carries its length, so the rest still
-                            // reads; said once per kind.
-                            Err(e) if crate::proto::is_unknown(&e) => {
-                                if !told.insert(k) {
-                                    continue;
+                    let (msg, size) = match read_msg(&mut dec) {
+                        Ok(Some((k, p))) => {
+                            let m = match ToClient::decode(k, &p) {
+                                Ok(m) => Ok(m),
+                                // A newer agent's message: it carries its length, so the rest
+                                // still reads; said once per kind.
+                                Err(e) if crate::proto::is_unknown(&e) => {
+                                    if !told.insert(k) {
+                                        continue;
+                                    }
+                                    Ok(ToClient::Notice(crate::lang::fill(
+                                        n!("The SSH host's sshremote is newer than this one and sent something it does not know (message {}); update it here."),
+                                        &[&k],
+                                    )))
                                 }
-                                Ok(ToClient::Notice(crate::lang::fill(
-                                    n!("The SSH host's sshremote is newer than this one and sent something it does not know (message {}); update it here."),
-                                    &[&k],
-                                )))
-                            }
-                            Err(e) => Err(e.to_string()),
-                        },
-                        Ok(None) => Err(n!("connection closed").into()),
-                        Err(e) => Err(e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            (m, p.len())
+                        }
+                        Ok(None) => (Err(n!("connection closed").into()), 0),
+                        Err(e) => (Err(e.to_string()), 0),
                     };
                     let stop = msg.is_err();
+                    if msg.is_ok() && !wait_room(&gate, size) {
+                        break;
+                    }
                     if tx.send(msg.map_or_else(Ev::Closed, Ev::Net)).is_err() || stop {
                         break;
                     }
@@ -832,6 +899,36 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The agent's messages wait while those before them, together past `QUEUED_MOST`, are not
+    /// taken; each taken makes room; with nothing taking them any more the reader stops.
+    #[test]
+    fn messages_not_taken_hold_the_next_back() {
+        let (tx, rx) = mpsc::channel();
+        let ev = Events { rx, gate: Arc::new(Gate::default()) };
+        let gate = Arc::downgrade(&ev.gate);
+        let sent = Arc::new(AtomicU64::new(0));
+        let reader = {
+            let sent = sent.clone();
+            thread::spawn(move || {
+                for _ in 0..4 {
+                    if !wait_room(&gate, QUEUED_MOST / 2) {
+                        return false;
+                    }
+                    let _ = tx.send(Ev::Net(ToClient::Notice(String::new())));
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(sent.load(Ordering::SeqCst), 2, "two halves fit, the third waits");
+        assert!(ev.try_recv().is_ok());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(sent.load(Ordering::SeqCst), 3, "one taken, one more");
+        drop(ev);
+        assert!(!reader.join().unwrap(), "nothing takes them: the reader stops");
+    }
 
     /// Pictures damaged on the way (or made up by a host) are refused or drawn wrong, never a crash.
     #[test]

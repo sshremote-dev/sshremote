@@ -25,8 +25,9 @@ struct Globals {
     seat: Option<WlSeat>,
     pointers: Option<(ZwlrVirtualPointerManagerV1, u32)>,
     keyboards: Option<ZwpVirtualKeyboardManagerV1>,
-    /// The monitors by their names, for a pointer kept to one of them; the registry's name each.
-    outputs: Vec<(WlOutput, String, u32)>,
+    /// The monitors by their names, for a pointer kept to one of them; the registry's name each,
+    /// and where each is among the others.
+    outputs: Vec<(WlOutput, String, u32, Option<(i32, i32)>)>,
 }
 
 impl Dispatch<WlRegistry, ()> for Globals {
@@ -37,7 +38,7 @@ impl Dispatch<WlRegistry, ()> for Globals {
                 "zwlr_virtual_pointer_manager_v1" => g.pointers = Some((r.bind(name, version.min(2), qh, ()), version.min(2))),
                 "zwp_virtual_keyboard_manager_v1" => g.keyboards = Some(r.bind(name, 1, qh, ())),
                 // Its name comes from version 4 on.
-                "wl_output" if version >= 4 => g.outputs.push((r.bind(name, 4, qh, name), String::new(), name)),
+                "wl_output" if version >= 4 => g.outputs.push((r.bind(name, 4, qh, name), String::new(), name, None)),
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => g.outputs.retain(|o| o.2 != name),
@@ -48,10 +49,11 @@ impl Dispatch<WlRegistry, ()> for Globals {
 
 impl Dispatch<WlOutput, u32> for Globals {
     fn event(g: &mut Globals, _: &WlOutput, e: wl_output::Event, id: &u32, _: &Connection, _: &QueueHandle<Globals>) {
-        if let wl_output::Event::Name { name } = e
-            && let Some(o) = g.outputs.iter_mut().find(|o| o.2 == *id)
-        {
-            o.1 = name;
+        let Some(o) = g.outputs.iter_mut().find(|o| o.2 == *id) else { return };
+        match e {
+            wl_output::Event::Name { name } => o.1 = name,
+            wl_output::Event::Geometry { x, y, .. } => o.3 = Some((x, y)),
+            _ => {}
         }
     }
 }
@@ -188,6 +190,20 @@ impl WlInput {
         self.bound = Some(name.to_string());
         let _ = self.conn.flush();
         true
+    }
+
+    /// Keeps the pointer to the monitor at `at` among the others, as a portal says where the
+    /// screen it shares is (it gives no names); false where none is there.
+    pub fn keep_at(&mut self, at: (i32, i32)) -> bool {
+        let _ = self.queue.roundtrip(&mut self.globals);
+        let found: Vec<String> = self.globals.outputs.iter().filter(|o| o.3 == Some(at) && !o.1.is_empty()).map(|o| o.1.clone()).collect();
+        match found.as_slice() {
+            [name] => {
+                let name = name.clone();
+                self.keep_to(&name)
+            }
+            _ => false,
+        }
     }
 
     /// Whether the pointer goes this way too.

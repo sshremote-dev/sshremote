@@ -13,8 +13,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
@@ -50,6 +51,39 @@ pub fn acting() -> Acting {
         return Acting::Myself;
     }
     User::at_console().map_or(Acting::Nobody, Acting::User)
+}
+
+/// The name of the account `token` is of, without its domain.
+fn token_name(token: HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    let mut buf = vec![0u8; 256];
+    let mut len = 0u32;
+    // SAFETY: the token's user read into a buffer of its size, its SID looked up into buffers of
+    // the sizes given.
+    unsafe {
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as _, buf.len() as u32, &mut len) == 0 {
+            return None;
+        }
+        let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+        let (mut n, mut d, mut kind) = (name.len() as u32, domain.len() as u32, SID_NAME_USE::default());
+        if LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&name[..n as usize]))
+    }
+}
+
+/// The name of the account this process runs as, without its domain.
+pub fn own_name() -> Option<String> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: this process's token, opened to read and closed again.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let name = token_name(token);
+    unsafe { CloseHandle(token) };
+    name
 }
 
 /// What a viewer is told when nobody is signed in at a computer whose agent runs as SYSTEM.
@@ -110,6 +144,25 @@ impl User {
 
     pub fn token(&self) -> HANDLE {
         self.token
+    }
+
+    /// Everyone signed in to this computer, a session each (the console's, Remote Desktop's,
+    /// and one switched away from); only SYSTEM may ask.
+    pub fn all() -> Vec<User> {
+        use windows_sys::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSEnumerateSessionsW, WTSFreeMemory};
+        let (mut info, mut count): (*mut WTS_SESSION_INFOW, u32) = (null_mut(), 0);
+        // SAFETY: the list Windows gives is read, then freed.
+        if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count) } == 0 || info.is_null() {
+            return Vec::new();
+        }
+        let ids: Vec<u32> = unsafe { std::slice::from_raw_parts(info, count as usize) }.iter().map(|s| s.SessionId).filter(|&id| id != 0).collect();
+        unsafe { WTSFreeMemory(info as _) };
+        ids.into_iter().filter_map(User::in_session).collect()
+    }
+
+    /// Their account's name, without its domain ("a" of "PC\a").
+    pub fn name(&self) -> Option<String> {
+        token_name(self.token)
     }
 
     /// Their environment, as Windows makes it for their own programs.
@@ -203,9 +256,31 @@ pub fn spawn_piped(user: &User, command: &str) -> Result<(Process, std::fs::File
         }
         SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        // The child inherits those two ends and nothing else of this process's (SYSTEM's) that
+        // another thread made inheritable meanwhile.
+        let inherit = [in_r, out_w];
+        let mut bytes = 0usize;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
+        let mut list = vec![0u8; bytes];
+        let attrs = list.as_mut_ptr() as _;
+        if InitializeProcThreadAttributeList(attrs, 1, 0, &mut bytes) == 0 {
+            for h in [in_r, in_w, out_r, out_w] {
+                CloseHandle(h);
+            }
+            return Err(err("InitializeProcThreadAttributeList"));
+        }
+        if UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, inherit.as_ptr() as _, size_of_val(&inherit), null_mut(), std::ptr::null()) == 0 {
+            DeleteProcThreadAttributeList(attrs);
+            for h in [in_r, in_w, out_r, out_w] {
+                CloseHandle(h);
+            }
+            return Err(err("UpdateProcThreadAttribute"));
+        }
         let mut desktop = crate::sys::wide(r"winsta0\default");
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut six: STARTUPINFOEXW = std::mem::zeroed();
+        six.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        six.lpAttributeList = attrs;
+        let si = &mut six.StartupInfo;
         si.lpDesktop = desktop.as_mut_ptr();
         si.dwFlags = STARTF_USESTDHANDLES;
         (si.hStdInput, si.hStdOutput, si.hStdError) = (in_r, out_w, out_w);
@@ -225,12 +300,13 @@ pub fn spawn_piped(user: &User, command: &str) -> Result<(Process, std::fs::File
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
             env.as_ptr() as *const core::ffi::c_void,
             dir.as_ptr(),
-            &si,
+            &six.StartupInfo,
             &mut pi,
         );
+        DeleteProcThreadAttributeList(attrs);
         // The child holds its own copies now.
         CloseHandle(in_r);
         CloseHandle(out_w);

@@ -273,6 +273,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     });
     // Newer releases put in place by themselves, between sessions.
     std::thread::spawn(|| crate::update::unattended(|| crate::access::viewers_here() == 0));
+    // SSH Remote's printer's jobs, each to the folder of whoever printed it.
+    std::thread::spawn(crate::print::serve_jobs);
     // Remote access by ID, from start-up and at the sign-in screen, while it is turned on.
     std::thread::spawn(|| {
         loop {

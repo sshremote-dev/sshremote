@@ -8,6 +8,9 @@ pub(crate) enum Session {}
 
 pub(crate) enum Ev {}
 
+/// What a connection hears; never made here.
+pub(crate) enum Events {}
+
 /// What the user chose in a connection; never made here.
 pub(super) enum Prefs {}
 

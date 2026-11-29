@@ -365,10 +365,21 @@ mod imp {
             while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
                 if msg.message == WM_TIMER {
                     let mut w = watch();
-                    // A pane gone without saying so is not waited for long.
-                    w.waits.retain(|x| x.since.elapsed() < Duration::from_secs(60));
-                    if w.waits.is_empty() {
+                    // A pane gone without saying so is not waited for long; the window caught for
+                    // it, if one was made ready, is let go (never left see-through for good). One
+                    // still being made ready is let go as that ends, its wait gone.
+                    let (gone, kept): (Vec<Wait>, Vec<Wait>) = std::mem::take(&mut w.waits).into_iter().partition(|x| x.since.elapsed() >= Duration::from_secs(60));
+                    w.waits = kept;
+                    let end = w.waits.is_empty();
+                    if end {
                         w.running = false;
+                    }
+                    drop(w);
+                    for c in gone.iter().filter_map(|g| g.caught).filter(|c| c.ready) {
+                        // Off this thread, as its program may be slow to take it.
+                        super::later(move || super::let_go(c.hwnd as HWND, c.style));
+                    }
+                    if end {
                         break;
                     }
                 }

@@ -96,6 +96,18 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// A packet's whole number, of which its low 32 bits came as `low`: the one nearest `near` (the
+/// numbers under way at once are never 2^31 apart).
+fn widen(low: u32, near: u64) -> u64 {
+    let c = (near & !0xffff_ffff) | u64::from(low);
+    [c.wrapping_sub(1 << 32), c, c.wrapping_add(1 << 32)].into_iter().min_by_key(|&x| x.abs_diff(near)).unwrap_or(c)
+}
+
+/// A packet number as it goes on the wire: its low 32 bits.
+fn wire(seq: u64) -> [u8; 4] {
+    (seq as u32).to_le_bytes()
+}
+
 struct Sent {
     data: Vec<u8>,
     at: Instant,
@@ -134,17 +146,18 @@ struct State {
     /// A read fails after this long without new data (`Stream::set_idle`); when data last came.
     idle: Option<Duration>,
     got: Instant,
-    // Sending: packets numbered from 0, kept until the other side has them.
-    seq: u32,
+    // Sending: packets numbered from 0, kept until the other side has them. Numbered whole
+    // here; a packet carries the number's low 32 bits (`widen`), so it never runs out.
+    seq: u64,
     queue: VecDeque<u8>,
-    flight: BTreeMap<u32, Sent>,
+    flight: BTreeMap<u64, Sent>,
     flight_bytes: usize,
-    lost: BTreeSet<u32>,
-    largest: Option<u32>,
+    lost: BTreeSet<u64>,
+    largest: Option<u64>,
     rack: Option<Instant>,
     cwnd: f64,
     ssthresh: f64,
-    recover: u32,
+    recover: u64,
     srtt: Option<Duration>,
     rttvar: Duration,
     rto: Duration,
@@ -154,8 +167,8 @@ struct State {
     tail_probes: u32,
     window: u32,
     // Receiving.
-    expect: u32,
-    ahead: BTreeMap<u32, Vec<u8>>,
+    expect: u64,
+    ahead: BTreeMap<u64, Vec<u8>>,
     ahead_bytes: usize,
     ready: VecDeque<u8>,
     owe: u32,
@@ -326,17 +339,17 @@ impl Inner {
         let Phase::Up(to) = st.phase else { return };
         let window = (st.room() / MSS) as u32;
         let mut body = Vec::with_capacity(8 + 16 * 8);
-        body.extend_from_slice(&st.expect.to_le_bytes());
+        body.extend_from_slice(&wire(st.expect));
         body.extend_from_slice(&window.to_le_bytes());
         // What came past a gap, as ranges, so only what is missing is sent again.
-        let mut run: Option<(u32, u32)> = None;
+        let mut run: Option<(u64, u64)> = None;
         let mut n = 0;
         for &k in st.ahead.keys() {
             match run {
                 Some((a, b)) if b == k => run = Some((a, k + 1)),
                 Some((a, b)) => {
-                    body.extend_from_slice(&a.to_le_bytes());
-                    body.extend_from_slice(&b.to_le_bytes());
+                    body.extend_from_slice(&wire(a));
+                    body.extend_from_slice(&wire(b));
                     n += 1;
                     run = (n < 16).then_some((k, k + 1));
                     if run.is_none() {
@@ -347,8 +360,8 @@ impl Inner {
             }
         }
         if let Some((a, b)) = run {
-            body.extend_from_slice(&a.to_le_bytes());
-            body.extend_from_slice(&b.to_le_bytes());
+            body.extend_from_slice(&wire(a));
+            body.extend_from_slice(&wire(b));
         }
         st.owe = 0;
         st.ack_at = None;
@@ -366,7 +379,7 @@ impl Inner {
         while st.flight.len().saturating_sub(st.lost.len()) < limit {
             if let Some(seq) = st.lost.pop_first() {
                 if let Some(data) = st.flight.get(&seq).map(|s| s.data.clone()) {
-                    self.send(st, DATA, &[&seq.to_le_bytes(), &data], to);
+                    self.send(st, DATA, &[&wire(seq), &data], to);
                     if let Some(s) = st.flight.get_mut(&seq) {
                         s.at = now;
                         s.again = true;
@@ -387,7 +400,7 @@ impl Inner {
                 // look (a lost one waited the whole timeout, 200 ms).
                 self.timer.notify_all();
             }
-            self.send(st, DATA, &[&seq.to_le_bytes(), &data], to);
+            self.send(st, DATA, &[&wire(seq), &data], to);
             st.flight_bytes += data.len();
             st.flight.insert(seq, Sent { data, at: now, again: false });
         }
@@ -395,10 +408,12 @@ impl Inner {
 
     fn on_ack(&self, st: &mut State, body: &[u8]) {
         let (Some(cum), Some(window)) = (u32_at(body, 0), u32_at(body, 4)) else { return };
+        // Never past what was sent.
+        let cum = widen(cum, st.seq).min(st.seq);
         st.window = window;
         let now = Instant::now();
         let busy = (st.flight.len().saturating_sub(st.lost.len())) as f64 * 2.0 >= st.cwnd;
-        let mut acked: Vec<(u32, Sent)> = Vec::new();
+        let mut acked: Vec<(u64, Sent)> = Vec::new();
         while let Some(e) = st.flight.first_entry() {
             if *e.key() >= cum {
                 break;
@@ -407,10 +422,11 @@ impl Inner {
         }
         for r in body[8..].as_chunks::<8>().0 {
             let (Some(a), Some(b)) = (u32_at(r, 0), u32_at(r, 4)) else { continue };
+            let (a, b) = (widen(a, cum), widen(b, cum));
             if b <= a || b - a > 1 << 16 {
                 continue;
             }
-            let keys: Vec<u32> = st.flight.range(a..b).map(|(k, _)| *k).collect();
+            let keys: Vec<u64> = st.flight.range(a..b).map(|(k, _)| *k).collect();
             for k in keys {
                 if let Some(s) = st.flight.remove(&k) {
                     acked.push((k, s));
@@ -461,7 +477,7 @@ impl Inner {
         let reo = st.srtt.map_or(Duration::from_millis(5), |s| s / 8) + Duration::from_millis(1);
         let largest = st.largest.unwrap_or(0);
         // Fewer than three behind it when few are under way (early retransmit).
-        let behind = (st.flight.len().saturating_sub(1) as u32).clamp(1, 3);
+        let behind = (st.flight.len().saturating_sub(1) as u64).clamp(1, 3);
         let mut newly = Vec::new();
         for (&seq, s) in &st.flight {
             if st.lost.contains(&seq) {
@@ -490,6 +506,7 @@ impl Inner {
         if st.fin {
             return;
         }
+        let seq = widen(seq, st.expect);
         // The one waited for is taken whenever what is ready to read leaves room for it: a room
         // filled with what came after it would otherwise never let it in, and the stream would
         // stall (what nobody reads still holds the sender back).
@@ -517,7 +534,7 @@ impl Inner {
                 st.ack_at = Some(Instant::now() + ACK_DELAY);
             }
         } else {
-            if seq - st.expect > 2 * (RECV_LIMIT / MSS) as u32 {
+            if seq - st.expect > 2 * (RECV_LIMIT / MSS) as u64 {
                 return;
             }
             st.ahead_bytes += payload.len();
@@ -695,7 +712,7 @@ impl Inner {
                     let pto = st.srtt.map_or(st.rto, |s| (s * 2).max(Duration::from_millis(10)) + ACK_DELAY * 2);
                     if now >= rto_at {
                         // Nothing came back in time: all of it again, from a small window.
-                        let keys: Vec<u32> = st.flight.keys().copied().collect();
+                        let keys: Vec<u64> = st.flight.keys().copied().collect();
                         st.lost.extend(keys);
                         st.ssthresh = (st.cwnd / 2.0).max(4.0);
                         st.cwnd = 2.0;
@@ -707,7 +724,7 @@ impl Inner {
                         // The last packets may be what was lost: the last one again tells.
                         if let Some((&seq, s)) = st.flight.last_key_value() {
                             let data = s.data.clone();
-                            self.send(st, DATA, &[&seq.to_le_bytes(), &data], to);
+                            self.send(st, DATA, &[&wire(seq), &data], to);
                             if let Some(s) = st.flight.get_mut(&seq) {
                                 s.at = now;
                                 s.again = true;
@@ -1261,7 +1278,16 @@ mod tests {
 
     /// Both ways at once, through a path that drops one packet in `one_in`: all of it, in order.
     fn both_ways(one_in: u32, size: usize) {
+        both_ways_from(one_in, size, 0);
+    }
+
+    /// The same with both sides' packets numbered from `first`.
+    fn both_ways_from(one_in: u32, size: usize, first: u64) {
         let (v, a) = pair(one_in);
+        for s in [&v, &a] {
+            let mut st = s.0.0.lock();
+            (st.seq, st.expect, st.recover) = (first, first, first);
+        }
         let sender = |mut s: Stream, salt: u8| {
             thread::spawn(move || {
                 let data = pattern(size, salt);
@@ -1298,6 +1324,16 @@ mod tests {
     #[test]
     fn a_very_lossy_path_still_carries_everything_in_order() {
         both_ways(4, 300 << 10);
+    }
+
+    /// Past 2^32 packets the numbers go on (a packet carries their low 32 bits): nothing lost or
+    /// out of order where they turn over, with packets lost about it too.
+    #[test]
+    fn packet_numbers_go_on_past_32_bits() {
+        both_ways_from(20, 2 << 20, (1 << 32) - 300);
+        assert_eq!(widen(5, (1 << 32) - 3), (1 << 32) + 5);
+        assert_eq!(widen(u32::MAX, (1 << 32) + 2), (1 << 32) - 1);
+        assert_eq!(widen(7, 9), 7);
     }
 
     /// Let go, the other side reads what was written and then the end; ended, it reads the end.
