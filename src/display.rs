@@ -255,9 +255,12 @@ fn together<T: Record, R>(path: &std::path::Path, f: impl FnOnce(&mut T) -> R) -
     // Let go as the file closes.
     let _held = lock.as_ref().ok().filter(|l| l.lock().is_ok());
     let mut rec = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).map_or_else(T::default, |v| T::from_json(&v));
+    let was = rec.to_json();
     let r = f(&mut rec);
-    if let Ok(b) = serde_json::to_vec(&rec.to_json()) {
-        let _ = crate::sys::write_whole(path, &b, true, false);
+    // Written only when it changed (most calls only read it).
+    let now = rec.to_json();
+    if now != was || !path.exists() {
+        let _ = serde_json::to_vec(&now).map(|b| crate::sys::write_whole(path, &b, true, false));
     }
     r
 }
@@ -369,14 +372,22 @@ fn holds_file() -> Option<std::path::PathBuf> {
 }
 
 /// Runs `f` on this desktop's `Holds`, those of sessions that ended without a word (a crash)
-/// let go; one of this process's alone where there is no file for it.
+/// let go; one of this process's alone where there is no file for it (its folder made first).
 fn holds<R>(f: impl FnOnce(&mut Holds) -> R) -> R {
+    holds_in(holds_file(), f)
+}
+
+fn holds_in<R>(file: Option<std::path::PathBuf>, f: impl FnOnce(&mut Holds) -> R) -> R {
     static MINE: std::sync::Mutex<Holds> = std::sync::Mutex::new(Holds { screens: Vec::new() });
     let run = |h: &mut Holds| {
         h.tidy();
         f(h)
     };
-    match holds_file() {
+    let usable = |p: &std::path::Path| {
+        p.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p.with_extension("lock")).is_ok()
+    };
+    match file.filter(|p| usable(p)) {
         Some(path) => together(&path, run),
         None => run(&mut MINE.lock().unwrap_or_else(|e| e.into_inner())),
     }
@@ -1718,6 +1729,21 @@ mod tests {
         h.screens[0].by.clear();
         assert_eq!(h.left(), vec![("T".to_string(), (800, 600))]);
         assert!(h.screens.is_empty());
+    }
+
+    /// Kept in a file of a folder made for it, also where none was yet.
+    #[test]
+    fn a_screen_set_is_kept_where_its_folder_did_not_exist() {
+        let dir = std::env::temp_dir().join(format!("sshremote-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cfg").join("screens-set-x.json");
+        let at = || Some(path.clone());
+        holds_in(at(), |h| h.took("T", std::process::id(), (800, 600), (640, 480)));
+        assert!(path.exists(), "{}", path.display());
+        assert_eq!(holds_in(at(), |h| h.own("T")), Some((800, 600)));
+        assert_eq!(holds_in(at(), |h| h.let_go("T", std::process::id())), Some((800, 600)));
+        assert_eq!(holds_in(at(), |h| h.own("T")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
