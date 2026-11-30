@@ -7,8 +7,8 @@ impl Remote {
     /// Opens the terminal panel under the picture (with the keyboard) and the chat beside it.
     pub(in crate::gui) fn open_panels(&mut self, terminal: bool, chat: bool) {
         if terminal {
-            self.terms.get_or_insert_with(|| crate::termwin::TermWindow::new(self.ssh_cmd.clone()));
-            (self.term_split, self.term_focus) = (true, true);
+            self.term.window.get_or_insert_with(|| crate::termwin::TermWindow::new(self.ssh_cmd.clone()));
+            (self.term.split, self.term.focus) = (true, true);
         }
         if chat && self.chat.open.is_none() {
             self.chat.open = Some((std::mem::take(&mut self.chat.lines), String::new()));
@@ -36,14 +36,14 @@ impl Remote {
 
     /// The picture above, the terminal panel below, and the splitter between them to drag.
     pub(super) fn term_split_at(&mut self, ui: &mut egui::Ui, area: Rect) -> (Rect, Option<Rect>) {
-        let h = self.term_h.clamp(120.0, (area.height() - 120.0).max(120.0));
+        let h = self.term.height.clamp(120.0, (area.height() - 120.0).max(120.0));
         let panel = area.with_min_y(area.bottom() - h);
         let handle = Rect::from_min_max(Pos2::new(area.left(), panel.top() - 3.0), Pos2::new(area.right(), panel.top() + 3.0));
         let r = ui.interact(handle, ui.scope_id().with("terminal-splitter"), egui::Sense::drag());
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
-        self.term_h = h - r.drag_delta().y;
+        self.term.height = h - r.drag_delta().y;
         (area.with_max_y(panel.top()), Some(panel))
     }
 
@@ -76,30 +76,30 @@ impl Remote {
             }
         });
         match what {
-            Some('h') => self.term_split = false,
-            Some('w') => (self.term_split, self.term_detached) = (false, true),
-            Some('f') => (self.term_split, self.term_inline) = (false, true),
+            Some('h') => self.term.split = false,
+            Some('w') => (self.term.split, self.term.detached) = (false, true),
+            Some('f') => (self.term.split, self.term.inline) = (false, true),
             _ => {}
         }
         if what.is_some() {
-            self.term_focus = false;
+            self.term.focus = false;
             return self.release_all();
         }
         let body = area.with_min_y(head.bottom());
-        let Some(mut t) = self.terms.take() else { return Ok(()) };
-        t.keys_on = self.term_focus;
+        let Some(mut t) = self.term.window.take() else { return Ok(()) };
+        t.keys_on = self.term.focus;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("terminal-panel"));
         let cmds = t.embedded(&mut child);
-        self.terms = Some(t);
+        self.term.window = Some(t);
         for c in cmds {
             match c {
                 crate::termwin::Cmd::Send(m) => self.send(m)?,
                 crate::termwin::Cmd::Upload { tab, paths } => self.term_upload(tab, paths)?,
                 crate::termwin::Cmd::CancelUpload { tab } => self.term_upload_cancel(tab)?,
                 crate::termwin::Cmd::Close => {
-                    self.terms = None;
-                    self.term_split = false;
-                    self.term_focus = false;
+                    self.term.window = None;
+                    self.term.split = false;
+                    self.term.focus = false;
                 }
             }
         }
@@ -161,19 +161,19 @@ impl Remote {
 
     /// The terminal in this window, with a bar to go back to the screen or give it its own window.
     pub(in crate::gui) fn inline_terminal(&mut self, ui: &mut egui::Ui, area: Rect) -> Result<(), String> {
-        let Some(mut t) = self.terms.take() else { return Ok(()) };
+        let Some(mut t) = self.term.window.take() else { return Ok(()) };
         t.keys_on = self.active;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt("inline-terminal"));
         let cmds = t.embedded(&mut child);
-        self.terms = Some(t);
+        self.term.window = Some(t);
         for c in cmds {
             match c {
                 crate::termwin::Cmd::Send(m) => self.send(m)?,
                 crate::termwin::Cmd::Upload { tab, paths } => self.term_upload(tab, paths)?,
                 crate::termwin::Cmd::CancelUpload { tab } => self.term_upload_cancel(tab)?,
                 crate::termwin::Cmd::Close => {
-                    self.terms = None;
-                    self.term_inline = false;
+                    self.term.window = None;
+                    self.term.inline = false;
                     // A pane that was the shell goes with it, as a plain shell's pane does.
                     self.pane_closed = true;
                 }
@@ -183,22 +183,22 @@ impl Remote {
     }
 
     pub(in crate::gui) fn term_window(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        if !self.term_detached {
+        if !self.term.detached {
             return Ok(());
         }
-        let Some(mut t) = self.terms.take() else { return Ok(()) };
+        let Some(mut t) = self.term.window.take() else { return Ok(()) };
         t.keys_on = true;
         let host = self.host().to_string();
         let cmds = t.show(ctx, &host);
-        self.terms = Some(t);
+        self.term.window = Some(t);
         for c in cmds {
             match c {
                 crate::termwin::Cmd::Send(m) => self.send(m)?,
                 crate::termwin::Cmd::Upload { tab, paths } => self.term_upload(tab, paths)?,
                 crate::termwin::Cmd::CancelUpload { tab } => self.term_upload_cancel(tab)?,
                 crate::termwin::Cmd::Close => {
-                    self.terms = None;
-                    self.term_detached = false;
+                    self.term.window = None;
+                    self.term.detached = false;
                 }
             }
         }

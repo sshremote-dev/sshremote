@@ -55,11 +55,11 @@ impl Remote {
         match answer {
             None => self.send(ToAgent::Printed(id)),
             Some(print) => {
-                let tag = self.next_tag | crate::files::DONE_TAG;
-                self.next_tag += 1;
+                let tag = self.transfers.next_tag | crate::files::DONE_TAG;
+                self.transfers.next_tag += 1;
                 let dir = crate::files::clipboard_dir(&format!("print-{}-{id}", std::process::id()));
                 let file = dir.join(crate::files::local_name(&path));
-                self.fetch_dirs.insert(tag, dir);
+                self.transfers.fetch_dirs.insert(tag, dir);
                 self.prints.fetching.insert(tag, Fetching { job: id, name, print, file });
                 self.send(ToAgent::Fetch { tag, path })
             }
@@ -70,7 +70,7 @@ impl Remote {
     /// Whether it was one.
     pub(super) fn print_fetched(&mut self, tag: u32) -> Result<bool, String> {
         let Some(f) = self.prints.fetching.remove(&tag) else { return Ok(false) };
-        self.fetch_dirs.remove(&tag);
+        self.transfers.fetch_dirs.remove(&tag);
         self.send(ToAgent::Printed(f.job))?;
         if !f.file.is_file() {
             self.notify(&t!("{} could not be brought over to print", f.name));

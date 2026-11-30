@@ -381,25 +381,25 @@ fn toolbar_actions() {
 
     // The terminal opens in a panel under the picture, with the keyboard.
     h.tool(ic::TERMINAL).unwrap();
-    assert!(h.r.terms.is_some() && h.r.term_split && h.r.term_focus, "terminal panel under the screen");
+    assert!(h.r.term.window.is_some() && h.r.term.split && h.r.term.focus, "terminal panel under the screen");
     assert!(h.r.last_shown.is_some(), "the picture stays in view");
     // A click on the picture gives it the keyboard back; one in the panel takes it again.
     let pic = h.r.last_shown.unwrap();
     h.click_at(pic.center()).unwrap();
-    assert!(!h.r.term_focus, "the picture has the keys");
+    assert!(!h.r.term.focus, "the picture has the keys");
     h.click_at(Pos2::new(pic.center().x, h.size.y - 40.0)).unwrap();
-    assert!(h.r.term_focus, "the terminal has the keys");
+    assert!(h.r.term.focus, "the terminal has the keys");
     // Typing goes to the shell, not to the remote screen.
     let typed = Event::Text("x".into());
     h.frame(vec![typed]).unwrap();
     h.tool(ic::TERMINAL).unwrap();
-    assert!(!h.r.term_split && h.r.terms.is_some(), "hidden, the shell still running");
+    assert!(!h.r.term.split && h.r.term.window.is_some(), "hidden, the shell still running");
     // In place of the screen the picture pauses; the toolbar's way back starts it again.
     h.tool_menu(ic::TERMINAL).unwrap();
     h.click("Terminal in place of the screen").unwrap();
-    assert!(h.r.term_inline && h.r.pause.on, "the terminal in place: the picture pauses");
+    assert!(h.r.term.inline && h.r.pause.on, "the terminal in place: the picture pauses");
     h.tool(ic::MONITOR).unwrap();
-    assert!(!h.r.term_inline && h.r.term_split && !h.r.pause.on, "back on the screen, running, the terminal under it");
+    assert!(!h.r.term.inline && h.r.term.split && !h.r.pause.on, "back on the screen, running, the terminal under it");
     h.tool(ic::TERMINAL).unwrap();
 
     h.tool(ic::CHAT).unwrap();
@@ -671,16 +671,16 @@ fn transfers_go_on_after_the_connection_breaks() {
         h.r = Remote::new(sess, rx, Control::new(&opt, Mode::True), "test desktop".into(), None);
         h.r.carry_on(carry);
     };
-    until(&mut h, "the agent saying it goes on with transfers", &|r| r.resume.can);
+    until(&mut h, "the agent saying it goes on with transfers", &|r| r.transfers.resume.can);
 
     h.r.upload_into(&[src.join("big.bin")], there.to_str().unwrap()).unwrap();
-    until(&mut h, "6 MB uploaded", &|r| r.uploads.front().is_some_and(|u| u.acked >= 6 << 20));
-    let had = h.r.uploads.front().unwrap().acked;
+    until(&mut h, "6 MB uploaded", &|r| r.transfers.uploads.front().is_some_and(|u| u.acked >= 6 << 20));
+    let had = h.r.transfers.uploads.front().unwrap().acked;
     assert!(had < big.len() as u64, "still under way when it breaks");
     again(&mut h);
     // And again before the agent of the new connection said a word: still carried over.
     again(&mut h);
-    until(&mut h, "the upload done", &|r| r.uploads.is_empty());
+    until(&mut h, "the upload done", &|r| r.transfers.uploads.is_empty());
     assert!(std::fs::read(there.join("big.bin")).unwrap() == big, "arrived whole and right");
     assert!(!there.join("big.bin.part").exists());
     let sent = h.r.sess.tx_bytes;
@@ -688,10 +688,10 @@ fn transfers_go_on_after_the_connection_breaks() {
 
     let cmd = crate::filewin::Cmd::Download { paths: vec![src.join("folder").to_string_lossy().into_owned()], to: here.clone() };
     h.r.file_cmd(cmd).unwrap();
-    until(&mut h, "5 MB of b.bin downloaded", &|r| r.downloads.iter().any(|d| d.1.ends_with("b.bin") && r.inbox.received(d.0).is_some_and(|(got, _)| got >= 5 << 20)));
+    until(&mut h, "5 MB of b.bin downloaded", &|r| r.transfers.downloads.iter().any(|d| d.1.ends_with("b.bin") && r.transfers.inbox.received(d.0).is_some_and(|(got, _)| got >= 5 << 20)));
     let rx_before = h.r.sess.rx();
     again(&mut h);
-    until(&mut h, "the download done", &|r| r.downloads.is_empty() && r.resume.fetches.is_empty());
+    until(&mut h, "the download done", &|r| r.transfers.downloads.is_empty() && r.transfers.resume.fetches.is_empty());
     for (name, data) in &files {
         assert!(std::fs::read(here.join("folder").join(name)).unwrap() == *data, "{name} arrived whole and right");
         assert!(!here.join("folder").join(format!("{name}.part")).exists());

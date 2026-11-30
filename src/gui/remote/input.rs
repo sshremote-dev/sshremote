@@ -133,7 +133,7 @@ impl Remote {
                 || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
         };
         // Keys go to the remote unless a toolbar widget (a slider, a menu) or the terminal panel has them.
-        let term_keys = self.term_split && self.term_focus && self.terms.is_some() && !self.term_detached;
+        let term_keys = self.term.split && self.term.focus && self.term.window.is_some() && !self.term.detached;
         let local = self.keys_elsewhere(ctx) || ctx.any_popup_open() || term_keys;
         if let Some(rect) = shown.filter(|_| !local) {
             // Composed text (Korean, Japanese, Chinese input methods) arrives as IME commits.

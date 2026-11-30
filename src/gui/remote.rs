@@ -136,15 +136,13 @@ pub(super) struct Remote {
     /// Notifications at the bottom right.
     toasts: super::toast::Toasts,
     grab_keys: bool,
-    uploads: std::collections::VecDeque<Upload>,
-    next_upload: u32,
+    /// Files and pictures on their way.
+    pub(super) transfers: Transfers,
     sound: Option<crate::audio::Player>,
     /// The chat with the person at the screen.
     chat: ChatPanel,
-    /// The terminal as a panel under the picture, its height, and whether it has the keyboard.
-    term_split: bool,
-    term_h: f32,
-    term_focus: bool,
+    /// The terminal of this session.
+    term: TermPanel,
     /// Why the picture is paused.
     pause: Pause,
     /// The host's monitors.
@@ -173,32 +171,14 @@ pub(super) struct Remote {
     pub(super) paste_seen: bool,
     /// Files copied here going over to be pasted there: the batch, its uploads, and their names.
     pub(super) pasting: Option<(String, Vec<u32>, Vec<String>)>,
-    /// Files dropped or pasted on a terminal of this session, going to the host's drop folder.
-    pub(super) term_drops: Vec<transfer::TermDrop>,
-    /// Files copied there coming over for the clipboard here: the folder, fetches left, and the
-    /// paths to put on the clipboard.
-    pub(super) clip_in: Option<(Vec<u32>, Vec<std::path::PathBuf>)>,
-    /// What this viewer asked the host for: the downloads' tags (with the path each asked for) and
-    /// pictures of the screen not yet come. Files and pictures nobody here asked for are not kept.
-    pub(super) asked: std::collections::HashMap<u32, String>,
-    pub(super) snaps_asked: u32,
     /// A voice call.
     pub(super) call: Call,
     /// The screen being recorded to a video file.
     pub(super) recording: Option<crate::record::Recording>,
     /// Wheel movement not yet a whole step at the host (trackpads send many small ones).
     wheel: Vec2,
-    inbox: crate::files::Inbox,
-    /// Downloads in progress: id, name and the request tag (0 for the Downloads folder).
-    downloads: Vec<(u32, String, u32)>,
     /// The file manager, while the pane shows the files.
     files: Option<crate::filewin::FileWindow>,
-    /// The terminal window, while open.
-    terms: Option<crate::termwin::TermWindow>,
-    /// The terminal takes the place of the remote screen in this pane.
-    term_inline: bool,
-    /// The terminal has a window of its own instead.
-    term_detached: bool,
     /// The pane shows the file manager alone, with no screen.
     files_only: bool,
     ssh_cmd: Option<Vec<String>>,
@@ -210,22 +190,52 @@ pub(super) struct Remote {
     backdrop_shows: bool,
     /// The picture's place in egui's keyboard focus, held while its keys go to the host.
     keys_id: egui::Id,
+    /// The host's print jobs.
+    prints: Prints,
+    /// The computer's address, asked to trust this one (`ToAgent::TrustMe`).
+    trust_for: Option<String>,
+    /// The mouse for games.
+    pub(super) games: GamesMouse,
+}
+
+/// Files and pictures on their way to the host and from it.
+pub(super) struct Transfers {
+    uploads: std::collections::VecDeque<Upload>,
+    next_upload: u32,
+    inbox: crate::files::Inbox,
+    /// Downloads in progress: id, name and the request tag (0 for the Downloads folder).
+    downloads: Vec<(u32, String, u32)>,
     /// Local folder each tagged download request writes into.
     fetch_dirs: std::collections::HashMap<u32, std::path::PathBuf>,
     /// What each fetch of files copied there may still bring, in bytes, as the host said.
     pub(super) clip_budget: std::collections::HashMap<u32, u64>,
     next_tag: u32,
-    /// The host's print jobs.
-    prints: Prints,
+    /// What this viewer asked the host for: the downloads' tags (with the path each asked for) and
+    /// pictures of the screen not yet come. Files and pictures nobody here asked for are not kept.
+    pub(super) asked: std::collections::HashMap<u32, String>,
+    pub(super) snaps_asked: u32,
     /// Going on with the transfers a broken connection cut off.
     resume: transfer::Resume,
-    /// The computer's address, asked to trust this one (`ToAgent::TrustMe`).
-    trust_for: Option<String>,
-    /// The mouse for games.
-    pub(super) games: GamesMouse,
+    /// Files dropped or pasted on a terminal of this session, going to the host's drop folder.
+    pub(super) term_drops: Vec<transfer::TermDrop>,
+    /// Files copied there coming over for the clipboard here: the folder, fetches left, and the
+    /// paths to put on the clipboard.
+    pub(super) clip_in: Option<(Vec<u32>, Vec<std::path::PathBuf>)>,
     /// Uploads and downloads finished since the last notice about them.
     sent: Settled,
     got: Settled,
+}
+
+/// The terminal of this session: its window while open, in place of the remote screen in this
+/// pane, in a window of its own, or as a panel under the picture (its height, and whether it has
+/// the keyboard).
+struct TermPanel {
+    window: Option<crate::termwin::TermWindow>,
+    inline: bool,
+    detached: bool,
+    split: bool,
+    height: f32,
+    focus: bool,
 }
 
 /// The picture paused: at all, by the user (rather than the pane showing something else), and
@@ -428,9 +438,7 @@ impl Remote {
             filling: false,
             grab_wanted: false,
             pane_closed: false,
-            terms: None,
-            term_inline: false,
-            term_detached: false,
+            term: TermPanel { window: None, inline: false, detached: false, split: false, height: 260.0, focus: false },
             files_only: false,
             picking: Picking { chooser: None, sharing: (0, String::new()), by_click: false, pressed: false, at: None },
             last_shown: None,
@@ -479,8 +487,22 @@ impl Remote {
             win_next: false,
             toasts: Default::default(),
             grab_keys: true,
-            uploads: std::collections::VecDeque::new(),
-            next_upload: 1,
+            transfers: Transfers {
+                uploads: std::collections::VecDeque::new(),
+                next_upload: 1,
+                inbox: crate::files::Inbox::default(),
+                downloads: Vec::new(),
+                fetch_dirs: Default::default(),
+                clip_budget: Default::default(),
+                next_tag: 1,
+                asked: Default::default(),
+                snaps_asked: 0,
+                resume: Default::default(),
+                term_drops: Vec::new(),
+                clip_in: None,
+                sent: Settled::default(),
+                got: Settled::default(),
+            },
             sound: None,
             chat: ChatPanel {
                 open: None,
@@ -490,9 +512,6 @@ impl Remote {
                 unread: 0,
                 width: 340.0,
             },
-            term_split: false,
-            term_h: 260.0,
-            term_focus: false,
             pause: Pause { on: false, by_user: false, hidden: false },
             screens: Screens {
                 list: Vec::new(),
@@ -519,25 +538,13 @@ impl Remote {
             _awake: crate::sys::keep_awake(),
             paste_seen: false,
             pasting: None,
-            term_drops: Vec::new(),
-            clip_in: None,
-            asked: Default::default(),
-            snaps_asked: 0,
             call: Call { state: crate::chat::CALL_ENDED, mic: None, player: None },
             recording: None,
             wheel: Vec2::ZERO,
-            inbox: crate::files::Inbox::default(),
-            downloads: Vec::new(),
             files: None,
-            fetch_dirs: Default::default(),
-            clip_budget: Default::default(),
-            next_tag: 1,
             prints: Prints { asks: Vec::new(), fetching: Default::default(), done: mpsc::channel() },
-            resume: Default::default(),
             trust_for: None,
             games: GamesMouse { on: false, held: false, grab_set: false, moved_by: Vec2::ZERO, hold_click: None, let_go_armed: false },
-            sent: Settled::default(),
-            got: Settled::default(),
             ssh_cmd,
         };
         // Every screen opened is recorded, when set so (Settings, Connections).
@@ -546,7 +553,7 @@ impl Remote {
         }
         // A file whose name is taken, there and here: as set (Settings, Connections).
         let taken = crate::files::OnTaken::from_u8(crate::hosts::setting("on_taken").and_then(|v| v.parse().ok()).unwrap_or(0));
-        r.inbox.on_taken = taken;
+        r.transfers.inbox.on_taken = taken;
         if taken != crate::files::OnTaken::KeepBoth {
             let _ = r.send(ToAgent::OnTaken(taken.as_u8()));
         }
@@ -624,8 +631,8 @@ impl Remote {
 
     /// One notice for the files that arrived whole, once their transfers have settled.
     fn tell_settled(&mut self) {
-        if self.uploads.is_empty() && self.sent.due() {
-            let s = std::mem::take(&mut self.sent);
+        if self.transfers.uploads.is_empty() && self.transfers.sent.due() {
+            let s = std::mem::take(&mut self.transfers.sent);
             let text = if s.count == 1 {
                 t!("{} saved on the SSH host in {}", s.name, s.folder)
             } else {
@@ -633,8 +640,8 @@ impl Remote {
             };
             self.notify(&text);
         }
-        if self.downloads.is_empty() && self.got.due() {
-            let s = std::mem::take(&mut self.got);
+        if self.transfers.downloads.is_empty() && self.transfers.got.due() {
+            let s = std::mem::take(&mut self.transfers.got);
             let text = if s.count == 1 {
                 t!("Downloaded {} to {}", s.name, s.folder)
             } else {
@@ -652,9 +659,9 @@ impl Remote {
     pub(super) fn send(&mut self, m: ToAgent) -> Result<(), String> {
         match &m {
             ToAgent::Fetch { tag, path } | ToAgent::FetchFrom { tag, path, .. } => {
-                self.asked.insert(*tag, path.clone());
+                self.transfers.asked.insert(*tag, path.clone());
             }
-            ToAgent::Snapshot => self.snaps_asked += 1,
+            ToAgent::Snapshot => self.transfers.snaps_asked += 1,
             _ => {}
         }
         self.sess.send(m).map_err(|e| t!("connection lost: {}", e))
@@ -753,18 +760,18 @@ impl Remote {
         // second under a still screen (each of their frames made on the CPU). Under the picture
         // (where it was last frame) nothing is painted.
         super::look::backdrop_around(ui, area, self.last_shown, Color32::BLACK, self.backdrop_shows);
-        let inline = self.term_inline && self.terms.is_some();
+        let inline = self.term.inline && self.term.window.is_some();
         // Side panels, as in an editor: the chat on the right, the terminal along the bottom; the
         // picture takes what is left, so both can be used while watching.
         let (rest, chat_area) = self.chat_split(ui, area);
-        let split = !inline && !self.term_detached && self.term_split && self.terms.is_some();
+        let split = !inline && !self.term.detached && self.term.split && self.term.window.is_some();
         let (pic_area, term_area) = if split { self.term_split_at(ui, rest) } else { (rest, None) };
         // The keyboard goes to whichever of the picture and the terminal was clicked last.
         if let Some(p) = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
             if term_area.is_some_and(|r| r.contains(p)) {
-                self.term_focus = true;
+                self.term.focus = true;
             } else if split && pic_area.contains(p) {
-                self.term_focus = false;
+                self.term.focus = false;
             }
         }
         let shown = if inline {
@@ -791,7 +798,7 @@ impl Remote {
         if let Some(r) = term_area {
             self.terminal_panel(ui, r)?;
             // Where the keys go, outlined.
-            let focused = if self.term_focus { r } else { pic_area };
+            let focused = if self.term.focus { r } else { pic_area };
             ui.painter().rect_stroke(focused.shrink(0.5), CornerRadius::ZERO, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
         }
         // Files dropped on the picture are uploaded; those dropped on the terminal were its own.
@@ -844,7 +851,7 @@ impl Remote {
             }
         }
         let keys = !(self.view_only || self.mirror || inline || !self.active);
-        let term_keys = split && self.term_focus;
+        let term_keys = split && self.term.focus;
         self.hold_keys(ui, pic_area, keys && !term_keys && shown.is_some());
         if !keys {
             self.release_all()?;
@@ -871,7 +878,7 @@ impl Remote {
         }
         // Network messages wake the window themselves; this keeps statistics and pings going, and
         // what waits for a moment (the notice of files that arrived, a new size for the capture).
-        let soon = [self.sent.due_in(), self.got.due_in(), self.view_changed.map(|t| Duration::from_millis(260).saturating_sub(t.elapsed()))];
+        let soon = [self.transfers.sent.due_in(), self.transfers.got.due_in(), self.view_changed.map(|t| Duration::from_millis(260).saturating_sub(t.elapsed()))];
         ctx.request_repaint_after(soon.into_iter().flatten().fold(self.ctl.next_tick(), Duration::min));
         Ok(())
     }
@@ -957,7 +964,7 @@ impl Remote {
                 Ok(Ev::Net(ToClient::Unelevated)) => self.unelevated = true,
                 Ok(Ev::Net(ToClient::FileFrom { id, from })) => self.file_from(id, from)?,
                 Ok(Ev::Net(ToClient::FetchStart { id, tag, name, .. } | ToClient::FetchAt { id, tag, name, .. }))
-                    if !self.asked.get(&tag).is_some_and(|path| crate::files::within_request(path, &name)) =>
+                    if !self.transfers.asked.get(&tag).is_some_and(|path| crate::files::within_request(path, &name)) =>
                 {
                     self.send(ToAgent::FetchCancel { id, tag })?
                 }
@@ -1038,18 +1045,18 @@ impl Remote {
                 }
                 Ok(Ev::Net(ToClient::FetchDone { tag })) => {
                     // Over: what was kept for it goes (a host could send many).
-                    self.asked.remove(&tag);
-                    self.clip_budget.remove(&tag);
-                    self.fetch_dirs.remove(&tag);
-                    self.resume.done(tag);
+                    self.transfers.asked.remove(&tag);
+                    self.transfers.clip_budget.remove(&tag);
+                    self.transfers.fetch_dirs.remove(&tag);
+                    self.transfers.resume.done(tag);
                     if self.print_fetched(tag)? {
                         continue;
                     }
-                    if let Some((left, paths)) = self.clip_in.as_mut() {
+                    if let Some((left, paths)) = self.transfers.clip_in.as_mut() {
                         left.retain(|t| *t != tag);
                         if left.is_empty() {
                             let paths = std::mem::take(paths);
-                            self.clip_in = None;
+                            self.transfers.clip_in = None;
                             let n = paths.len();
                             match crate::clip::put_files_here(&paths) {
                                 Ok(()) if n == 1 => self.notify(&t!("{} item copied there now on the clipboard here: paste them in a folder", n)),
@@ -1059,8 +1066,8 @@ impl Remote {
                         }
                     }
                 }
-                Ok(Ev::Net(ToClient::Snapshot(png))) if self.snaps_asked > 0 => {
-                    self.snaps_asked -= 1;
+                Ok(Ev::Net(ToClient::Snapshot(png))) if self.transfers.snaps_asked > 0 => {
+                    self.transfers.snaps_asked -= 1;
                     self.notify(&crate::lang::tr_msg(&crate::session::save_snapshot(&png)));
                 }
                 Ok(Ev::Net(ToClient::Snapshot(_))) => {}
@@ -1129,7 +1136,7 @@ impl Remote {
                     }
                 }
                 Ok(Ev::Net(ToClient::FileProgress { id, received })) => {
-                    if let Some(u) = self.uploads.iter_mut().find(|u| u.id == id) {
+                    if let Some(u) = self.transfers.uploads.iter_mut().find(|u| u.id == id) {
                         u.acked = received;
                     }
                 }
@@ -1161,11 +1168,11 @@ impl Remote {
                     self.picking.sharing = (kind, text);
                 }
                 Ok(Ev::Net(ToClient::TermOutput { id, data })) => {
-                    if let Some(t) = self.terms.as_mut() {
+                    if let Some(t) = self.term.window.as_mut() {
                         t.output(id, &data);
                     }
                 }
-                Ok(Ev::Net(ToClient::TermExit { id, text })) => match self.terms.as_mut() {
+                Ok(Ev::Net(ToClient::TermExit { id, text })) => match self.term.window.as_mut() {
                     Some(t) => t.exited(id, text),
                     None => self.notify(&t!("Terminal: {}", crate::lang::tr_msg(&text))),
                 },
@@ -1181,15 +1188,15 @@ impl Remote {
                 }
                 Ok(Ev::Net(ToClient::FetchStart { id, size, tag, name })) => self.fetch_started(id, size, tag, name)?,
                 Ok(Ev::Net(ToClient::FetchData { id, data })) => {
-                    let note = self.sess.fetch_data(&mut self.inbox, id, &data).map_err(|e| t!("connection lost: {}", e))?;
+                    let note = self.sess.fetch_data(&mut self.transfers.inbox, id, &data).map_err(|e| t!("connection lost: {}", e))?;
                     if let Some(crate::files::Note::Done { text, .. }) = note {
-                        let name = self.downloads.iter().find(|d| d.0 == id).map(|d| d.1.clone()).unwrap_or_default();
-                        self.downloads.retain(|d| d.0 != id);
+                        let name = self.transfers.downloads.iter().find(|d| d.0 == id).map(|d| d.1.clone()).unwrap_or_default();
+                        self.transfers.downloads.retain(|d| d.0 != id);
                         self.notify(&t!("{} failed: {}", name, crate::lang::tr_msg(&text)));
                     }
                 }
                 Ok(Ev::Net(ToClient::FetchEnd { id, ok, text })) => {
-                    if id != 0 && !self.downloads.iter().any(|d| d.0 == id) {
+                    if id != 0 && !self.transfers.downloads.iter().any(|d| d.0 == id) {
                         // Already cancelled or failed here; one that could not even be opened
                         // there says why.
                         if !ok && text != "cancelled" {
@@ -1197,17 +1204,17 @@ impl Remote {
                         }
                         continue;
                     }
-                    let name = self.downloads.iter().find(|d| d.0 == id).map(|d| d.1.clone()).unwrap_or_default();
-                    let tag = self.downloads.iter().find(|d| d.0 == id).map_or(0, |d| d.2);
-                    self.downloads.retain(|d| d.0 != id);
-                    self.resume.came_to(tag, &name, true);
+                    let name = self.transfers.downloads.iter().find(|d| d.0 == id).map(|d| d.1.clone()).unwrap_or_default();
+                    let tag = self.transfers.downloads.iter().find(|d| d.0 == id).map_or(0, |d| d.2);
+                    self.transfers.downloads.retain(|d| d.0 != id);
+                    self.transfers.resume.came_to(tag, &name, true);
                     // A file for the clipboard or a print job is not one to tell of as downloaded.
-                    let for_clipboard = self.clip_in.as_ref().is_some_and(|(left, _)| left.contains(&tag)) || self.prints.fetching.contains_key(&tag);
-                    match self.inbox.end(id, ok, &text) {
+                    let for_clipboard = self.transfers.clip_in.as_ref().is_some_and(|(left, _)| left.contains(&tag)) || self.prints.fetching.contains_key(&tag);
+                    match self.transfers.inbox.end(id, ok, &text) {
                         Some(crate::files::Note::Done { ok: true, .. }) if for_clipboard => {}
                         Some(crate::files::Note::Done { ok: true, .. }) => {
-                            let folder = self.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
-                            self.got.add(name, folder.display().to_string());
+                            let folder = self.transfers.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
+                            self.transfers.got.add(name, folder.display().to_string());
                         }
                         Some(crate::files::Note::Done { text, .. }) => self.notify(&t!("{} failed: {}", name, crate::lang::tr_msg(&text))),
                         _ => self.notify(&t!("Download failed: {}", crate::lang::tr_msg(&text))),
@@ -1227,7 +1234,7 @@ impl Remote {
                         && left.contains(&id)
                     {
                         left.retain(|u| *u != id);
-                        self.uploads.retain(|u| u.id != id);
+                        self.transfers.uploads.retain(|u| u.id != id);
                         if !ok {
                             self.pasting = None;
                             self.notify(&t!("The paste failed: {}", crate::lang::tr_msg(&text)));
@@ -1238,11 +1245,11 @@ impl Remote {
                         }
                         continue;
                     }
-                    let name = self.uploads.iter().find(|u| u.id == id).map(|u| u.name.clone()).unwrap_or_default();
-                    let cancelled = self.uploads.iter().any(|u| u.id == id && u.cancelled);
-                    let error = self.uploads.iter().find(|u| u.id == id).and_then(|u| u.error.clone());
-                    let dir = self.uploads.iter().find(|u| u.id == id).and_then(|u| u.dir.clone());
-                    self.uploads.retain(|u| u.id != id);
+                    let name = self.transfers.uploads.iter().find(|u| u.id == id).map(|u| u.name.clone()).unwrap_or_default();
+                    let cancelled = self.transfers.uploads.iter().any(|u| u.id == id && u.cancelled);
+                    let error = self.transfers.uploads.iter().find(|u| u.id == id).and_then(|u| u.error.clone());
+                    let dir = self.transfers.uploads.iter().find(|u| u.id == id).and_then(|u| u.dir.clone());
+                    self.transfers.uploads.retain(|u| u.id != id);
                     if dir.is_some() && let Some(f) = self.files.as_ref() {
                         let cmd = f.refresh_remote();
                         self.file_cmd(cmd)?;
@@ -1253,7 +1260,7 @@ impl Remote {
                         (None, false, true) => {
                             // The host's own path for one in its Downloads folder.
                             let folder = dir.unwrap_or_else(|| text.rsplit_once(['/', '\\']).map_or(text.clone(), |(d, _)| d.to_string()));
-                            self.sent.add(name, folder);
+                            self.transfers.sent.add(name, folder);
                         }
                         (None, false, false) if text == crate::files::SKIPPED => self.notify(&t!("{}: skipped, as one of that name is there", name)),
                         (None, false, false) => self.notify(&t!("{} failed: {}", name, crate::lang::tr_msg(&text))),
@@ -1513,7 +1520,7 @@ impl Remote {
     /// Ends the connection.
     pub(super) fn close(&mut self) {
         // Closed with an upload under way: called off there, not kept to go on with.
-        for id in self.uploads.iter().filter(|u| u.file.is_some() && !u.ended).map(|u| u.id).collect::<Vec<_>>() {
+        for id in self.transfers.uploads.iter().filter(|u| u.file.is_some() && !u.ended).map(|u| u.id).collect::<Vec<_>>() {
             let _ = self.sess.send(ToAgent::FileEnd { id });
         }
         self.sess.close();
@@ -1522,12 +1529,12 @@ impl Remote {
     /// Shells opened before the connection, or kept from a lost one, shown in its terminal.
     pub(super) fn adopt_terms(&mut self, mut t: crate::termwin::TermWindow) {
         t.bare = true;
-        self.terms = Some(t);
+        self.term.window = Some(t);
     }
 
     /// The shells, kept when the connection is lost.
     pub(super) fn take_terms(&mut self) -> Option<crate::termwin::TermWindow> {
-        self.terms.take()
+        self.term.window.take()
     }
 
     /// Whether the screen's own controls (quality, keys, pause...) belong in the toolbar now.
@@ -1545,7 +1552,7 @@ impl Remote {
         use super::workspace::PaneMode;
         if self.files_only {
             PaneMode::Files
-        } else if self.term_inline && self.terms.is_some() {
+        } else if self.term.inline && self.term.window.is_some() {
             PaneMode::Terminal
         } else {
             PaneMode::Screen
@@ -1562,14 +1569,14 @@ impl Remote {
         }
         let was_screen = self.mode() == PaneMode::Screen;
         self.release_all()?;
-        self.term_inline = false;
+        self.term.inline = false;
         self.files_only = false;
         self.files = None;
         match mode {
             PaneMode::Terminal => {
-                let t = self.terms.get_or_insert_with(|| crate::termwin::TermWindow::new(self.ssh_cmd.clone()));
+                let t = self.term.window.get_or_insert_with(|| crate::termwin::TermWindow::new(self.ssh_cmd.clone()));
                 t.bare = true;
-                self.term_inline = true;
+                self.term.inline = true;
             }
             PaneMode::Files => {
                 self.files = Some(crate::filewin::FileWindow::new());
@@ -1796,7 +1803,7 @@ impl Remote {
             quality,
             chat: self.chat.open.is_some(),
             chat_w: self.chat.width,
-            term_h: self.term_h,
+            term_h: self.term.height,
             monitor: self.screens.chosen,
             paused: self.pause.by_user,
             games: self.games.on,
@@ -1808,7 +1815,7 @@ impl Remote {
     pub(super) fn restore(&mut self, p: Prefs) -> Result<(), String> {
         (self.view_only, self.fit, self.fill_full) = (p.view_only, p.fit, p.fill_full);
         (self.share_clipboard, self.grab_keys) = (p.share_clipboard, p.grab_keys);
-        (self.chat.width, self.term_h) = (p.chat_w, p.term_h);
+        (self.chat.width, self.term.height) = (p.chat_w, p.term_h);
         // On again, held at the next click on the picture.
         self.games.on = p.games;
         match p.quality {

@@ -59,9 +59,9 @@ impl Remote {
         }
         let batch = crate::files::batch_name();
         let dir = format!("{}{batch}", crate::files::CLIPBOARD);
-        let first = self.next_upload;
+        let first = self.transfers.next_upload;
         self.upload_into(&paths, &dir)?;
-        let ids: Vec<u32> = (first..self.next_upload).collect();
+        let ids: Vec<u32> = (first..self.transfers.next_upload).collect();
         if ids.is_empty() {
             return Ok(());
         }
@@ -90,15 +90,15 @@ impl Remote {
         let mut paths = Vec::new();
         for f in list {
             let name = crate::files::local_name(&f.path);
-            let tag = self.next_tag | crate::files::DONE_TAG;
-            self.next_tag += 1;
-            self.fetch_dirs.insert(tag, dir.clone());
-            self.clip_budget.insert(tag, f.size);
+            let tag = self.transfers.next_tag | crate::files::DONE_TAG;
+            self.transfers.next_tag += 1;
+            self.transfers.fetch_dirs.insert(tag, dir.clone());
+            self.transfers.clip_budget.insert(tag, f.size);
             tags.push(tag);
             paths.push(dir.join(&name));
             self.send(ToAgent::Fetch { tag, path: f.path })?;
         }
-        self.clip_in = Some((tags, paths));
+        self.transfers.clip_in = Some((tags, paths));
         Ok(())
     }
 
@@ -107,29 +107,29 @@ impl Remote {
     pub(in crate::gui) fn term_upload(&mut self, tab: u32, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
         let batch = crate::files::batch_name();
         let dir = format!("{}{batch}", crate::files::DROP);
-        let first = self.next_upload;
+        let first = self.transfers.next_upload;
         self.upload_into(&paths, &dir)?;
-        let ids: Vec<u32> = (first..self.next_upload).collect();
+        let ids: Vec<u32> = (first..self.transfers.next_upload).collect();
         if ids.is_empty() {
-            if let Some(t) = self.terms.as_mut() {
+            if let Some(t) = self.term.window.as_mut() {
                 t.upload_done(tab, Err(t!("nothing could be read").into()));
             }
             return Ok(());
         }
-        let total = self.uploads.iter().filter(|u| ids.contains(&u.id)).map(|u| u.size).sum();
-        self.term_drops.push(TermDrop { tab, batch, left: ids, total, finished: 0, tops: Vec::new(), failed: None });
+        let total = self.transfers.uploads.iter().filter(|u| ids.contains(&u.id)).map(|u| u.size).sum();
+        self.transfers.term_drops.push(TermDrop { tab, batch, left: ids, total, finished: 0, tops: Vec::new(), failed: None });
         Ok(())
     }
 
     /// Stops a terminal's drop: what is under way is cancelled, and the terminal told.
     pub(in crate::gui) fn term_upload_cancel(&mut self, tab: u32) -> Result<(), String> {
-        let Some(k) = self.term_drops.iter().position(|d| d.tab == tab) else { return Ok(()) };
-        let d = self.term_drops.remove(k);
+        let Some(k) = self.transfers.term_drops.iter().position(|d| d.tab == tab) else { return Ok(()) };
+        let d = self.transfers.term_drops.remove(k);
         for id in d.left {
-            if let Some(i) = self.uploads.iter().position(|u| u.id == id) {
-                let u = &mut self.uploads[i];
+            if let Some(i) = self.transfers.uploads.iter().position(|u| u.id == id) {
+                let u = &mut self.transfers.uploads[i];
                 if u.file.is_none() && !u.ended {
-                    self.uploads.remove(i);
+                    self.transfers.uploads.remove(i);
                 } else if !u.ended {
                     u.cancelled = true;
                     (u.ended, u.file) = (true, None);
@@ -137,7 +137,7 @@ impl Remote {
                 }
             }
         }
-        if let Some(t) = self.terms.as_mut() {
+        if let Some(t) = self.term.window.as_mut() {
             t.upload_done(tab, Err(t!("stopped").into()));
         }
         Ok(())
@@ -145,9 +145,9 @@ impl Remote {
 
     /// Tells the terminals how far their drops have come.
     pub(in crate::gui) fn term_drop_progress(&mut self) {
-        let Some(t) = self.terms.as_mut() else { return };
-        for d in &self.term_drops {
-            let going: u64 = self.uploads.iter().filter(|u| d.left.contains(&u.id)).map(|u| u.acked.min(u.size)).sum();
+        let Some(t) = self.term.window.as_mut() else { return };
+        for d in &self.transfers.term_drops {
+            let going: u64 = self.transfers.uploads.iter().filter(|u| d.left.contains(&u.id)).map(|u| u.acked.min(u.size)).sum();
             t.upload_progress(d.tab, d.finished + going, d.total);
         }
     }
@@ -155,10 +155,10 @@ impl Remote {
     /// An upload that was part of a terminal's drop has ended: whether it was one. Once the whole
     /// drop is there, the terminal types the paths of what was dropped (a folder's, not each file's).
     pub(in crate::gui) fn term_drop_done(&mut self, id: u32, ok: bool, text: &str) -> bool {
-        let Some(k) = self.term_drops.iter().position(|d| d.left.contains(&id)) else { return false };
-        let size = self.uploads.iter().find(|u| u.id == id).map_or(0, |u| u.size);
-        self.uploads.retain(|u| u.id != id);
-        let d = &mut self.term_drops[k];
+        let Some(k) = self.transfers.term_drops.iter().position(|d| d.left.contains(&id)) else { return false };
+        let size = self.transfers.uploads.iter().find(|u| u.id == id).map_or(0, |u| u.size);
+        self.transfers.uploads.retain(|u| u.id != id);
+        let d = &mut self.transfers.term_drops[k];
         d.left.retain(|u| *u != id);
         d.finished += size;
         if !ok {
@@ -177,14 +177,14 @@ impl Remote {
             d.tops.push(text.to_string());
         }
         if d.left.is_empty() {
-            let d = self.term_drops.remove(k);
+            let d = self.transfers.term_drops.remove(k);
             let r = match d.failed {
                 // An agent older than drops takes the folder's name for a path, and says so.
                 Some(e) if e.contains('\0') || e.to_lowercase().contains("nul") => Err(t!("the host's SSH Remote is older: update it there").to_string()),
                 Some(e) => Err(crate::lang::tr_msg(&e).into_owned()),
                 None => Ok(d.tops),
             };
-            if let Some(t) = self.terms.as_mut() {
+            if let Some(t) = self.term.window.as_mut() {
                 t.upload_done(d.tab, r);
             }
         }
@@ -221,23 +221,23 @@ impl Remote {
                 return Ok(());
             }
         };
-        let id = self.next_upload;
-        self.next_upload += 1;
+        let id = self.transfers.next_upload;
+        self.transfers.next_upload += 1;
         let path = path.to_path_buf();
         let u = Upload { id, name, dir, cancelled: false, error: None, path, file: None, size, sent: 0, acked: 0, ended: false, stamp: None, from: None, asking: false };
-        self.uploads.push_back(u);
+        self.transfers.uploads.push_back(u);
         Ok(())
     }
 
     /// Sends the next chunks of the first unfinished upload, keeping a bounded amount unacknowledged.
     pub(in crate::gui) fn feed_uploads(&mut self) -> Result<(), String> {
         use std::io::Read;
-        let Some(i) = self.uploads.iter().position(|u| !u.ended) else { return Ok(()) };
+        let Some(i) = self.transfers.uploads.iter().position(|u| !u.ended) else { return Ok(()) };
         // Each file starts once the one before it is sent, so the host has one open at a time
         // however many were dropped.
-        if self.uploads[i].file.is_none() {
-            let can_resume = self.resume.can;
-            let u = &mut self.uploads[i];
+        if self.transfers.uploads[i].file.is_none() {
+            let can_resume = self.transfers.resume.can;
+            let u = &mut self.transfers.uploads[i];
             match std::fs::File::open(&u.path) {
                 Ok(mut f) => {
                     let stamp = f.metadata().ok().map(|m| (m.len(), m.modified().ok()));
@@ -262,7 +262,7 @@ impl Remote {
                     let (id, text) = (u.id, t!("{} failed: {}", u.name, e));
                     // A terminal's copy hears it too, and goes on with the rest.
                     if !self.term_drop_done(id, false, &text) {
-                        self.uploads.remove(i);
+                        self.transfers.uploads.remove(i);
                     }
                     self.notify(&text);
                     return Ok(());
@@ -271,7 +271,7 @@ impl Remote {
         }
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         loop {
-            let u = &mut self.uploads[i];
+            let u = &mut self.transfers.uploads[i];
             if u.asking || u.sent - u.acked.min(u.sent) >= UPLOAD_WINDOW {
                 return Ok(());
             }
@@ -310,7 +310,7 @@ impl Remote {
     /// Uploads and downloads in progress, for the file manager's list.
     pub(super) fn transfers(&self) -> Vec<crate::filewin::Transfer> {
         let mut transfers: Vec<crate::filewin::Transfer> = self
-            .uploads
+            .transfers.uploads
             .iter()
             .filter(|u| !u.cancelled)
             .map(|u| crate::filewin::Transfer {
@@ -321,8 +321,8 @@ impl Remote {
                 size: u.size,
             })
             .collect();
-        for (id, name, _) in &self.downloads {
-            let (done, size) = self.inbox.received(*id).unwrap_or((0, 0));
+        for (id, name, _) in &self.transfers.downloads {
+            let (done, size) = self.transfers.inbox.received(*id).unwrap_or((0, 0));
             transfers.push(crate::filewin::Transfer { upload: false, id: *id, name: name.clone(), done, size });
         }
         transfers
@@ -335,24 +335,24 @@ impl Remote {
             Cmd::Upload { paths, to } => self.upload_into(&paths, &to)?,
             Cmd::Download { paths, to } => {
                 for path in paths {
-                    let mut tag = self.next_tag;
-                    self.next_tag += 1;
+                    let mut tag = self.transfers.next_tag;
+                    self.transfers.next_tag += 1;
                     // Followed to its end, to fetch again from where a broken connection cut it.
-                    if self.resume.can {
+                    if self.transfers.resume.can {
                         tag |= crate::files::DONE_TAG;
-                        self.resume.follow(tag, &path);
+                        self.transfers.resume.follow(tag, &path);
                     }
-                    self.fetch_dirs.insert(tag, to.clone());
+                    self.transfers.fetch_dirs.insert(tag, to.clone());
                     self.send(ToAgent::Fetch { tag, path })?;
                 }
             }
             Cmd::Cancel(true, id) => {
-                if let Some(i) = self.uploads.iter().position(|u| u.id == id) {
-                    let u = &mut self.uploads[i];
+                if let Some(i) = self.transfers.uploads.iter().position(|u| u.id == id) {
+                    let u = &mut self.transfers.uploads[i];
                     if u.file.is_none() && !u.ended {
                         // Not started: the host never heard of it.
                         let text = t!("{}: upload cancelled", u.name);
-                        self.uploads.remove(i);
+                        self.transfers.uploads.remove(i);
                         self.notify(&text);
                     } else {
                         u.cancelled = true;
@@ -364,12 +364,12 @@ impl Remote {
                 }
             }
             Cmd::Cancel(false, id) => {
-                if let Some(&(_, ref name, tag)) = self.downloads.iter().find(|d| d.0 == id) {
+                if let Some(&(_, ref name, tag)) = self.transfers.downloads.iter().find(|d| d.0 == id) {
                     let name = name.clone();
                     self.send(ToAgent::FetchCancel { id, tag })?;
-                    self.resume.done(tag);
-                    self.inbox.end(id, false, "cancelled");
-                    self.downloads.retain(|d| d.0 != id);
+                    self.transfers.resume.done(tag);
+                    self.transfers.inbox.end(id, false, "cancelled");
+                    self.transfers.downloads.retain(|d| d.0 != id);
                     self.notify(&t!("{}: download cancelled", name));
                 }
             }
@@ -382,7 +382,7 @@ impl Remote {
         // Dropped files go to the active pane: only it says so.
         let hovering = self.active && ctx.input(|i| !i.raw.hovered_files.is_empty());
         // The files under way, and how many wait after them (a dropped folder can hold thousands).
-        let sending: Vec<&Upload> = self.uploads.iter().filter(|u| !u.cancelled).collect();
+        let sending: Vec<&Upload> = self.transfers.uploads.iter().filter(|u| !u.cancelled).collect();
         let mut lines: Vec<String> = sending
             .iter()
             .take(3)
@@ -392,10 +392,10 @@ impl Remote {
             lines.push(t!("and {} more to send", sending.len() - 3));
         }
         let receiving: Vec<String> = self
-            .downloads
+            .transfers.downloads
             .iter()
             .filter_map(|(id, name, _)| {
-                let (got, size) = self.inbox.received(*id)?;
+                let (got, size) = self.transfers.inbox.received(*id)?;
                 Some(t!("Receiving {}  {}%", name, (got * 100).checked_div(size).unwrap_or(100)))
             })
             .collect();
@@ -464,19 +464,19 @@ impl Remote {
     /// A download begins: into the folder its request chose.
     pub(super) fn fetch_started(&mut self, id: u32, size: u64, tag: u32, name: String) -> Result<(), String> {
         // Files copied there come to no more than the host said they were.
-        if let Some(left) = self.clip_budget.get_mut(&tag) {
+        if let Some(left) = self.transfers.clip_budget.get_mut(&tag) {
             if size > *left {
                 return self.send(ToAgent::FetchCancel { id, tag });
             }
             *left -= size;
         }
-        let dir = self.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
-        let started = self.sess.fetch_start(&mut self.inbox, id, size, &dir, &name).map_err(|e| t!("connection lost: {}", e))?;
+        let dir = self.transfers.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
+        let started = self.sess.fetch_start(&mut self.transfers.inbox, id, size, &dir, &name).map_err(|e| t!("connection lost: {}", e))?;
         if let Some(crate::files::Note::Done { text, .. }) = started {
             self.notify(&format!("{name}: {}", crate::lang::tr_msg(&text)));
         } else {
-            self.resume.came_to(tag, &name, false);
-            self.downloads.push((id, name, tag));
+            self.transfers.resume.came_to(tag, &name, false);
+            self.transfers.downloads.push((id, name, tag));
         }
         Ok(())
     }
@@ -488,11 +488,11 @@ impl Remote {
             self.carried_end();
             return Ok(());
         }
-        self.resume.can = true;
+        self.transfers.resume.can = true;
         self.send(ToAgent::Resumes)?;
-        let Some(mut c) = self.resume.carried.take() else { return Ok(()) };
+        let Some(mut c) = self.transfers.resume.carried.take() else { return Ok(()) };
         let n = c.count();
-        self.uploads.extend(c.uploads.drain(..));
+        self.transfers.uploads.extend(c.uploads.drain(..));
         for mut a in std::mem::take(&mut c.fetches) {
             let mut tail = [0; 32];
             if let Some(k) = &a.kept {
@@ -504,12 +504,12 @@ impl Remote {
                     }
                 }
             }
-            self.fetch_dirs.insert(a.tag, a.dir.clone());
+            self.transfers.fetch_dirs.insert(a.tag, a.dir.clone());
             let at = (!a.name.is_empty()).then(|| (a.name.clone(), a.from == u64::MAX));
-            self.resume.fetches.insert(a.tag, Fetching { path: a.path.clone(), at });
+            self.transfers.resume.fetches.insert(a.tag, Fetching { path: a.path.clone(), at });
             self.send(ToAgent::FetchFrom { tag: a.tag, path: a.path.clone(), name: a.name.clone(), from: a.from, tail })?;
             if let Some(k) = a.kept.take() {
-                self.resume.waiting.push((a.tag, a.name.clone(), k));
+                self.transfers.resume.waiting.push((a.tag, a.name.clone(), k));
             }
         }
         self.notify(&if n == 1 { t!("Going on with {} transfer the connection cut off", n) } else { t!("Going on with {} transfers the connection cut off", n) });
@@ -518,7 +518,7 @@ impl Remote {
 
     /// The transfers carried from the connection before end: this agent cannot go on with them.
     pub(super) fn carried_end(&mut self) {
-        if let Some(c) = self.resume.carried.take() {
+        if let Some(c) = self.transfers.resume.carried.take() {
             let n = c.count();
             self.notify(&if n == 1 {
                 t!("{} transfer the connection cut off could not go on: the host's SSH Remote is older; send it again", n)
@@ -531,7 +531,7 @@ impl Remote {
     /// Where the host goes on with an upload the connection before cut off.
     pub(super) fn file_from(&mut self, id: u32, from: u64) -> Result<(), String> {
         use std::io::Seek;
-        let Some(u) = self.uploads.iter_mut().find(|u| u.id == id && u.asking) else { return Ok(()) };
+        let Some(u) = self.transfers.uploads.iter_mut().find(|u| u.id == id && u.asking) else { return Ok(()) };
         (u.asking, u.from) = (false, None);
         match u.file.as_mut().map(|f| f.seek(std::io::SeekFrom::Start(from))) {
             Some(Ok(_)) if from <= u.size => (u.sent, u.acked) = (from, from),
@@ -545,7 +545,7 @@ impl Remote {
 
     /// The file a download fetched again had come to: on from the part kept here, or anew.
     pub(super) fn fetch_at(&mut self, id: u32, size: u64, tag: u32, from: u64, name: String) -> Result<(), String> {
-        let kept = self.resume.waiting.iter().position(|(t, n, _)| *t == tag && *n == name).map(|i| self.resume.waiting.remove(i).2);
+        let kept = self.transfers.resume.waiting.iter().position(|(t, n, _)| *t == tag && *n == name).map(|i| self.transfers.resume.waiting.remove(i).2);
         if from == 0 {
             if let Some(k) = kept {
                 k.discard();
@@ -555,9 +555,9 @@ impl Remote {
         // A file grown since, as it was up to there, goes on at its new size.
         let kept = kept.map(|k| crate::files::Kept { size, ..k });
         match kept {
-            Some(k) if self.inbox.take_up(id, &k, from) => {
-                self.resume.came_to(tag, &name, false);
-                self.downloads.push((id, name, tag));
+            Some(k) if self.transfers.inbox.take_up(id, &k, from) => {
+                self.transfers.resume.came_to(tag, &name, false);
+                self.transfers.downloads.push((id, name, tag));
             }
             k => {
                 if let Some(k) = k {
@@ -575,15 +575,15 @@ impl Remote {
     /// of a paste or a terminal's drop end with the connection.
     pub(in crate::gui) fn take_carry(&mut self) -> Option<Carry> {
         // Broken again before the agent said it goes on with them: still to go on with.
-        if let Some(c) = self.resume.carried.take() {
+        if let Some(c) = self.transfers.resume.carried.take() {
             return Some(c);
         }
-        if !self.resume.can {
+        if !self.transfers.resume.can {
             return None;
         }
-        let mut kept: std::collections::HashMap<u32, crate::files::Kept> = self.inbox.keep_all().into_iter().collect();
-        let batch: Vec<u32> = self.pasting.iter().flat_map(|p| p.1.iter().copied()).chain(self.term_drops.iter().flat_map(|d| d.left.iter().copied())).collect();
-        let uploads: Vec<Upload> = std::mem::take(&mut self.uploads)
+        let mut kept: std::collections::HashMap<u32, crate::files::Kept> = self.transfers.inbox.keep_all().into_iter().collect();
+        let batch: Vec<u32> = self.pasting.iter().flat_map(|p| p.1.iter().copied()).chain(self.transfers.term_drops.iter().flat_map(|d| d.left.iter().copied())).collect();
+        let uploads: Vec<Upload> = std::mem::take(&mut self.transfers.uploads)
             .into_iter()
             .filter(|u| !u.cancelled && u.error.is_none() && !batch.contains(&u.id))
             .map(|mut u| {
@@ -595,13 +595,13 @@ impl Remote {
             })
             .collect();
         let mut fetches = Vec::new();
-        for (tag, f) in std::mem::take(&mut self.resume.fetches) {
-            let dir = self.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
+        for (tag, f) in std::mem::take(&mut self.transfers.resume.fetches) {
+            let dir = self.transfers.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
             let (name, from, part) = match f.at {
                 None => (String::new(), 0, None),
                 Some((name, true)) => (name, u64::MAX, None),
                 Some((name, false)) => {
-                    let id = self.downloads.iter().find(|d| d.2 == tag && d.1 == name).map(|d| d.0);
+                    let id = self.transfers.downloads.iter().find(|d| d.2 == tag && d.1 == name).map(|d| d.0);
                     match id.and_then(|id| kept.remove(&id)) {
                         Some(k) if k.received > 0 => (name, k.received, Some(k)),
                         k => {
@@ -614,7 +614,7 @@ impl Remote {
             fetches.push(Again { tag, path: f.path, dir, name, from, kept: part });
         }
         // Parts asked to go on with that the connection broke again before they came.
-        for (tag, name, k) in std::mem::take(&mut self.resume.waiting) {
+        for (tag, name, k) in std::mem::take(&mut self.transfers.resume.waiting) {
             match fetches.iter_mut().find(|a| a.tag == tag && a.name == name && a.kept.is_none() && a.from != u64::MAX) {
                 Some(a) => (a.from, a.kept) = (k.received, Some(k)),
                 None => k.discard(),
@@ -624,15 +624,15 @@ impl Remote {
         if uploads.is_empty() && fetches.is_empty() {
             return None;
         }
-        Some(Carry { uploads, fetches, next_upload: self.next_upload, next_tag: self.next_tag })
+        Some(Carry { uploads, fetches, next_upload: self.transfers.next_upload, next_tag: self.transfers.next_tag })
     }
 
     /// Takes on the transfers the connection before this one cut off; they go on once the agent
     /// says it can.
     pub(in crate::gui) fn carry_on(&mut self, c: Carry) {
-        self.next_upload = self.next_upload.max(c.next_upload);
-        self.next_tag = self.next_tag.max(c.next_tag);
-        self.resume.carried = Some(c);
+        self.transfers.next_upload = self.transfers.next_upload.max(c.next_upload);
+        self.transfers.next_tag = self.transfers.next_tag.max(c.next_tag);
+        self.transfers.resume.carried = Some(c);
     }
 }
 

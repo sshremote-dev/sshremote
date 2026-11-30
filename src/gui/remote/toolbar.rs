@@ -176,7 +176,7 @@ impl Remote {
         let screen = self.screen_controls();
         // A pane showing its shell: the shell's own controls first.
         if self.mode() == super::workspace::PaneMode::Terminal
-            && let Some(t) = self.terms.as_mut()
+            && let Some(t) = self.term.window.as_mut()
         {
             t.controls(ui);
             ui.separator();
@@ -631,27 +631,27 @@ impl Remote {
         }
         // The terminal under the screen, in a pane too, as with the chat; files have none.
         if self.mode() != crate::gui::workspace::PaneMode::Files {
-        let (glyph, tip) = if self.term_inline && self.terms.is_some() {
+        let (glyph, tip) = if self.term.inline && self.term.window.is_some() {
             (ic::MONITOR, t!("Back to the remote screen, with the terminal under it"))
         } else {
             (ic::TERMINAL, t!("Terminal: a shell on the host in a panel under the screen (right click for more)"))
         };
-        let showing = self.terms.is_some() && (self.term_split || self.term_inline || self.term_detached);
+        let showing = self.term.window.is_some() && (self.term.split || self.term.inline || self.term.detached);
         let term = icon(ui, glyph, tip, showing);
         if term.clicked() {
             *action = Some(Box::new(|r, _| {
-                if r.terms.is_none() {
-                    r.terms = Some(crate::termwin::TermWindow::new(r.ssh_cmd.clone()));
-                    r.term_split = false;
+                if r.term.window.is_none() {
+                    r.term.window = Some(crate::termwin::TermWindow::new(r.ssh_cmd.clone()));
+                    r.term.split = false;
                 }
-                if r.term_inline || r.term_detached {
+                if r.term.inline || r.term.detached {
                     // Back under the picture, which starts again (the mode change does that).
                     r.set_mode(crate::gui::workspace::PaneMode::Screen)?;
-                    (r.term_detached, r.term_split) = (false, true);
+                    (r.term.detached, r.term.split) = (false, true);
                 } else {
-                    r.term_split = !r.term_split;
+                    r.term.split = !r.term.split;
                 }
-                r.term_focus = r.term_split;
+                r.term.focus = r.term.split;
                 r.release_all()
             }));
         }
@@ -660,35 +660,35 @@ impl Remote {
             if ui.button(format!("{}  {}", ic::CORNERS_OUT, t!("Terminal in place of the screen"))).clicked() {
                 // The pane's Terminal mode: the picture pauses while it is not seen.
                 *action = Some(Box::new(|r, _| {
-                    (r.term_detached, r.term_split) = (false, false);
+                    (r.term.detached, r.term.split) = (false, false);
                     r.set_mode(crate::gui::workspace::PaneMode::Terminal)
                 }));
                 ui.close();
             }
             if ui.button(format!("{}  {}", ic::TERMINAL, t!("Terminal in its own window"))).clicked() {
                 *action = Some(Box::new(|r, _| {
-                    if r.terms.is_none() {
-                        r.terms = Some(crate::termwin::TermWindow::new(r.ssh_cmd.clone()));
+                    if r.term.window.is_none() {
+                        r.term.window = Some(crate::termwin::TermWindow::new(r.ssh_cmd.clone()));
                     }
-                    (r.term_inline, r.term_detached, r.term_split) = (false, true, false);
+                    (r.term.inline, r.term.detached, r.term.split) = (false, true, false);
                     Ok(())
                 }));
                 ui.close();
             }
-            if self.terms.is_some() && ui.button(format!("{}  {}", ic::X, t!("Close all shells"))).clicked() {
+            if self.term.window.is_some() && ui.button(format!("{}  {}", ic::X, t!("Close all shells"))).clicked() {
                 *action = Some(Box::new(|r, _| {
                     // From the terminal in place of the screen, back to the screen, which starts again.
-                    if r.term_inline {
+                    if r.term.inline {
                         r.set_mode(crate::gui::workspace::PaneMode::Screen)?;
                     }
-                    if let Some(t) = r.terms.take() {
+                    if let Some(t) = r.term.window.take() {
                         for c in t.close_all() {
                             if let crate::termwin::Cmd::Send(m) = c {
                                 r.send(m)?;
                             }
                         }
                     }
-                    (r.term_inline, r.term_detached, r.term_split) = (false, false, false);
+                    (r.term.inline, r.term.detached, r.term.split) = (false, false, false);
                     Ok(())
                 }));
                 ui.close();
