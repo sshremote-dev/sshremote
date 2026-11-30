@@ -777,23 +777,8 @@ fn serve_with(
     });
 
     let mut settings: Option<Settings> = None;
+    let mut screen = Screen::new();
     let mut pointer = PointerApart::default();
-    // The last capture as it was, while few colours are sent (`video::changed_tiles`).
-    let mut prev_img: Option<Image> = None;
-    let mut size = (0, 0);
-    let mut reducer: Option<Reducer> = None;
-    let mut last: Option<Image> = None;
-    let mut fresh = false;
-    // The frame being made waited a moment for a second paint (see below).
-    let mut waited = false;
-    // Paused: no frames unless the viewer asks for one with Refresh.
-    let (mut paused, mut one_shot) = (false, false);
-    let mut prev: Option<Plane> = None;
-    // Planes done with, filled again for the next frames: a fresh full-screen buffer each frame
-    // cost Windows milliseconds of page faults.
-    let mut spares: Vec<Vec<u8>> = Vec::new();
-    let mut vid = video::Video::new();
-    let mut colours = crate::color::Palette::default();
     // The picture's size changed: tell the viewer and start the stream over.
     // The viewers' pointers, for one another: where this monitor lies on the desktop.
     let mut shared = crate::pointers::Shared::default();
@@ -803,9 +788,9 @@ fn serve_with(
         () => {
             desk = cap.desktop_size();
             origin = origin_of(cap.as_ref());
-            announce(enc, cap.as_mut(), screens, desk, settings, &mut size)?;
-            (prev, last) = (None, None);
-            vid.reset();
+            announce(enc, cap.as_mut(), screens, desk, settings, &mut screen.size)?;
+            (screen.prev, screen.last) = (None, None);
+            screen.vid.reset();
         };
     }
     let mut clip = crate::clip::Clip::with_files();
@@ -841,8 +826,7 @@ fn serve_with(
     let mut spool: Option<(crate::print::Spool, Instant)> = None;
     // Connections for the viewer's forwarded ports.
     let mut ports = crate::porttunnel::Ports::waking(poke.clone());
-    // A voice call: ringing (None) or answered, with the microphone here and a player for theirs.
-    let mut call: Option<Option<(Option<crate::audio::Capture>, Option<crate::audio::Player>)>> = None;
+    let mut call: Option<Call> = None;
     let mut pending = String::new();
     // A program started for the viewer, until its window is found and shown alone: one this
     // pane was opened for first (`app:` capture).
@@ -853,11 +837,6 @@ fn serve_with(
             Err(e) => send(enc, &ToClient::Launched { ok: false, text: e }).map_err(io_err)?,
         }
     }
-    let mut in_flight = 0u32;
-    // Sizes of the frames in flight, oldest first, matched to acknowledgements in order.
-    let mut flight_sizes: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut next_id = 1u32;
-    let mut due = Instant::now();
     let mut ending = false;
     loop {
         // Everything queued in the last turn goes out before waiting.
@@ -865,8 +844,8 @@ fn serve_with(
         // A download in progress keeps the loop turning; otherwise wait for input or the next frame.
         let longest = if outbox.busy() || ports.busy() { 1 } else { 8 };
         // A capture that wakes the loop is not looked at every millisecond for a new picture.
-        let shortest = if woken && cap.wakes() && due <= Instant::now() { longest } else { 1 };
-        let mut wait = due
+        let shortest = if woken && cap.wakes() && screen.due <= Instant::now() { longest } else { 1 };
+        let mut wait = screen.due
             .saturating_duration_since(Instant::now())
             .clamp(Duration::from_millis(shortest), Duration::from_millis(longest));
         // A pointer the viewer draws is looked at on time however the loop is woken.
@@ -923,70 +902,7 @@ fn serve_with(
             if !typed_text && matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. }) {
                 paste(&mut pending, &mut clip, cap.as_mut());
             }
-            // What the person at the screen does not allow is turned away, and said once.
-            if let Some(need) = crate::grant::needed(&m)
-                && allowed & need == 0
-            {
-                let why = crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&crate::grant::words(need)]);
-                // A file's end follows its refused start: one answer is enough.
-                if !matches!(m, ToAgent::FileEnd { .. }) {
-                    for r in refused(&m, &why) {
-                        send(enc, &r).map_err(io_err)?;
-                    }
-                }
-                if let ToAgent::TermOpen { id, .. } = m {
-                    send(enc, &ToClient::TermExit { id, text: why.clone() }).map_err(io_err)?;
-                }
-                if told_off & need == 0 {
-                    told_off |= need;
-                    send(enc, &ToClient::Notice(why)).map_err(io_err)?;
-                }
-                continue;
-            }
-            // One way only, as this computer is set to: what would go the other way is refused,
-            // and the viewer told once.
-            if let Some(why) = against_way(&m, clip_way(), files_way()) {
-                for r in refused(&m, why) {
-                    send(enc, &r).map_err(io_err)?;
-                }
-                if matches!(m, ToAgent::Clipboard(_) | ToAgent::ClipImage(_) | ToAgent::PasteFiles { .. }) && told_off & crate::grant::CLIPBOARD == 0 {
-                    told_off |= crate::grant::CLIPBOARD;
-                    send(enc, &ToClient::Notice(why.into())).map_err(io_err)?;
-                }
-                continue;
-            }
-            if nobody_signed_in(cap.as_ref())
-                && matches!(
-                    m,
-                    ToAgent::ListDir { .. }
-                        | ToAgent::Fetch { .. }
-                        | ToAgent::FetchFrom { .. }
-                        | ToAgent::FileStart { .. }
-                        | ToAgent::FileData { .. }
-                        | ToAgent::FileResume { .. }
-                        | ToAgent::FileEnd { .. }
-                        | ToAgent::FileOp { .. }
-                        | ToAgent::PasteFiles { .. }
-                        | ToAgent::TermOpen { .. }
-                        | ToAgent::Launch { .. }
-                        | ToAgent::Apps
-                        | ToAgent::SwitchSides { .. }
-                        | ToAgent::InstallHelper
-                        | ToAgent::Chat(_)
-                        | ToAgent::Call(_)
-                )
-            {
-                for r in refused(&m, NOBODY) {
-                    send(enc, &r).map_err(io_err)?;
-                }
-                match m {
-                    ToAgent::TermOpen { id, .. } => send(enc, &ToClient::TermExit { id, text: NOBODY.into() }).map_err(io_err)?,
-                    ToAgent::Launch { .. } | ToAgent::PasteFiles { .. } | ToAgent::Chat(_) | ToAgent::SwitchSides { .. } => send(enc, &ToClient::Notice(NOBODY.into())).map_err(io_err)?,
-                    ToAgent::Apps => send(enc, &ToClient::AppList { list: Vec::new(), error: NOBODY.into() }).map_err(io_err)?,
-                    ToAgent::InstallHelper => send(enc, &ToClient::HelperInstalled { ok: false, text: NOBODY.into() }).map_err(io_err)?,
-                    ToAgent::Call(_) => send(enc, &ToClient::CallState(crate::chat::CALL_ENDED)).map_err(io_err)?,
-                    _ => {}
-                }
+            if !gate(enc, &m, allowed, &mut told_off, cap.as_ref()).map_err(io_err)? {
                 continue;
             }
             // Files are the signed-in person's business: an agent run as SYSTEM acts as them, and
@@ -1034,21 +950,21 @@ fn serve_with(
                         }
                     }
                     let t = target(desk, &s, cap.resizable());
-                    if t != size {
+                    if t != screen.size {
                         cap.set_target(t.0, t.1)?;
-                        size = t;
-                        prev = None;
-                        vid.reset();
+                        screen.size = t;
+                        screen.prev = None;
+                        screen.vid.reset();
                     }
-                    if reducer.as_ref().is_none_or(|r| r.mode() != s.mode) {
-                        reducer = Some(Reducer::new(s.mode));
-                        prev = None;
-                        vid.reset();
+                    if screen.reducer.as_ref().is_none_or(|r| r.mode() != s.mode) {
+                        screen.reducer = Some(Reducer::new(s.mode));
+                        screen.prev = None;
+                        screen.vid.reset();
                     }
                     cap.set_fps(s.fps);
                     // Films in AV1 for a viewer that reads it, or in the codec it chose; one that
                     // switched gets a key frame.
-                    vid.choose(s.formats & crate::proto::FORMAT_AV1 != 0, crate::proto::codec_of(s.formats), s.formats & crate::proto::FORMAT_H265 != 0);
+                    screen.vid.choose(s.formats & crate::proto::FORMAT_AV1 != 0, crate::proto::codec_of(s.formats), s.formats & crate::proto::FORMAT_H265 != 0);
                     settings = Some(s);
                     // A page laid out at the new size: the viewer hears its new size.
                     if cap.resizable() && cap.desktop_size() != desk {
@@ -1056,12 +972,12 @@ fn serve_with(
                     }
                 }
                 ToAgent::Ack(_) => {
-                    in_flight = in_flight.saturating_sub(1);
-                    flight_sizes.pop_front();
+                    screen.in_flight = screen.in_flight.saturating_sub(1);
+                    screen.flight_sizes.pop_front();
                 }
                 ToAgent::Call(true) => match chat.ring() {
                     Ok(()) => {
-                        call = Some(None);
+                        call = Some(Call::Ringing);
                         send(enc, &ToClient::CallState(crate::chat::CALL_RINGING)).map_err(io_err)?;
                     }
                     Err(e) => {
@@ -1076,7 +992,7 @@ fn serve_with(
                     }
                 }
                 ToAgent::Voice(p) => {
-                    if let Some(Some((_, Some(player)))) = call.as_mut() {
+                    if let Some(Call::Talking { player: Some(player), .. }) = call.as_mut() {
                         player.push(&p);
                     }
                 }
@@ -1116,14 +1032,14 @@ fn serve_with(
                     send(enc, &ToClient::HostState { can, on: host.on() }).map_err(io_err)?;
                 }
                 ToAgent::Refresh => {
-                    prev = None;
-                    one_shot = true;
-                    vid.restart();
+                    screen.prev = None;
+                    screen.one_shot = true;
+                    screen.vid.restart();
                 }
                 ToAgent::Pause(on) => {
-                    paused = on;
+                    screen.paused = on;
                     if !on {
-                        prev = None;
+                        screen.prev = None;
                     }
                 }
                 ToAgent::Snapshot => {
@@ -1133,8 +1049,8 @@ fn serve_with(
                             if let Some(r) = rec.0.as_mut() {
                                 r.picture(&img);
                             }
-                            last = Some(img);
-                            fresh = true;
+                            screen.last = Some(img);
+                            screen.fresh = true;
                         }
                         // The shared window closed or changed size: fit the capture first, then grab again.
                         if cap.desktop_size() != desk {
@@ -1142,12 +1058,12 @@ fn serve_with(
                             continue;
                         }
                         // Before the first settings no size is known, so any picture will do.
-                        if last.as_ref().is_some_and(|i| settings.is_none() || (i.w, i.h) == size) {
+                        if screen.last.as_ref().is_some_and(|i| settings.is_none() || (i.w, i.h) == screen.size) {
                             break;
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
-                    let m = match last.as_ref().map(crate::shot::png_from_bgrx) {
+                    let m = match screen.last.as_ref().map(crate::shot::png_from_bgrx) {
                         Some(Ok(png)) => ToClient::Snapshot(png),
                         Some(Err(e)) => ToClient::Notice(crate::lang::fill(n!("Screenshot: {}"), &[&e])),
                         // No screen to share at all: why (what NoScreen holds).
@@ -1166,7 +1082,7 @@ fn serve_with(
                 }
                 ToAgent::Key { keysym, mods } => report(cap.input(Input::Key { keysym, mods })),
                 ToAgent::Pointer { x, y } => {
-                    let img = last.as_ref().map_or(desk, |i| (i.w, i.h));
+                    let img = screen.last.as_ref().map_or(desk, |i| (i.w, i.h));
                     let sx = (x as f64 + 0.5) * desk.0 as f64 / img.0.max(1) as f64;
                     let sy = (y as f64 + 0.5) * desk.1 as f64 / img.1.max(1) as f64;
                     report(cap.input(Input::Move { x: sx, y: sy }));
@@ -1528,7 +1444,7 @@ fn serve_with(
             send(enc, &ToClient::Notice(n!("The person at that computer took its keyboard and mouse back (Ctrl+P).").into())).map_err(io_err)?;
             send(enc, &ToClient::HostState { can: crate::hostctl::can(), on: host.on() }).map_err(io_err)?;
         }
-        if let Some(Some((Some(mic), _))) = call.as_ref() {
+        if let Some(Call::Talking { mic: Some(mic), .. }) = call.as_ref() {
             for p in mic.packets.try_iter() {
                 send(enc, &ToClient::Voice(p)).map_err(io_err)?;
             }
@@ -1538,7 +1454,7 @@ fn serve_with(
             if text == crate::chat::ANSWER && call.is_some() {
                 let mic = crate::audio::microphone().map(|m| m.waking(poke.clone())).map_err(|e| send(enc, &ToClient::Notice(crate::lang::fill(n!("The microphone there: {}"), &[&e])))).ok();
                 let player = crate::audio::Player::new().map_err(|e| send(enc, &ToClient::Notice(crate::lang::fill(n!("The speakers there: {}"), &[&e])))).ok();
-                call = Some(Some((mic, player)));
+                call = Some(Call::Talking { mic, player });
                 send(enc, &ToClient::CallState(crate::chat::CALL_TALKING)).map_err(io_err)?;
                 continue;
             }
@@ -1674,7 +1590,7 @@ fn serve_with(
             Some(Err(e)) => send(enc, &ToClient::Notice(crate::lang::fill(n!("Sharing: {}"), &[&e]))).map_err(io_err)?,
             None => {}
         }
-        let (Some(s), Some(red)) = (settings, reducer.as_ref()) else {
+        let (Some(s), Some(_)) = (settings, screen.reducer.as_ref()) else {
             // Recorded all the same before the viewer asks for pictures (one that drives the
             // computer by its keys and accessibility tree alone).
             if let Some(r) = rec.0.as_mut().filter(|r| r.wants())
@@ -1688,67 +1604,211 @@ fn serve_with(
         let now = Instant::now();
         pointer.follow(enc, cap.as_mut(), s.formats & crate::proto::FORMAT_POINTER != 0, now).map_err(io_err)?;
         // Grab only when a frame may go out: some backends copy the whole screen per grab.
-        let light = in_flight < IN_FLIGHT_SMALL && flight_sizes.iter().sum::<usize>() < SMALL_BYTES;
-        if paused && !one_shot {
+        let light = screen.in_flight < IN_FLIGHT_SMALL && screen.flight_sizes.iter().sum::<usize>() < SMALL_BYTES;
+        if screen.paused && !screen.one_shot {
             // Recorded all the same: a viewer that paused the picture (a program driving the
             // computer by snapshots) still acts on it.
             if let Some(r) = rec.0.as_mut().filter(|r| r.wants())
                 && let Some(img) = cap.grab()?
             {
                 r.picture(&img);
-                if let Some(old) = last.replace(img) {
+                if let Some(old) = screen.last.replace(img) {
                     cap.recycle(old);
                 }
-                fresh = true;
+                screen.fresh = true;
             }
             continue;
         }
-        if (in_flight >= IN_FLIGHT && !light) || now < due {
+        if (screen.in_flight >= IN_FLIGHT && !light) || now < screen.due {
             continue;
         }
         if let Some(img) = cap.grab()? {
             if let Some(r) = rec.0.as_mut() {
                 r.picture(&img);
             }
-            if let Some(old) = last.replace(img) {
+            if let Some(old) = screen.last.replace(img) {
                 cap.recycle(old);
             }
-            fresh = true;
+            screen.fresh = true;
         }
         // A shared window was resized or moved to where its size changed.
         if cap.desktop_size() != desk {
             resized!();
             continue;
         }
-        let Some(img) = last.as_ref().filter(|i| (i.w, i.h) == size) else {
-            continue;
+        screen.frame(enc, s, now)?;
+    }
+}
+
+/// A voice call with the person at the screen (one a session).
+#[allow(clippy::large_enum_variant)]
+enum Call {
+    Ringing,
+    /// Answered: the microphone here and a player for the viewer's voice, as far as they opened.
+    Talking { mic: Option<crate::audio::Capture>, player: Option<crate::audio::Player> },
+}
+
+/// Whether a viewer's message is seen to: what the person at the screen does not allow, what
+/// would go against the way this computer lets things go, and what needs someone signed in are
+/// answered here instead (each said once, in `told_off`).
+fn gate(enc: &mut Wire, m: &ToAgent, allowed: u8, told_off: &mut u8, cap: &dyn capture::Capture) -> io::Result<bool> {
+    // What the person at the screen does not allow is turned away, and said once.
+    if let Some(need) = crate::grant::needed(m)
+        && allowed & need == 0
+    {
+        let why = crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&crate::grant::words(need)]);
+        // A file's end follows its refused start: one answer is enough.
+        if !matches!(m, ToAgent::FileEnd { .. }) {
+            for r in refused(m, &why) {
+                send(enc, &r)?;
+            }
+        }
+        if let ToAgent::TermOpen { id, .. } = *m {
+            send(enc, &ToClient::TermExit { id, text: why.clone() })?;
+        }
+        if *told_off & need == 0 {
+            *told_off |= need;
+            send(enc, &ToClient::Notice(why))?;
+        }
+        return Ok(false);
+    }
+    // One way only, as this computer is set to: what would go the other way is refused,
+    // and the viewer told once.
+    if let Some(why) = against_way(m, clip_way(), files_way()) {
+        for r in refused(m, why) {
+            send(enc, &r)?;
+        }
+        if matches!(m, ToAgent::Clipboard(_) | ToAgent::ClipImage(_) | ToAgent::PasteFiles { .. }) && *told_off & crate::grant::CLIPBOARD == 0 {
+            *told_off |= crate::grant::CLIPBOARD;
+            send(enc, &ToClient::Notice(why.into()))?;
+        }
+        return Ok(false);
+    }
+    if nobody_signed_in(cap)
+        && matches!(
+            m,
+            ToAgent::ListDir { .. }
+                | ToAgent::Fetch { .. }
+                | ToAgent::FetchFrom { .. }
+                | ToAgent::FileStart { .. }
+                | ToAgent::FileData { .. }
+                | ToAgent::FileResume { .. }
+                | ToAgent::FileEnd { .. }
+                | ToAgent::FileOp { .. }
+                | ToAgent::PasteFiles { .. }
+                | ToAgent::TermOpen { .. }
+                | ToAgent::Launch { .. }
+                | ToAgent::Apps
+                | ToAgent::SwitchSides { .. }
+                | ToAgent::InstallHelper
+                | ToAgent::Chat(_)
+                | ToAgent::Call(_)
+        )
+    {
+        for r in refused(m, NOBODY) {
+            send(enc, &r)?;
+        }
+        match *m {
+            ToAgent::TermOpen { id, .. } => send(enc, &ToClient::TermExit { id, text: NOBODY.into() })?,
+            ToAgent::Launch { .. } | ToAgent::PasteFiles { .. } | ToAgent::Chat(_) | ToAgent::SwitchSides { .. } => send(enc, &ToClient::Notice(NOBODY.into()))?,
+            ToAgent::Apps => send(enc, &ToClient::AppList { list: Vec::new(), error: NOBODY.into() })?,
+            ToAgent::InstallHelper => send(enc, &ToClient::HelperInstalled { ok: false, text: NOBODY.into() })?,
+            ToAgent::Call(_) => send(enc, &ToClient::CallState(crate::chat::CALL_ENDED))?,
+            _ => {}
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The pictures as they go to the viewer: the last capture, what the viewer has of it, and when
+/// the next frame may go.
+struct Screen {
+    /// The size pictures are made at (`target`).
+    size: (usize, usize),
+    reducer: Option<Reducer>,
+    last: Option<Image>,
+    /// `last` came after the last frame was made of it.
+    fresh: bool,
+    /// The last capture as it was, while few colours are sent (`video::changed_tiles`).
+    prev_img: Option<Image>,
+    /// What the viewer has.
+    prev: Option<Plane>,
+    /// The frame being made waited a moment for a second paint (see `frame`).
+    waited: bool,
+    /// Paused: no frames unless the viewer asks for one with Refresh.
+    paused: bool,
+    one_shot: bool,
+    /// Planes done with, filled again for the next frames: a fresh full-screen buffer each frame
+    /// cost Windows milliseconds of page faults.
+    spares: Vec<Vec<u8>>,
+    vid: video::Video,
+    colours: crate::color::Palette,
+    in_flight: u32,
+    /// Sizes of the frames in flight, oldest first, matched to acknowledgements in order.
+    flight_sizes: std::collections::VecDeque<usize>,
+    next_id: u32,
+    due: Instant,
+}
+
+impl Screen {
+    fn new() -> Screen {
+        Screen {
+            size: (0, 0),
+            reducer: None,
+            last: None,
+            fresh: false,
+            prev_img: None,
+            prev: None,
+            waited: false,
+            paused: false,
+            one_shot: false,
+            spares: Vec::new(),
+            vid: video::Video::new(),
+            colours: crate::color::Palette::default(),
+            in_flight: 0,
+            flight_sizes: std::collections::VecDeque::new(),
+            next_id: 1,
+            due: Instant::now(),
+        }
+    }
+
+    /// The next frame of the last capture, sent when something changed; or a moment's wait for
+    /// a second paint.
+    fn frame(&mut self, enc: &mut Wire, s: Settings, now: Instant) -> Result<(), String> {
+        let io_err = |e: io::Error| e.to_string();
+        let Some(red) = self.reducer.as_ref() else {
+            return Ok(());
+        };
+        let Some(img) = self.last.as_ref().filter(|i| (i.w, i.h) == self.size) else {
+            return Ok(());
         };
         // A film gone still is looked at once more, to send its pixels losslessly.
-        if !fresh && prev.is_some() && !vid.quiet() {
-            continue;
+        if !self.fresh && self.prev.is_some() && !self.vid.quiet() {
+            return Ok(());
         }
-        fresh = false;
-        let plane = red.reduce_into(img, spares.pop().unwrap_or_default());
+        self.fresh = false;
+        let plane = red.reduce_into(img, self.spares.pop().unwrap_or_default());
         // A whole new picture: the viewer starts its palette over too.
-        let whole = prev.is_none();
-        let mut rects = diff(prev.as_ref(), &plane);
-        let found = prev.as_ref().and_then(|p| scroll::find(p, &plane, &rects));
+        let whole = self.prev.is_none();
+        let mut rects = diff(self.prev.as_ref(), &plane);
+        let found = self.prev.as_ref().and_then(|p| scroll::find(p, &plane, &rects));
         // Most of the screen changing often comes as two paints a moment apart (a window, then
         // what is in it): one frame's wait sends them as one. Not a scroll, a film or a frame asked for.
         let most = rects.iter().map(|r| r.w * r.h).sum::<usize>() * 2 > plane.w * plane.h;
-        if most && !whole && !one_shot && !waited && found.is_none() && vid.region.is_none() {
-            waited = true;
-            fresh = true;
-            due = now + Duration::from_millis(34);
-            spares.push(plane.data);
-            continue;
+        if most && !whole && !self.one_shot && !self.waited && found.is_none() && self.vid.region.is_none() {
+            self.waited = true;
+            self.fresh = true;
+            self.due = now + Duration::from_millis(34);
+            self.spares.push(plane.data);
+            return Ok(());
         }
-        waited = false;
-        one_shot = false;
+        self.waited = false;
+        self.one_shot = false;
         let mut moves = Vec::new();
         let mut scrolled = false;
         if let Some(m) = found
-            && let Some(mut moved) = prev.take()
+            && let Some(mut moved) = self.prev.take()
         {
             // The previous screen is replaced below anyway, so it is moved in place, not copied.
             scroll::apply(&mut moved.data, moved.w, moved.mode.bpp(), &m);
@@ -1760,15 +1820,15 @@ fn serve_with(
             scrolled = area(&after) * 2 <= area(&rects);
             rects = after;
             moves.push(m);
-            spares.push(moved.data);
+            self.spares.push(moved.data);
         } else if s.formats & crate::proto::FORMAT_SIDEWAYS != 0
-            && let Some(p) = prev.as_ref()
+            && let Some(p) = self.prev.as_ref()
         {
             // Text moving along its line as a character is typed into it (not in a film).
-            let text: Vec<_> = rects.iter().filter(|r| vid.region.is_none_or(|v| !video::overlaps(r, &v))).copied().collect();
+            let text: Vec<_> = rects.iter().filter(|r| self.vid.region.is_none_or(|v| !video::overlaps(r, &v))).copied().collect();
             let found = scroll::sideways(p, &plane, &text);
             if !found.is_empty() {
-                let mut data = spares.pop().unwrap_or_default();
+                let mut data = self.spares.pop().unwrap_or_default();
                 data.clear();
                 data.extend_from_slice(&p.data);
                 let mut moved = Plane { data, ..*p };
@@ -1781,7 +1841,7 @@ fn serve_with(
                     rects = after;
                     moves = found;
                 }
-                spares.push(moved.data);
+                self.spares.push(moved.data);
             }
         }
         let mut video_part = None;
@@ -1790,15 +1850,15 @@ fn serve_with(
         let grey = !matches!(plane.mode, Mode::Color256 | Mode::True);
         // In few colours most of a film's pixels keep their shade from one frame to the next, so
         // it is told by what the screen itself did.
-        let watched = match (&prev_img, grey) {
+        let watched = match (&self.prev_img, grey) {
             (Some(p), true) => video::changed_tiles(p, img),
             _ => rects.clone(),
         };
         // A whole new picture (a start, a refresh) is no change of the screen: it makes no film,
         // and shows a film playing as one.
-        let watched = if whole { vid.region.map(|r| vec![r]).unwrap_or_default() } else { watched };
-        prev_img = grey.then(|| Image { w: img.w, h: img.h, stride: img.stride, data: img.data.clone() });
-        if let video::Event::Ended(r) = vid.observe(plane.w, plane.h, &watched, scrolled, &|r| crate::color::rich(img, r), &|r| crate::color::photo_cell(img, r)) {
+        let watched = if whole { self.vid.region.map(|r| vec![r]).unwrap_or_default() } else { watched };
+        self.prev_img = grey.then(|| Image { w: img.w, h: img.h, stride: img.stride, data: img.data.clone() });
+        if let video::Event::Ended(r) = self.vid.observe(plane.w, plane.h, &watched, scrolled, &|r| crate::color::rich(img, r), &|r| crate::color::photo_cell(img, r)) {
             // Its pixels went as a film: they go again losslessly, tile by tile, but for the
             // tiles this frame sends whole anyway.
             let inside = |c: &crate::color::Rect, t: &crate::color::Rect| c.x <= t.x && c.y <= t.y && c.x + c.w >= t.x + t.w && c.y + c.h >= t.y + t.h;
@@ -1811,30 +1871,30 @@ fn serve_with(
                 }
             }
         }
-        if let Some(reg) = vid.region {
+        if let Some(reg) = self.vid.region {
             if watched.iter().any(|r| video::overlaps(r, &reg)) {
                 let rate =
                     (reg.w * reg.h) as f64 * s.fps as f64 * if plane.mode == Mode::True { 0.08 } else { 0.04 };
-                let data = vid.encode(img, s.fps, rate.clamp(150e3, 6e6) as u32, grey)?;
+                let data = self.vid.encode(img, s.fps, rate.clamp(150e3, 6e6) as u32, grey)?;
                 let (x, y, w, h) = (reg.x as u16, reg.y as u16, reg.w as u16, reg.h as u16);
                 video_part = Some(Tile { x, y, w, h, data });
             }
             rects = rects.iter().flat_map(|r| video::subtract(r, &reg)).collect();
         }
-        if let Some(old) = prev.replace(plane) {
-            spares.push(old.data);
+        if let Some(old) = self.prev.replace(plane) {
+            self.spares.push(old.data);
         }
-        spares.truncate(2);
+        self.spares.truncate(2);
         if rects.is_empty() && moves.is_empty() && video_part.is_none() {
-            due = now + Duration::from_millis(1000 / s.fps.max(1) as u64);
-            continue;
+            self.due = now + Duration::from_millis(1000 / s.fps.max(1) as u64);
+            return Ok(());
         }
-        let plane = prev.as_ref().unwrap();
+        let plane = self.prev.as_ref().unwrap();
         let palette = plane.mode == Mode::True && s.formats & crate::proto::FORMAT_PALETTE != 0;
         let wide = s.formats & crate::proto::FORMAT_WIDE != 0;
         let rects = crate::color::join_rows(plane, &rects, palette, wide);
         let (palette, data) = if palette {
-            let (fresh, changed, data) = colours.pack(plane, &rects, whole, wide);
+            let (fresh, changed, data) = self.colours.pack(plane, &rects, whole, wide);
             (Some((fresh, changed)), data)
         } else {
             (None, rects.iter().map(|r| pack(plane, r.x, r.y, r.w, r.h)).collect())
@@ -1845,7 +1905,7 @@ fn serve_with(
             .map(|(r, data)| Tile { x: r.x as u16, y: r.y as u16, w: r.w as u16, h: r.h as u16, data })
             .collect();
         let frame = Frame {
-            id: next_id,
+            id: self.next_id,
             w: plane.w as u16,
             h: plane.h as u16,
             mode: plane.mode,
@@ -1854,11 +1914,12 @@ fn serve_with(
             tiles,
             video: video_part,
         };
-        next_id = next_id.wrapping_add(1);
+        self.next_id = self.next_id.wrapping_add(1);
         let bytes = send_sized(enc, &ToClient::Frame(frame)).map_err(io_err)?;
-        in_flight += 1;
-        flight_sizes.push_back(bytes);
-        due = now + Duration::from_millis(1000 / s.fps.max(1) as u64);
+        self.in_flight += 1;
+        self.flight_sizes.push_back(bytes);
+        self.due = now + Duration::from_millis(1000 / s.fps.max(1) as u64);
+        Ok(())
     }
 }
 
