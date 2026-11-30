@@ -244,6 +244,27 @@ pub trait Capture {
     }
 }
 
+/// A viewer's mouse button (1 left, 2 middle, 3 right, 8 back, 9 forward) as a Linux input code.
+#[cfg(target_os = "linux")]
+pub(crate) fn evdev_button(button: u8) -> Option<u16> {
+    Some(match button {
+        1 => 0x110,
+        2 => 0x112,
+        3 => 0x111,
+        8 => 0x113,
+        9 => 0x114,
+        _ => return None,
+    })
+}
+
+/// The Linux input codes of the left Ctrl, Shift, Alt and Super keys held for `mods`, pressed in
+/// that order.
+#[cfg(target_os = "linux")]
+pub(super) fn evdev_mods(mods: u8) -> Vec<u32> {
+    use crate::proto::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
+    [(MOD_CTRL, 29), (MOD_SHIFT, 42), (MOD_ALT, 56), (MOD_SUPER, 125)].into_iter().filter(|(m, _)| mods & m != 0).map(|(_, c)| c).collect()
+}
+
 /// Points an ssh-started process at the desktop session's bus and runtime directory.
 #[cfg(target_os = "linux")]
 pub fn ensure_session_env() {

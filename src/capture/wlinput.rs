@@ -318,17 +318,10 @@ impl WlInput {
                 p.frame();
             }
             Input::Button { button, pressed } => {
-                let code = match button {
-                    1 => 0x110,
-                    2 => 0x112,
-                    3 => 0x111,
-                    8 => 0x113,
-                    9 => 0x114,
-                    _ => return Ok(()),
-                };
+                let Some(code) = super::evdev_button(button) else { return Ok(()) };
                 let state = if pressed { wayland_client::protocol::wl_pointer::ButtonState::Pressed } else { wayland_client::protocol::wl_pointer::ButtonState::Released };
                 let p = pointer()?;
-                p.button(t, code, state);
+                p.button(t, code.into(), state);
                 p.frame();
             }
             Input::Scroll { steps } | Input::HScroll { steps } => {

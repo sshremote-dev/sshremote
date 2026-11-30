@@ -335,20 +335,12 @@ impl Portal {
 
     /// The viewer's input, on a stream of `desk` pixels.
     pub fn input(&self, ev: super::Input, desk: (usize, usize)) -> Result<(), String> {
-        use crate::proto::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
         use super::Input;
         match ev {
             Input::Move { x, y } => self.motion(x.clamp(0.0, desk.0 as f64 - 1.0), y.clamp(0.0, desk.1 as f64 - 1.0)),
             Input::Button { button, pressed } => {
-                let code = match button {
-                    1 => 0x110,
-                    2 => 0x112,
-                    3 => 0x111,
-                    8 => 0x113,
-                    9 => 0x114,
-                    _ => return Ok(()),
-                };
-                self.button(code, pressed)
+                let Some(code) = super::evdev_button(button) else { return Ok(()) };
+                self.button(code.into(), pressed)
             }
             Input::Scroll { steps } => self.axis(0, steps),
             Input::HScroll { steps } => self.axis(1, steps),
@@ -356,11 +348,7 @@ impl Portal {
             Input::SecureAttention => Ok(()),
             Input::MoveBy { dx, dy } => self.notify("NotifyPointerMotion", &(ObjectPath::from(&self.session), Self::none(), dx as f64, dy as f64)),
             Input::Key { keysym, mods } => {
-                let held: Vec<u32> = [(MOD_CTRL, 29), (MOD_SHIFT, 42), (MOD_ALT, 56), (MOD_SUPER, 125)]
-                    .into_iter()
-                    .filter(|(m, _)| mods & m != 0)
-                    .map(|(_, c)| c)
-                    .collect();
+                let held = super::evdev_mods(mods);
                 for &c in &held {
                     self.keycode(c, true)?;
                 }

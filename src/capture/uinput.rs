@@ -254,14 +254,7 @@ impl Devices {
                 send(self.relative.as_mut().expect("made above"), &[(EV_REL, REL_X, dx), (EV_REL, REL_Y, dy)])
             }
             Input::Button { button, pressed } => {
-                let code = match button {
-                    1 => BTN_LEFT,
-                    2 => BTN_MIDDLE,
-                    3 => BTN_RIGHT,
-                    8 => BTN_SIDE,
-                    9 => BTN_EXTRA,
-                    _ => return Ok(()),
-                };
+                let Some(code) = crate::capture::evdev_button(button) else { return Ok(()) };
                 send(&mut self.pointer, &[(EV_KEY, code, i32::from(pressed))])
             }
             Input::Scroll { steps } => send(&mut self.pointer, &[(EV_REL, REL_WHEEL, -steps)]),

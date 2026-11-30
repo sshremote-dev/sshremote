@@ -14,7 +14,6 @@ use super::gstpipe::{Pipe, pipeline, to_image};
 use super::session_env::ensure_env;
 use super::region::{self, R};
 use super::{Capture, Image, Input, Monitor, NEEDS_HELPER, Pixels, Share, WindowInfo};
-use crate::proto::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
 // Input goes to Mutter without waiting for its reply: a round trip per pointer move would hold up
 // the next event and the next frame.
@@ -1200,15 +1199,8 @@ impl Capture for Gnome {
                 notify!(self, "NotifyPointerMotionAbsolute", &(self.stream_path.as_str(), x, y))
             }
             Input::Button { button, pressed } => {
-                let code: i32 = match button {
-                    1 => 0x110,
-                    2 => 0x112,
-                    3 => 0x111,
-                    8 => 0x113,
-                    9 => 0x114,
-                    _ => return Ok(()),
-                };
-                notify!(self, "NotifyPointerButton", &(code, pressed))
+                let Some(code) = super::evdev_button(button) else { return Ok(()) };
+                notify!(self, "NotifyPointerButton", &(i32::from(code), pressed))
             }
             Input::Scroll { steps } => notify!(self, "NotifyPointerAxisDiscrete", &(0u32, steps)),
             Input::HScroll { steps } => notify!(self, "NotifyPointerAxisDiscrete", &(1u32, steps)),
@@ -1227,11 +1219,7 @@ impl Capture for Gnome {
             Input::Key { keysym, mods } => {
                 self.settle(false);
                 // evdev keycodes for the modifiers; the key itself goes by keysym.
-                let held: Vec<u32> = [(MOD_CTRL, 29), (MOD_SHIFT, 42), (MOD_ALT, 56), (MOD_SUPER, 125)]
-                    .into_iter()
-                    .filter(|(m, _)| mods & m != 0)
-                    .map(|(_, c)| c)
-                    .collect();
+                let held = super::evdev_mods(mods);
                 for &c in &held {
                     notify!(self, "NotifyKeyboardKeycode", &(c, true))?;
                 }
