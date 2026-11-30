@@ -699,7 +699,7 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     };
     // The two-step code, or the token of a device trusted to come in without it.
     let by_device = std::cell::RefCell::new(None::<String>);
-    let two_step = |code: &str| match code.strip_prefix(crate::net::TRUST_MARK) {
+    let two_step = |code: &str| match crate::net::trust_token(code) {
         Some(token) if cfg.trusts(token) => {
             *by_device.borrow_mut() = Some(token.to_string());
             true

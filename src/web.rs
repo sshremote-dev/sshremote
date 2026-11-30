@@ -634,9 +634,9 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
             Some(capture) => crate::transport::Target::Local { capture: capture.clone() },
             None => {
                 let addr = crate::net::Address { id: id.clone(), relay: gate.relay.clone(), for_whom: Some(who) };
-                // The two-step code rides with the password (`net::CODE_SEP`).
+                // The two-step code rides with the password.
                 let code = text("code");
-                let password = if code.trim().is_empty() { text("password") } else { format!("{}{}{}", text("password"), crate::net::CODE_SEP, code.trim()) };
+                let password = if code.trim().is_empty() { text("password") } else { crate::net::Given::join(&text("password"), code.trim()) };
                 crate::transport::Target::Direct { addr, password }
             }
         };

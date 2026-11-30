@@ -59,7 +59,7 @@ impl SignIn {
                 Some(Refusal::NoRequests) if why == crate::net::NO_REQUESTS => t!("That computer lets nobody in without its password.").to_string(),
                 _ => why,
             };
-            let known = password.split(crate::net::CODE_SEP).next().unwrap_or("").to_string();
+            let known = crate::net::Given::of(password).password.to_string();
             let password = if wants_code && !known.is_empty() { known } else if wants_code { crate::vault::get(&address).unwrap_or_default() } else { String::new() };
             return Some(SignIn {
                 pane,
@@ -239,12 +239,8 @@ impl SignIn {
         let mut t = t.clone();
         #[cfg(feature = "remote")]
         if let Target::Direct { password, .. } = &mut t {
-            *password = self.password.clone();
             let code = self.code.trim();
-            if !code.is_empty() {
-                password.push(crate::net::CODE_SEP);
-                password.push_str(code);
-            }
+            *password = if code.is_empty() { self.password.clone() } else { crate::net::Given::join(&self.password, code) };
         }
         if let Target::Ssh { host, port, args, password, .. } = &mut t {
             let user = self.user.trim();

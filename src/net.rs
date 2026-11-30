@@ -691,6 +691,38 @@ pub const NOT_TRUSTED: &str = "that computer no longer trusts this device: give 
 pub const CODE_SEP: char = '\u{1f}';
 /// Begins what a trusted device gives in place of the two-step code: its token follows.
 pub const TRUST_MARK: char = '\u{1e}';
+
+/// What a viewer gives a computer reached by its ID, kept as one string as a password is (in
+/// settings, arguments and the window's fields): the password, then after `CODE_SEP` the
+/// two-step code, or `TRUST_MARK` and the token of a device the computer trusts.
+pub struct Given<'a> {
+    pub password: &'a str,
+    /// What follows the password, trimmed.
+    pub second: Option<&'a str>,
+}
+
+impl<'a> Given<'a> {
+    pub fn of(joined: &'a str) -> Given<'a> {
+        match joined.split_once(CODE_SEP) {
+            Some((password, second)) => Given { password, second: Some(second.trim()) },
+            None => Given { password: joined, second: None },
+        }
+    }
+
+    /// The password with a two-step code, or with `TRUST_MARK` and a token.
+    pub fn join(password: &str, second: &str) -> String {
+        format!("{password}{CODE_SEP}{second}")
+    }
+
+    pub fn trusted(password: &str, token: &str) -> String {
+        format!("{password}{CODE_SEP}{TRUST_MARK}{token}")
+    }
+}
+
+/// A trusted device's token, where the two-step code is given.
+pub fn trust_token(second: &str) -> Option<&str> {
+    second.strip_prefix(TRUST_MARK)
+}
 /// The most a viewer's answer to the two-step question may hold.
 const TRUST_MOST_LEN: usize = 256;
 /// What a viewer is told when the computer wants a code it was not given.
@@ -803,15 +835,22 @@ const VERDICT_LIMIT: Duration = Duration::from_secs(75);
 
 /// SPAKE2 on `stream`, then a sealed confirmation each way, so a wrong password fails here. On
 /// a failure the connection is shut at once, so the other side hears it without waiting.
+#[cfg(test)]
 fn handshake(stream: TcpStream, password: &str, viewer: bool, judge: Judge) -> io::Result<(SealedReader, SealedWriter)> {
     handshake_2fa(stream, password, viewer, judge, None, None)
 }
 
 /// `punch`: this side looks for a straight path once in (the agent says so to the viewer).
+#[cfg(test)]
 fn handshake_2fa(stream: TcpStream, password: &str, viewer: bool, judge: Judge, totp: Option<&str>, punch: Option<Punch>) -> io::Result<(SealedReader, SealedWriter)> {
-    let side = if viewer { Side::Viewer(password) } else { Side::Agent { permanent: Some(password), one_time: None, requests: None, ids: None, team: None } };
+    let side = if viewer { Side::Viewer { password, own: true } } else { Side::Agent { permanent: Some(password), one_time: None, requests: None, ids: None, team: None } };
     let check = |code: &str| totp.is_some_and(|secret| crate::totp::check(secret, code));
     handshake_side(stream, side, judge, totp.map(|_| &check as TwoStep), punch).map(|(r, w, _)| (r, w))
+}
+
+/// The viewer's side, for this computer's own connection or for someone else's (`Side::Viewer`).
+fn view(stream: TcpStream, password: &str, own: bool, punch: Option<Punch>) -> io::Result<(SealedReader, SealedWriter)> {
+    handshake_side(stream, Side::Viewer { password, own }, &now, None, punch).map(|(r, w, _)| (r, w))
 }
 
 /// Checks what a viewer gives for two-step sign-in: the authenticator app's code, or a trusted
@@ -822,7 +861,9 @@ pub type TwoStep<'a> = &'a dyn Fn(&str) -> bool;
 /// it asks to be let in), the agent the passwords it takes and whether it takes such requests
 /// now (`requests` says yes or no to each, once the exchange is made).
 enum Side<'a> {
-    Viewer(&'a str),
+    /// `own`: this computer's own connection, which shows its ID when asked; not one made for
+    /// someone else (a web gateway's visitor).
+    Viewer { password: &'a str, own: bool },
     /// `ids`: only some IDs come in (each shown with its device's key), as it says. `team`: a
     /// computer in a team takes tickets from its team server (`crate::team`).
     Agent { permanent: Option<&'a str>, one_time: Option<&'a str>, requests: Option<&'a dyn Fn() -> bool>, ids: Option<Ids<'a>>, team: Option<TeamCheck<'a>> },
@@ -992,17 +1033,18 @@ pub fn new_one_time() -> String {
 }
 
 fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoStep>, punch: Option<Punch>) -> io::Result<(SealedReader, SealedWriter, Came)> {
-    let viewer = matches!(side, Side::Viewer(_));
+    let viewer = matches!(side, Side::Viewer { .. });
+    let own = matches!(side, Side::Viewer { own: true, .. });
     let ids = match side {
         Side::Agent { ids, .. } => ids,
-        Side::Viewer(_) => None,
+        Side::Viewer { .. } => None,
     };
     // A viewer may be given the two-step code with the password.
     let (password, code) = match side {
-        Side::Viewer(p) => match p.split_once(CODE_SEP) {
-            Some((p, c)) => (p, Some(c.trim())),
-            None => (p, None),
-        },
+        Side::Viewer { password: p, .. } => {
+            let given = Given::of(p);
+            (given.password, given.second)
+        }
         Side::Agent { .. } => ("", None),
     };
     let (a, b) = (Identity::new(b"sshremote viewer"), Identity::new(b"sshremote agent"));
@@ -1040,7 +1082,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
     // The agent's answer to a request, decided when it is committed.
     let mut answer: Option<&[u8]> = None;
     let (state, msg, theirs, mut came) = match side {
-        Side::Viewer(_) if password.starts_with(TEAM_MARK) => {
+        Side::Viewer { .. } if password.starts_with(TEAM_MARK) => {
             let (ticket, tag) = password[TEAM_MARK.len()..].split_once(TEAM_MARK).ok_or_else(|| io::Error::other("bad team ticket"))?;
             if ticket.len() > TICKET_MOST {
                 return Err(io::Error::other("the team ticket is too long"));
@@ -1069,7 +1111,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
             let t = crate::team::Ticket::decode(ticket).ok_or_else(|| io::Error::other("bad team ticket"))?;
             (state, msg, theirs, Came::Team(t))
         }
-        Side::Viewer(_) => {
+        Side::Viewer { .. } => {
             let once = looks_one_time(password);
             let request = password.trim().is_empty();
             let given = if once {
@@ -1307,7 +1349,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         // A computer that lets in only some IDs: this one's shown.
         if got == WHO {
             // A team ticket is made for this device, which shows itself for it.
-            got = show_who(&mut r, &mut w, &hk, matches!(came, Came::Team(_)) || !crate::transport::for_others())?;
+            got = show_who(&mut r, &mut w, &hk, matches!(came, Came::Team(_)) || own)?;
         }
     } else if let Came::Request(_) = &came {
         // No password to check (and no guess to count): the request is taken or not, and the
@@ -1352,7 +1394,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
             let right = judge(&mut || {
                 r.open(&ct).is_ok_and(|c| {
                     let c = String::from_utf8_lossy(&c);
-                    token.set(c.starts_with(TRUST_MARK));
+                    token.set(trust_token(&c).is_some());
                     check(&c)
                 })
             })?;
@@ -1458,7 +1500,7 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         }
         let _ = s.set_read_timeout(Some(VERDICT_LIMIT + Duration::from_secs(15)));
         let peer = s.peer_addr().ok();
-        let pair = match handshake(s, password, true, &now) {
+        let pair = match view(s, password, !crate::transport::for_others(), None) {
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Straight::Refused(d.clone(), e.to_string()),
             Err(_) => continue,
@@ -1549,7 +1591,7 @@ fn seen_at(addr: &Address, others: &[String]) -> Address {
 /// A computer of the person's team (the password is `TEAM_MARK`, maybe with a code or token
 /// joined, which a ticket does not need): a fresh ticket from the team server, at each connection.
 fn with_ticket<'a>(addr: &Address, password: &'a str) -> Result<std::borrow::Cow<'a, str>, String> {
-    if password.split(CODE_SEP).next() == Some(TEAM_MARK) {
+    if Given::of(password).password == TEAM_MARK {
         // The person's own team sign-in is theirs alone, never a web gateway's visitors'.
         if crate::transport::for_others() {
             return Err("wrong password".into());
@@ -1584,7 +1626,7 @@ pub fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWr
     let local = s.peer_addr().is_ok_and(|a| a.ip().is_loopback());
     // Nor through a proxy: everything goes its way then.
     let punch = (straight_paths() && !local && !lost_lately(&addr.id) && crate::proxy::none()).then(|| Punch { viewer: true, relay: addr.relay.clone(), id: addr.id.clone(), udp: true });
-    let pair = handshake_2fa(s, password, true, &now, None, punch).map_err(|e| e.to_string())?;
+    let pair = view(s, password, !crate::transport::for_others(), punch).map_err(|e| e.to_string())?;
     // The agent answers a ping every second: two minutes of nothing is a dead path (a network
     // change, a NAT mapping dropped), and the viewer reconnects instead of freezing.
     pair.1.ender().set_idle_limit(Duration::from_secs(120));

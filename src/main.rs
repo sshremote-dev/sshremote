@@ -310,8 +310,7 @@ fn parse_client(args: &[String]) -> Result<options::Options, String> {
     let _ = code;
     #[cfg(feature = "remote")]
     if let (Some(c), Some(p)) = (code, o.password.as_mut()) {
-        p.push(net::CODE_SEP);
-        p.push_str(c.trim());
+        *p = net::Given::join(p, c.trim());
     }
     if o.capture.is_empty() {
         o.capture = if o.local && !here { "synthetic" } else { "auto" }.into();

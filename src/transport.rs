@@ -124,10 +124,10 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
         let trust = crate::vault::trust_name(&crate::access::address(&addr.id, &addr.relay));
         // Only with a password: a request gives none, and the token is never handed to whoever
         // answers one.
-        let asked = password.split(crate::net::CODE_SEP).next().is_none_or(str::is_empty);
+        let asked = crate::net::Given::of(password).password.is_empty();
         let token = (own && !asked).then(|| crate::vault::get(&trust)).flatten().filter(|t| !t.trim().is_empty());
         let given = match &token {
-            Some(t) => format!("{}{}{}{t}", password.split(crate::net::CODE_SEP).next().unwrap_or(""), crate::net::CODE_SEP, crate::net::TRUST_MARK),
+            Some(t) => crate::net::Given::trusted(crate::net::Given::of(password).password, t),
             None => password.clone(),
         };
         let ((r, w), way) = match crate::net::connect_via(addr, &given, &proven, &found, &relays) {
@@ -135,7 +135,7 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
             // goes instead, else it is asked.
             Err(e) if token.is_some() && e == crate::net::NOT_TRUSTED => {
                 let _ = crate::vault::delete(&trust);
-                let typed = password.split_once(crate::net::CODE_SEP).is_some_and(|(_, c)| !c.trim().is_empty());
+                let typed = crate::net::Given::of(password).second.is_some_and(|c| !c.is_empty());
                 if !typed {
                     return Err(e);
                 }
