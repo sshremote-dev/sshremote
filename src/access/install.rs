@@ -293,7 +293,7 @@ pub fn service_control(start: bool) -> Result<(), String> {
     {
         let args = [verb.to_string(), crate::service::NAME.to_string()];
         if crate::admin::elevated() {
-            let s = Command::new("sc.exe").args(&args).output().map_err(|e| e.to_string())?;
+            let s = crate::sys::quiet(Command::new("sc.exe").args(&args)).output().map_err(|e| e.to_string())?;
             // 1056: already running; 1062: not running. Either way it is as asked.
             let code = s.status.code().unwrap_or(-1);
             return if s.status.success() || code == 1056 || code == 1062 { Ok(()) } else { Err(format!("sc {verb}: {}", String::from_utf8_lossy(&s.stdout).trim())) };

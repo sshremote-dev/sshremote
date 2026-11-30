@@ -510,7 +510,7 @@ fn boot(native: eframe::NativeOptions, make: impl FnOnce(&eframe::CreationContex
     crate::exthost::stop_all();
     // Updated and asked to start again: the new version, once this one has let go of everything.
     if let Some(exe) = home::RESTART.get() {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = crate::sys::quiet(&mut std::process::Command::new(exe)).spawn();
     }
     r
 }

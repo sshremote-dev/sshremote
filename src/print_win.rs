@@ -19,8 +19,10 @@ use crate::sys::wide;
 const PIPE: &str = r"\\.\pipe\sshremote-print";
 
 fn powershell(script: &str) -> Result<String, String> {
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    // Run from the window, which has no console to share: none flashes up for it.
+    let out = crate::sys::quiet(&mut cmd)
         .output()
         .map_err(|e| format!("PowerShell: {e}"))?;
     if out.status.success() {

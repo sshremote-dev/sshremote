@@ -73,7 +73,7 @@ pub(crate) fn frame() {
 #[cfg(windows)]
 unsafe extern "system" fn crashed(_: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
     use windows_sys::Win32::System::Environment::{GetCommandLineW, SetEnvironmentVariableW};
-    use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     const CONTINUE_SEARCH: i32 = 0;
     const EXECUTE_HANDLER: i32 = 1;
     if DRAWN.load(Ordering::Relaxed) || LAST_TRY.load(Ordering::Relaxed) {
@@ -94,7 +94,7 @@ unsafe extern "system" fn crashed(_: *const windows_sys::Win32::System::Diagnost
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        CreateProcessW(std::ptr::null(), copy.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null(), &si, &mut pi);
+        CreateProcessW(std::ptr::null(), copy.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NO_WINDOW, std::ptr::null(), std::ptr::null(), &si, &mut pi);
     }
     EXECUTE_HANDLER
 }

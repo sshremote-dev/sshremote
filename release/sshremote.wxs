@@ -55,19 +55,30 @@
          program's own update does, so the new one goes in without a restart; the next install
          or start removes it, and an uninstall after its files. -->
     <CustomAction Id="SetCmd" Property="CMDEXE" Value="[System64Folder]cmd.exe"/>
+    <!-- From Windows 10 1809 on, with no console window flashing up for it. (Not for the undoing,
+         whose quotes it would take apart.) -->
+    <Property Id="WINBUILD">
+      <RegistrySearch Id="WindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Win64="yes"/>
+    </Property>
+    <CustomAction Id="SetHeadless" Property="CMDEXE" Value="[System64Folder]conhost.exe"/>
+    <CustomAction Id="SetHeadlessArgs" Property="CMDARGS" Value="--headless [System64Folder]cmd.exe "/>
     <!-- Undone if the install rolls back (a step after it failed): the program moved aside comes
          back, the newest first, as Windows Installer knows nothing of the move. -->
-    <CustomAction Id="UndoMoveAside" Property="CMDEXE" ExeCommand="/c for /f &quot;delims=&quot; %f in ('dir /b /o-d &quot;[INSTALLDIR]sshremote-*.old.exe&quot; 2^&gt;nul') do if not exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]%f&quot; &quot;[INSTALLDIR]sshremote.exe&quot;" Execute="rollback" Impersonate="no" Return="ignore"/>
-    <CustomAction Id="MoveAside" Property="CMDEXE" ExeCommand="/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
-    <CustomAction Id="MoveAsideToRemove" Property="CMDEXE" ExeCommand="/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
-    <CustomAction Id="CleanUp" Property="CMDEXE" ExeCommand="/c ping -n 6 127.0.0.1 &gt;nul &amp; del /f /q &quot;[INSTALLDIR]sshremote*.old.exe&quot; &amp; rmdir &quot;[INSTALLDIR]&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
+    <CustomAction Id="SetPlainCmd" Property="PLAINCMD" Value="[System64Folder]cmd.exe"/>
+    <CustomAction Id="UndoMoveAside" Property="PLAINCMD" ExeCommand="/c for /f &quot;delims=&quot; %f in ('dir /b /o-d &quot;[INSTALLDIR]sshremote-*.old.exe&quot; 2^&gt;nul') do if not exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]%f&quot; &quot;[INSTALLDIR]sshremote.exe&quot;" Execute="rollback" Impersonate="no" Return="ignore"/>
+    <CustomAction Id="MoveAside" Property="CMDEXE" ExeCommand="[CMDARGS]/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
+    <CustomAction Id="MoveAsideToRemove" Property="CMDEXE" ExeCommand="[CMDARGS]/c if exist &quot;[INSTALLDIR]sshremote.exe&quot; move /y &quot;[INSTALLDIR]sshremote.exe&quot; &quot;[INSTALLDIR]sshremote-%RANDOM%.old.exe&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
+    <CustomAction Id="CleanUp" Property="CMDEXE" ExeCommand="[CMDARGS]/c ping -n 6 127.0.0.1 &gt;nul &amp; del /f /q &quot;[INSTALLDIR]sshremote*.old.exe&quot; &amp; rmdir &quot;[INSTALLDIR]&quot;" Execute="deferred" Impersonate="no" Return="ignore"/>
     <CustomAction Id="AfterInstall" FileKey="sshremote.exe" ExeCommand="--msi installed &quot;[SERVICE]&quot; &quot;[AUTOUPDATE]&quot;" Execute="deferred" Impersonate="no" Return="check"/>
-    <CustomAction Id="JoinTeam" FileKey="sshremote.exe" ExeCommand="team join &quot;[TEAM_URL]&quot; &quot;[TEAM_TOKEN]&quot;" Execute="deferred" Impersonate="no" Return="check"/>
+    <CustomAction Id="JoinTeam" FileKey="sshremote.exe" ExeCommand="--no-console team join &quot;[TEAM_URL]&quot; &quot;[TEAM_TOKEN]&quot;" Execute="deferred" Impersonate="no" Return="check"/>
     <CustomAction Id="BeforeRemove" FileKey="sshremote.exe" ExeCommand="--msi removing" Execute="deferred" Impersonate="no" Return="ignore"/>
     <!-- Numbered, as wixl places them: InstallInitialize is 1500, RemoveFiles 3500, InstallFiles
          4000, InstallFinalize 6600. -->
     <InstallExecuteSequence>
-      <Custom Action="SetCmd" Sequence="1499"/>
+      <Custom Action="SetPlainCmd" Sequence="1496"/>
+      <Custom Action="SetCmd" Sequence="1497"/>
+      <Custom Action="SetHeadless" Sequence="1498">WINBUILD &gt;= 17763</Custom>
+      <Custom Action="SetHeadlessArgs" Sequence="1499">WINBUILD &gt;= 17763</Custom>
       <Custom Action="UndoMoveAside" Sequence="1501">OLDER_FOUND OR (Installed AND NOT REMOVE)</Custom>
       <Custom Action="MoveAside" Sequence="1502">OLDER_FOUND OR (Installed AND NOT REMOVE)</Custom>
       <Custom Action="BeforeRemove" Sequence="3490">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>

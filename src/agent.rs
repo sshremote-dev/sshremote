@@ -371,7 +371,7 @@ fn open_viewer_here(address: &str, password: &str) -> Result<(), String> {
         }
     }
     // A window of its own, there after this session ends.
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = crate::sys::quiet(&mut cmd).spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().ok_or("no input")?;
     writeln!(stdin, "{password}").map_err(|e| e.to_string())
 }
