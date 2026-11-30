@@ -191,6 +191,136 @@ impl Remote {
             self.view_only = false;
         }
         if screen {
+            self.screen_items(ui, action);
+        }
+        // The terminal under the screen, in a pane too, as with the chat; files have none.
+        if self.mode() != crate::gui::workspace::PaneMode::Files {
+            self.term_button(ui, action);
+        }
+        let chat_glyph = if self.chat.unread > 0 { format!("{} {}", ic::CHAT, self.chat.unread) } else { ic::CHAT.into() };
+        let chat_tip = t!("Chat with the person at the SSH host's screen");
+        let shot_tip = t!("Screenshot: save the SSH host's screen as a PNG in Pictures");
+        let (pause_glyph, pause_tip) = if self.pause.on {
+            (ic::PLAY, t!("Resume the picture"))
+        } else {
+            (ic::PAUSE, t!("Pause the picture to save traffic; fetch single frames when needed"))
+        };
+        // Chat is with the person at the screen: shown with the screen only.
+        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, chat_tip, self.chat.open.is_some()).clicked();
+        let shot = screen && icon(ui, ic::CAMERA, shot_tip, false).clicked();
+        // Recording: the button shows how long it has gone on.
+        if screen {
+            let tip = match &self.recording {
+                Some(r) => {
+                    let s = r.started.elapsed().as_secs();
+                    t!("Recording for {}: click to stop and save it", format!("{}:{:02}", s / 60, s % 60))
+                }
+                None => t!("Record the screen to a video file (MP4, in Videos)").to_string(),
+            };
+            let b = tool_button(ic::RECORD, self.recording.is_some());
+            let b = if self.recording.is_some() { b.fill(crate::gui::bad().gamma_multiply(0.35)) } else { b };
+            if ui.add(b).on_hover_text(tip).clicked() {
+                *action = Some(Box::new(|r, _| {
+                    r.toggle_recording();
+                    Ok(())
+                }));
+            }
+        }
+        // Paused: the play button shows as on, so the frozen state is plain to see.
+        let (mut pause, mut frame, mut helper) = (false, false, false);
+        if screen {
+            let b = tool_button(pause_glyph, self.pause.on);
+            pause = ui.add(b).on_hover_text(pause_tip).clicked();
+            frame = self.pause.on && icon(ui, ic::ARROW_CLOCKWISE, t!("Fetch one frame"), false).clicked();
+        }
+
+        // A voice call with the person at that computer: started, called off while it rings, hung up.
+        if screen && crate::modules::on("sound") {
+            use crate::chat::{CALL_RINGING, CALL_TALKING};
+            let (glyph, tip, on) = match self.call.state {
+                CALL_TALKING => (ic::PHONE_HANG_UP, t!("Hang up"), true),
+                CALL_RINGING => (ic::PHONE, t!("Calling\u{2026} (click to call off)"), true),
+                _ => (ic::PHONE, t!("Call the person at that computer: talk through the microphones"), false),
+            };
+            if icon(ui, glyph, tip, on).clicked() {
+                *action = Some(Box::new(|r, _| r.toggle_call()));
+            }
+        }
+        let mut sound = self.sound.is_some();
+        let mut sound_clicked = false;
+        // The screen's options (view only, sound, system keys...): only where the screen is shown.
+        if screen {
+            let more = icon_menu(ui, ic::GEAR, |ui| {
+                ui.label(RichText::new(t!("This connection")).strong());
+                if self.mirror {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut true, t!("View only"))).on_disabled_hover_text(t!("This computer's own screen: keys and clicks would come back to this window"));
+                } else {
+                    ui.checkbox(&mut self.view_only, t!("View only")).on_hover_text(t!("Watch without sending keys, clicks or the wheel"));
+                }
+                ui.checkbox(&mut self.share_clipboard, t!("Share clipboard")).on_hover_text(t!("Copied text goes both ways"));
+                if !self.mirror && !self.web && ui.checkbox(&mut self.games.on, t!("Mouse for games")).on_hover_text(t!("The pointer is held in this window and its movement goes to the host, for games that turn with the mouse. Click the picture to hold it; Ctrl+Alt lets it go")).changed() {
+                    // Held at once, from the menu: Ctrl+Alt or this again lets it go.
+                    self.games.held = self.games.on;
+                    if self.games.on {
+                        self.notify(t!("The mouse is held for the game: Ctrl+Alt lets it go"));
+                    }
+                }
+                if crate::modules::on("sound") {
+                    sound_clicked = ui.checkbox(&mut sound, t!("Sound (about 8 KB/s)")).clicked();
+                }
+                if cfg!(windows) {
+                    let tip = t!("While this screen is the active pane, Win, Alt+Tab, Alt+Esc, Ctrl+Esc and Print Screen go to the SSH host instead of this PC");
+                    ui.checkbox(&mut self.grab_keys, t!("Send system keys")).on_hover_text(tip);
+                } else if cfg!(target_os = "linux") {
+                    let tip = t!("While this screen is the active pane and the pointer is over it, Super, Alt+Tab and the desktop's other shortcuts go to the SSH host instead of this computer");
+                    ui.checkbox(&mut self.grab_keys, t!("Send system keys")).on_hover_text(tip);
+                }
+                ui.separator();
+                if ui.button(t!("Repaint the whole screen")).clicked() {
+                    *action = Some(Box::new(|r, _| r.menu('r')));
+                    ui.close();
+                }
+                // A GNOME host shows single windows and programs with its helper only.
+                if self.label.ends_with("gnome") {
+                    let tip = t!("Lets you share one window or program of this GNOME host; it starts at the host's next login");
+                    if ui.button(format!("{}  {}", ic::DOWNLOAD, t!("Install the window helper on this host"))).on_hover_text(tip).clicked() {
+                        helper = true;
+                        ui.close();
+                    }
+                }
+            });
+            more.on_hover_text(t!("Options"));
+        }
+        if helper {
+            // The answer shows in the window chooser, opened on its windows' page.
+            *action = Some(Box::new(|r, _| {
+                r.picking.chooser = Some((None, 1));
+                r.send(ToAgent::InstallHelper)
+            }));
+        }
+        if chat {
+            *action = Some(Box::new(|r, _| {
+                r.toggle_chat();
+                Ok(())
+            }));
+        }
+        if shot {
+            *action = Some(Box::new(|r, _| r.send(ToAgent::Snapshot)));
+        }
+        if pause {
+            let on = !self.pause.on;
+            *action = Some(Box::new(move |r, _| r.set_paused(on)));
+        }
+        if frame {
+            *action = Some(Box::new(|r, _| r.send(ToAgent::Refresh)));
+        }
+        if sound_clicked {
+            *action = Some(Box::new(move |r, _| r.set_sound(sound)));
+        }
+    }
+
+    /// What a pane showing the screen has: what is shared, the display, its screens, the way in, sharing and keys.
+    fn screen_items(&mut self, ui: &mut egui::Ui, action: &mut Option<Deferred>) {
         if self.picking.sharing.0 != 0 {
             let name: String = crate::lang::tr_msg(&self.picking.sharing.1).chars().take(18).collect();
             let chip = egui::Button::new(RichText::new(format!("{}  {name}  {}", ic::APP_WINDOW, ic::X)).small())
@@ -206,7 +336,41 @@ impl Remote {
             }
         }
         ui.separator();
+        self.display_menu(ui, action);
+        self.screen_buttons(ui, action);
 
+        // By ID: through the relay, or straight once a path through the routers was found.
+        if let Some(path) = self.sess.straight() {
+            let (glyph, color, tip) = match path {
+                Some(a) => (ic::LIGHTNING, crate::gui::good(), t!("Straight to the computer ({}), past the relay; sealed end to end", a)),
+                None => (
+                    ic::GLOBE,
+                    ui.visuals().weak_text_color(),
+                    t!("Through the relay, sealed end to end (it sees no picture or key press); a straight path is taken when one is found").to_string(),
+                ),
+            };
+            ui.label(egui::RichText::new(glyph).size(16.0).color(color)).on_hover_text(tip);
+        }
+        // The person at a computer reached by its ID keeps some things from this viewer.
+        if self.allowed != crate::grant::ALL {
+            let tip = t!("The person at that computer lets you use: {}", crate::grant::shown(self.allowed));
+            ui.label(egui::RichText::new(ic::SHIELD).size(17.0).color(crate::gui::warn())).on_hover_text(tip);
+        }
+        if icon(ui, ic::APP_WINDOW, t!("Share: the entire screen, one window or one application"), self.picking.sharing.0 != 0)
+            .clicked()
+        {
+            *action = Some(Box::new(|r, _| {
+                r.picking.chooser = Some((None, if r.picking.sharing.0 == 0 { 0 } else { 1 }));
+                r.send(ToAgent::ListWindows)
+            }));
+        }
+        self.keys_menu(ui, action);
+        self.computer_menu(ui, action);
+        ui.separator();
+    }
+
+    /// The display menu: quality, size and the screen's resolution.
+    fn display_menu(&mut self, ui: &mut egui::Ui, action: &mut Option<Deferred>) {
         let display = icon_menu(ui, ic::MONITOR, |ui| {
             ui.label(RichText::new(t!("Quality of this connection")).strong());
             let auto = self.ctl.auto.is_some();
@@ -374,7 +538,10 @@ impl Remote {
             _ => t!("Display: {}; view {}", describe, fit),
         };
         display.on_hover_text(tip);
+    }
 
+    /// The host's screens: a button each when they are few, and a menu of them.
+    fn screen_buttons(&mut self, ui: &mut egui::Ui, action: &mut Option<Deferred>) {
         // A few screens: one button each, the one shown lit, as RustDesk has them.
         let screens: Vec<usize> = self.screens.list.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).collect();
         if (2..=4).contains(&screens.len()) {
@@ -476,32 +643,10 @@ impl Remote {
             });
             screens.on_hover_text(t!("Its screens: {} of {} shows here; Ctrl+Alt+Shift+1, 2, ... picks one", self.screens.current + 1, self.screens.list.len()));
         }
+    }
 
-        // By ID: through the relay, or straight once a path through the routers was found.
-        if let Some(path) = self.sess.straight() {
-            let (glyph, color, tip) = match path {
-                Some(a) => (ic::LIGHTNING, crate::gui::good(), t!("Straight to the computer ({}), past the relay; sealed end to end", a)),
-                None => (
-                    ic::GLOBE,
-                    ui.visuals().weak_text_color(),
-                    t!("Through the relay, sealed end to end (it sees no picture or key press); a straight path is taken when one is found").to_string(),
-                ),
-            };
-            ui.label(egui::RichText::new(glyph).size(16.0).color(color)).on_hover_text(tip);
-        }
-        // The person at a computer reached by its ID keeps some things from this viewer.
-        if self.allowed != crate::grant::ALL {
-            let tip = t!("The person at that computer lets you use: {}", crate::grant::shown(self.allowed));
-            ui.label(egui::RichText::new(ic::SHIELD).size(17.0).color(crate::gui::warn())).on_hover_text(tip);
-        }
-        if icon(ui, ic::APP_WINDOW, t!("Share: the entire screen, one window or one application"), self.picking.sharing.0 != 0)
-            .clicked()
-        {
-            *action = Some(Box::new(|r, _| {
-                r.picking.chooser = Some((None, if r.picking.sharing.0 == 0 { 0 } else { 1 }));
-                r.send(ToAgent::ListWindows)
-            }));
-        }
+    /// Special keys to send, as the host's system names them.
+    fn keys_menu(&mut self, ui: &mut egui::Ui, action: &mut Option<Deferred>) {
         let mac = self.sess.backend == "mac";
         let keys = icon_menu(ui, ic::KEYBOARD, |ui| {
             // A Mac's own shortcuts there, named as macOS names them (the keys as that Mac has them).
@@ -626,11 +771,10 @@ impl Remote {
             }
         });
         keys.on_hover_text(t!("Send special keys"));
-        self.computer_menu(ui, action);
-        ui.separator();
-        }
-        // The terminal under the screen, in a pane too, as with the chat; files have none.
-        if self.mode() != crate::gui::workspace::PaneMode::Files {
+    }
+
+    /// The terminal: under the screen, in its place, or in a window of its own.
+    fn term_button(&mut self, ui: &mut egui::Ui, action: &mut Option<Deferred>) {
         let (glyph, tip) = if self.term.inline && self.term.window.is_some() {
             (ic::MONITOR, t!("Back to the remote screen, with the terminal under it"))
         } else {
@@ -694,127 +838,6 @@ impl Remote {
                 ui.close();
             }
         });
-        }
-        let chat_glyph = if self.chat.unread > 0 { format!("{} {}", ic::CHAT, self.chat.unread) } else { ic::CHAT.into() };
-        let chat_tip = t!("Chat with the person at the SSH host's screen");
-        let shot_tip = t!("Screenshot: save the SSH host's screen as a PNG in Pictures");
-        let (pause_glyph, pause_tip) = if self.pause.on {
-            (ic::PLAY, t!("Resume the picture"))
-        } else {
-            (ic::PAUSE, t!("Pause the picture to save traffic; fetch single frames when needed"))
-        };
-        // Chat is with the person at the screen: shown with the screen only.
-        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, chat_tip, self.chat.open.is_some()).clicked();
-        let shot = screen && icon(ui, ic::CAMERA, shot_tip, false).clicked();
-        // Recording: the button shows how long it has gone on.
-        if screen {
-            let tip = match &self.recording {
-                Some(r) => {
-                    let s = r.started.elapsed().as_secs();
-                    t!("Recording for {}: click to stop and save it", format!("{}:{:02}", s / 60, s % 60))
-                }
-                None => t!("Record the screen to a video file (MP4, in Videos)").to_string(),
-            };
-            let b = tool_button(ic::RECORD, self.recording.is_some());
-            let b = if self.recording.is_some() { b.fill(crate::gui::bad().gamma_multiply(0.35)) } else { b };
-            if ui.add(b).on_hover_text(tip).clicked() {
-                *action = Some(Box::new(|r, _| {
-                    r.toggle_recording();
-                    Ok(())
-                }));
-            }
-        }
-        // Paused: the play button shows as on, so the frozen state is plain to see.
-        let (mut pause, mut frame, mut helper) = (false, false, false);
-        if screen {
-            let b = tool_button(pause_glyph, self.pause.on);
-            pause = ui.add(b).on_hover_text(pause_tip).clicked();
-            frame = self.pause.on && icon(ui, ic::ARROW_CLOCKWISE, t!("Fetch one frame"), false).clicked();
-        }
-
-        // A voice call with the person at that computer: started, called off while it rings, hung up.
-        if screen && crate::modules::on("sound") {
-            use crate::chat::{CALL_RINGING, CALL_TALKING};
-            let (glyph, tip, on) = match self.call.state {
-                CALL_TALKING => (ic::PHONE_HANG_UP, t!("Hang up"), true),
-                CALL_RINGING => (ic::PHONE, t!("Calling\u{2026} (click to call off)"), true),
-                _ => (ic::PHONE, t!("Call the person at that computer: talk through the microphones"), false),
-            };
-            if icon(ui, glyph, tip, on).clicked() {
-                *action = Some(Box::new(|r, _| r.toggle_call()));
-            }
-        }
-        let mut sound = self.sound.is_some();
-        let mut sound_clicked = false;
-        // The screen's options (view only, sound, system keys...): only where the screen is shown.
-        if screen {
-            let more = icon_menu(ui, ic::GEAR, |ui| {
-                ui.label(RichText::new(t!("This connection")).strong());
-                if self.mirror {
-                    ui.add_enabled(false, egui::Checkbox::new(&mut true, t!("View only"))).on_disabled_hover_text(t!("This computer's own screen: keys and clicks would come back to this window"));
-                } else {
-                    ui.checkbox(&mut self.view_only, t!("View only")).on_hover_text(t!("Watch without sending keys, clicks or the wheel"));
-                }
-                ui.checkbox(&mut self.share_clipboard, t!("Share clipboard")).on_hover_text(t!("Copied text goes both ways"));
-                if !self.mirror && !self.web && ui.checkbox(&mut self.games.on, t!("Mouse for games")).on_hover_text(t!("The pointer is held in this window and its movement goes to the host, for games that turn with the mouse. Click the picture to hold it; Ctrl+Alt lets it go")).changed() {
-                    // Held at once, from the menu: Ctrl+Alt or this again lets it go.
-                    self.games.held = self.games.on;
-                    if self.games.on {
-                        self.notify(t!("The mouse is held for the game: Ctrl+Alt lets it go"));
-                    }
-                }
-                if crate::modules::on("sound") {
-                    sound_clicked = ui.checkbox(&mut sound, t!("Sound (about 8 KB/s)")).clicked();
-                }
-                if cfg!(windows) {
-                    let tip = t!("While this screen is the active pane, Win, Alt+Tab, Alt+Esc, Ctrl+Esc and Print Screen go to the SSH host instead of this PC");
-                    ui.checkbox(&mut self.grab_keys, t!("Send system keys")).on_hover_text(tip);
-                } else if cfg!(target_os = "linux") {
-                    let tip = t!("While this screen is the active pane and the pointer is over it, Super, Alt+Tab and the desktop's other shortcuts go to the SSH host instead of this computer");
-                    ui.checkbox(&mut self.grab_keys, t!("Send system keys")).on_hover_text(tip);
-                }
-                ui.separator();
-                if ui.button(t!("Repaint the whole screen")).clicked() {
-                    *action = Some(Box::new(|r, _| r.menu('r')));
-                    ui.close();
-                }
-                // A GNOME host shows single windows and programs with its helper only.
-                if self.label.ends_with("gnome") {
-                    let tip = t!("Lets you share one window or program of this GNOME host; it starts at the host's next login");
-                    if ui.button(format!("{}  {}", ic::DOWNLOAD, t!("Install the window helper on this host"))).on_hover_text(tip).clicked() {
-                        helper = true;
-                        ui.close();
-                    }
-                }
-            });
-            more.on_hover_text(t!("Options"));
-        }
-        if helper {
-            // The answer shows in the window chooser, opened on its windows' page.
-            *action = Some(Box::new(|r, _| {
-                r.picking.chooser = Some((None, 1));
-                r.send(ToAgent::InstallHelper)
-            }));
-        }
-        if chat {
-            *action = Some(Box::new(|r, _| {
-                r.toggle_chat();
-                Ok(())
-            }));
-        }
-        if shot {
-            *action = Some(Box::new(|r, _| r.send(ToAgent::Snapshot)));
-        }
-        if pause {
-            let on = !self.pause.on;
-            *action = Some(Box::new(move |r, _| r.set_paused(on)));
-        }
-        if frame {
-            *action = Some(Box::new(|r, _| r.send(ToAgent::Refresh)));
-        }
-        if sound_clicked {
-            *action = Some(Box::new(move |r, _| r.set_sound(sound)));
-        }
     }
 }
 
