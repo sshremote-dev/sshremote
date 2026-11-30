@@ -323,7 +323,7 @@ mod imp {
                 }
                 return Ok(None);
             };
-            crate::capture::gnome::to_image(&s).map(Some)
+            crate::capture::gstpipe::to_image(&s).map(Some)
         }
     }
 }

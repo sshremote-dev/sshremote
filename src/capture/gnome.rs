@@ -6,11 +6,12 @@ use std::collections::HashMap;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use futures_util::StreamExt;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
+use super::gstpipe::{Pipe, pipeline, to_image};
+use super::session_env::ensure_env;
 use super::region::{self, R};
 use super::{Capture, Image, Input, Monitor, NEEDS_HELPER, Pixels, Share, WindowInfo};
 use crate::proto::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
@@ -114,219 +115,10 @@ fn err(what: &str) -> impl Fn(zbus::Error) -> String + '_ {
     move |e| format!("GNOME {what} failed: {e}")
 }
 
-/// An SSH login has no session bus variables; point them at the user's desktop session.
-pub fn ensure_env() {
-    let uid = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find(|l| l.starts_with("Uid:")).and_then(|l| l.split_whitespace().nth(1)).map(str::to_owned)
-        })
-        .unwrap_or_else(|| "1000".into());
-    let run = format!("/run/user/{uid}");
-    // SAFETY: called at startup before other threads use the environment.
-    unsafe {
-        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            std::env::set_var("XDG_RUNTIME_DIR", &run);
-        }
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={run}/bus"));
-        }
-    }
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("XAUTHORITY").is_some() {
-        return;
-    }
-    // Asked once: a session without an X authority would otherwise ask at every monitor or share.
-    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // The desktop session's display (Xwayland is not always :0) and its X authority come from the user manager.
-    let env = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output();
-    if let Ok(out) = env {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some((k @ ("DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XDG_CURRENT_DESKTOP" | "XDG_SESSION_TYPE"), v)) = line.split_once('=')
-                && std::env::var_os(k).is_none()
-            {
-                // SAFETY: as above.
-                unsafe { std::env::set_var(k, v) };
-            }
-        }
-    }
-    // A desktop that tells the user manager nothing (some X11 ones): the session's own programs
-    // know their display.
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        for (k, v) in session_env(&uid) {
-            if std::env::var_os(&k).is_none() {
-                // SAFETY: as above.
-                unsafe { std::env::set_var(k, v) };
-            }
-        }
-    }
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        let run = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| run.clone().into());
-        if let Some(socket) = wayland_socket(&run) {
-            // SAFETY: as above.
-            unsafe {
-                std::env::set_var("WAYLAND_DISPLAY", socket);
-                if std::env::var_os("XDG_SESSION_TYPE").is_none() {
-                    std::env::set_var("XDG_SESSION_TYPE", "wayland");
-                }
-            }
-        }
-    }
-}
-
-/// The programs a desktop session runs (its shell, compositor, session manager or panel), each
-/// with the desktop it tells of: only theirs tell the desktop's display; any other (a test's
-/// Xvfb) could point somewhere else.
-const DESKTOPS: &[(&str, &str)] = &[
-    ("gnome-shell", "GNOME"), ("gnome-session-b", "GNOME"), ("xfce4-session", "XFCE"), ("xfwm4", "XFCE"), ("xfce4-panel", "XFCE"),
-    ("plasmashell", "KDE"), ("kwin_x11", "KDE"), ("kwin_wayland", "KDE"), ("ksmserver", "KDE"), ("lxqt-session", "LXQt"),
-    ("lxqt-panel", "LXQt"), ("openbox", ""), ("mate-session", "MATE"), ("marco", "MATE"), ("mate-panel", "MATE"),
-    ("cinnamon", "X-Cinnamon"), ("cinnamon-sessio", "X-Cinnamon"), ("muffin", "X-Cinnamon"), ("budgie-wm", "Budgie:GNOME"),
-    ("budgie-panel", "Budgie:GNOME"), ("i3", "i3"), ("sway", "sway"), ("swaybar", "sway"), ("swaybg", "sway"), ("Hyprland", "Hyprland"),
-    ("cosmic-comp", "COSMIC"), ("cosmic-session", "COSMIC"), ("cosmic-panel", "COSMIC"), ("labwc", "labwc"), ("wayfire", "wayfire"),
-    ("river", "river"), ("niri", "niri"), ("waybar", ""),
-];
-
-/// The display variables of this user's desktop session, as its own programs have them: the
-/// newest one that knows its display, else the newest at all (a compositor's own start has no
-/// display yet); the desktop's name from which program it is when none says it.
-fn session_env(uid: &str) -> Vec<(String, String)> {
-    const WANTED: [&str; 5] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"];
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-    // (knows its display, pid): the best first.
-    type Vars = Vec<(String, String)>;
-    let mut best: Option<((bool, u64), Vars)> = None;
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
-        let Some(&(_, name)) = std::fs::read_to_string(e.path().join("comm")).ok().and_then(|c| DESKTOPS.iter().find(|d| d.0 == c.trim())) else {
-            continue;
-        };
-        let mine = std::fs::read_to_string(e.path().join("status")).ok().is_some_and(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some(uid)));        let Some(env) = mine.then(|| std::fs::read(e.path().join("environ")).ok()).flatten() else { continue };
-        let vars: Vec<(String, String)> = env
-            .split(|b| *b == 0)
-            .filter_map(|kv| std::str::from_utf8(kv).ok()?.split_once('='))
-            .filter(|(k, _)| WANTED.contains(k))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        // Another session's, whose displays are not where this one looks for them.
-        let theirs = env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(b"XDG_RUNTIME_DIR="));
-        if let (Some(t), Some(ours)) = (theirs, std::env::var_os("XDG_RUNTIME_DIR"))
-            && t != ours.as_encoded_bytes()
-        {
-            continue;
-        }
-        let mut vars = vars;
-        if !name.is_empty() && !vars.iter().any(|(k, _)| k == "XDG_CURRENT_DESKTOP") {
-            vars.push(("XDG_CURRENT_DESKTOP".into(), name.into()));
-        }
-        let rank = (vars.iter().any(|(k, _)| k == "DISPLAY" || k == "WAYLAND_DISPLAY"), pid);
-        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
-            best = Some((rank, vars));
-        }
-    }
-    best.map(|(_, v)| v).unwrap_or_default()
-}
-
-/// The newest Wayland display of this user's that answers (`wayland-1`): a compositor whose
-/// display no program tells of.
-fn wayland_socket(run: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut found: Option<(std::time::SystemTime, String)> = None;
-    for e in std::fs::read_dir(run).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("wayland-") || name.ends_with(".lock") || !e.file_type().is_ok_and(|t| t.is_socket()) {
-            continue;
-        }
-        let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        if found.as_ref().is_none_or(|(w, _)| when > *w) && std::os::unix::net::UnixStream::connect(e.path()).is_ok() {
-            found = Some((when, name));
-        }
-    }
-    found.map(|(_, n)| n)
-}
-
-/// A capture pipeline; it stops when it goes (one dropped while playing keeps its threads and its
-/// PipeWire connection).
-pub(super) struct Pipe {
-    p: gst::Pipeline,
-    pub(super) sink: gst_app::AppSink,
-    src: gst::Element,
-    woken: std::sync::OnceLock<()>,
-}
-
-impl Pipe {
-    /// Has the agent woken as samples come, from now on; they stay to be pulled.
-    pub(super) fn wake_with(&self, wake: &super::Waker) {
-        self.woken.get_or_init(|| {
-            let wake = wake.clone();
-            let callbacks = gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |_| {
-                    super::wake(&wake);
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build();
-            self.sink.set_callbacks(callbacks);
-        });
-    }
-
-    /// The size the stream sends now, before any scaling here.
-    fn source_size(&self) -> Option<(usize, usize)> {
-        let caps = self.src.static_pad("src")?.current_caps()?;
-        let s = caps.structure(0)?;
-        Some((s.get::<i32>("width").ok()? as usize, s.get::<i32>("height").ok()? as usize))
-    }
-}
-
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        let _ = self.p.set_state(gst::State::Null);
-    }
-}
-
 /// A stream's first frame, from the reader that will read the rest.
 enum First {
     Own(super::pw::Stream, super::pw::Frame),
     Gst(Pipe, Image),
-}
-
-/// `source` is what pipewiresrc reads: "path=NODE", or "fd=FD path=NODE" for a portal stream.
-pub(super) fn pipeline(source: &str, size: Option<(usize, usize)>) -> Result<Pipe, String> {
-    let caps = match size {
-        Some((w, h)) => format!(",width={w},height={h},pixel-aspect-ratio=1/1"),
-        None => String::new(),
-    };
-    let desc = format!(
-        "pipewiresrc name=src {source} do-timestamp=true keepalive-time=250 \
-         ! queue leaky=downstream max-size-buffers=1 \
-         ! videoconvert n-threads=2 ! videoscale method=1 add-borders=false n-threads=2 \
-         ! video/x-raw,format=BGRx{caps} \
-         ! appsink name=sink max-buffers=1 drop=true sync=false"
-    );
-    let p = gst::parse::launch(&desc)
-        .map_err(|e| format!("GNOME capture pipeline: {e}"))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "GNOME capture pipeline is not a pipeline".to_string())?;
-    let sink =
-        p.by_name("sink").and_then(|s| s.downcast::<gst_app::AppSink>().ok()).ok_or("GNOME capture sink missing")?;
-    let src = p.by_name("src").ok_or("GNOME capture source missing")?;
-    let pipe = Pipe { p, sink, src, woken: std::sync::OnceLock::new() };
-    pipe.p.set_state(gst::State::Playing).map_err(|e| format!("GNOME capture did not start: {e}"))?;
-    Ok(pipe)
-}
-
-pub(super) fn to_image(sample: &gst::Sample) -> Result<Image, String> {
-    let caps = sample.caps().ok_or("frame without caps")?;
-    let info = gst_video::VideoInfo::from_caps(caps).map_err(|e| e.to_string())?;
-    let buf = sample.buffer().ok_or("frame without buffer")?;
-    let map = buf.map_readable().map_err(|e| e.to_string())?;
-    Ok(Image {
-        w: info.width() as usize,
-        h: info.height() as usize,
-        stride: info.stride()[0] as usize,
-        data: map.as_slice().to_vec(),
-    })
 }
 
 /// A window stream without crop information (older PipeWire): the frame minus pure black rows and

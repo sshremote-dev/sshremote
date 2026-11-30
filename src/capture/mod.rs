@@ -7,6 +7,8 @@ mod hdr;
 #[cfg(target_os = "linux")]
 mod gnome;
 #[cfg(target_os = "linux")]
+mod gstpipe;
+#[cfg(target_os = "linux")]
 mod headless;
 #[cfg(target_os = "linux")]
 pub(crate) use gnome::add_virtual as gnome_add_virtual;
@@ -27,6 +29,8 @@ mod kms;
 mod portal;
 #[cfg(target_os = "linux")]
 mod pw;
+#[cfg(target_os = "linux")]
+mod session_env;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
@@ -243,7 +247,7 @@ pub trait Capture {
 /// Points an ssh-started process at the desktop session's bus and runtime directory.
 #[cfg(target_os = "linux")]
 pub fn ensure_session_env() {
-    gnome::ensure_env();
+    session_env::ensure_env();
 }
 
 /// No screen: what a session has when this computer's screen cannot be shared (a desktop with
@@ -281,7 +285,7 @@ impl Capture for NoScreen {
 #[cfg(target_os = "linux")]
 fn linux_desktop() -> Result<Box<dyn Capture>, String> {
     // Started by the service or over ssh: the desktop's own variables first.
-    gnome::ensure_env();
+    session_env::ensure_env();
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland");
     if desktop.to_ascii_lowercase().contains("gnome") || desktop.is_empty() && wayland {

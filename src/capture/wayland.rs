@@ -6,7 +6,7 @@
 
 use gstreamer as gst;
 
-use super::gnome::{Pipe, pipeline, to_image};
+use super::gstpipe::{Pipe, pipeline, to_image};
 use super::portal::Portal;
 use super::{Capture, Image, Input};
 
@@ -54,7 +54,7 @@ fn token_file() -> Option<std::path::PathBuf> {
 
 impl Wayland {
     pub fn open() -> Result<Wayland, String> {
-        super::gnome::ensure_env();
+        super::session_env::ensure_env();
         gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
         let kept = token_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         let portal = super::portal::screen(kept.as_deref())?;

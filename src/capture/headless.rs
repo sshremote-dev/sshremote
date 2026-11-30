@@ -194,7 +194,7 @@ pub(super) fn start() -> Result<(), String> {
     if !listening(n) {
         return Err(n!("the desktop of its own did not start (Xvfb)").into());
     }
-    // SAFETY: the agent sets its display variables before its threads use them, as gnome::ensure_env does.
+    // SAFETY: the agent sets its display variables before its threads use them, as session_env::ensure_env does.
     unsafe {
         for (k, v) in &vars {
             std::env::set_var(k, v);
