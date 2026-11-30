@@ -30,7 +30,7 @@ use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
     SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS, RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
     StartServiceCtrlDispatcherW,
 };
 use windows_sys::Win32::System::Threading::{
@@ -233,9 +233,15 @@ fn report(state: u32) {
 
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     if code == SERVICE_CONTROL_STOP {
-        crate::print::stop_jobs();
-        report(SERVICE_STOPPED);
-        std::process::exit(0);
+        report(SERVICE_STOP_PENDING);
+        // Ended from a thread of its own, once this has answered: an exit in here would end the
+        // service manager's question with an error (109), and stopping would look failed.
+        std::thread::spawn(|| {
+            crate::print::stop_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            report(SERVICE_STOPPED);
+            std::process::exit(0);
+        });
     }
     0
 }
