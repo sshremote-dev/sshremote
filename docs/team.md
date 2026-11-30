@@ -329,7 +329,9 @@ A script manages the team with a token an administrator made in the console (API
   their secrets); `devices` only `/api/admin/devices` and `/api/admin/devices/ID`; `admin` what an
   administrator may, but never what signs a person in: no password set or taken away, no
   authenticator set up or reset, no new email address for an account with a password (a link to
-  set a new one would go there), no invitation, no backup codes, and no API tokens (only an
+  set a new one would go there), no invitation, no backup codes, no change to single sign-on, the
+  directory or the mail server (`oidc`, `ldap`, `smtp` in the settings), no new name for an account
+  that signs in only through the directory or single sign-on, and no API tokens (only an
   administrator signed in manages those). Otherwise `403`.
 - A token acts for the administrator who made it, while they are one: given another role or none
   (or disabled), it gets `403`; removed, their tokens go with them. Expired or revoked, `401`. Only

@@ -373,7 +373,10 @@ lossless screenshots, recording, files dropped on the screen, the terminal below
 screen of a host in a window of its own, two-step codes, and reconnecting by itself. Reached at
 127.0.0.1 it answers only to this computer's own names (`localhost`, `127.0.0.1`, `[::1]`), so a
 page of another site whose name was turned to point there (DNS rebinding) gets nothing; a proxy
-on the same computer passes `X-Real-IP` or `X-Forwarded-For` and checks the name itself.
+on the same computer checks the name itself and sets `X-Real-IP` to the browser's address (nginx:
+`proxy_set_header X-Real-IP $remote_addr;`, Caddy: `header_up X-Real-IP {remote_host}`), which the
+gateway counts tries and connections by; one that passes on a browser's own `X-Real-IP` would let
+it pick its address.
 
 ### Traffic
 
