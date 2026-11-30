@@ -154,15 +154,18 @@ pub fn clipboard_dir(batch: &str) -> PathBuf {
 }
 
 /// Names Windows keeps for devices, whatever their extension: "aux.c" opens the AUX device.
-const RESERVED: [&str; 24] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$", "CONOUT$",
+const RESERVED: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u{b9}", "COM\u{b2}",
+    "COM\u{b3}", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}", "CONIN$",
+    "CONOUT$",
 ];
 
 /// One path component made safe: no separators, drive letters, reserved characters or device
-/// names. A leading dot stays (".gitignore"); trailing dots and spaces go, as Windows drops them.
+/// names, nor the marks that turn text's direction (which make "fdp.exe" look like "exe.pdf").
+/// A leading dot stays (".gitignore"); trailing dots and spaces go, as Windows drops them.
 fn clean(name: &str) -> String {
-    let s: String = name.chars().filter(|c| !c.is_control() && !":*?\"<>|/\\".contains(*c)).collect();
+    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let s: String = name.chars().filter(|c| !c.is_control() && !turns(*c) && !":*?\"<>|/\\".contains(*c)).collect();
     let s = s.trim().trim_end_matches(['.', ' ']);
     if s.is_empty() || s.chars().all(|c| c == '.') {
         return "file".into();
@@ -178,13 +181,22 @@ fn clean(name: &str) -> String {
 const MAX_NAME: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
-/// A relative name such as "folder/sub/file.txt" as components that cannot climb out of the target folder.
 /// The last part of a path another computer named, as a file of its own here: never a way up or
 /// elsewhere (no "..", drive or stream), and a name this system takes.
 pub fn local_name(path: &str) -> String {
     clean(path.rsplit(['/', '\\']).find(|s| !s.is_empty() && *s != "." && *s != "..").unwrap_or("file"))
 }
 
+/// Whether file `name` (perhaps "folder/sub/file"), sent for a download of `path`, is in what was
+/// asked for: it starts with that file or folder's own name, so a computer cannot put a file of
+/// its choosing elsewhere in the folder it goes to (a program started at sign-in, say).
+pub fn within_request(path: &str, name: &str) -> bool {
+    let first = clean_relative(name).swap_remove(0);
+    // A drive or the root has no name of its own: the agent calls it "file".
+    first == local_name(path) || first == "file"
+}
+
+/// A relative name such as "folder/sub/file.txt" as components that cannot climb out of the target folder.
 fn clean_relative(name: &str) -> Vec<String> {
     let parts: Vec<String> =
         name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "." && *p != "..").map(clean).collect();
@@ -324,6 +336,11 @@ fn kept_list() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
+    // An agent run as SYSTEM keeps the parts in the person's folders, as them: their list too.
+    #[cfg(windows)]
+    if crate::console_user::running_as_system() {
+        return Some(home().join(r"AppData\Local\SSH Remote\kept-parts"));
+    }
     crate::hosts::config_dir().map(|d| d.join("kept-parts"))
 }
 
@@ -333,6 +350,7 @@ const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 36
 fn note_kept(parts: &[PathBuf]) {
     let Some(list) = kept_list().filter(|_| !parts.is_empty()) else { return };
     let text: String = parts.iter().map(|p| format!("{}\n", p.display())).collect();
+    let _ = list.parent().map(std::fs::create_dir_all);
     // Added to, never written over: sessions ending at once each keep theirs.
     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&list).and_then(|mut f| f.write_all(text.as_bytes()));
 }

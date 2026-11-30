@@ -68,6 +68,10 @@ impl Way {
         match *self {}
     }
 
+    fn added_by_name(&self) -> bool {
+        match *self {}
+    }
+
     fn add(&self, _w: u16, _h: u16) -> Result<Added, String> {
         match *self {}
     }
@@ -176,6 +180,16 @@ impl Way {
         }
     }
 
+    /// Whether a screen added here stays until it is taken away by its name (one of Sway's,
+    /// Hyprland's or an X server's), even once the process that added it is gone; others go
+    /// with it (GNOME's, KWin's, a Mac's) or are noted apart (Windows' driver's).
+    fn added_by_name(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self, Way::RandR | Way::Sway(_) | Way::Hypr(_));
+        #[allow(unreachable_code)]
+        false
+    }
+
     /// Adds a screen of `w`x`h` right of the others.
     fn add(&self, w: u16, h: u16) -> Result<Added, String> {
         match self {
@@ -249,20 +263,46 @@ impl Added {
 }
 
 /// A record the sessions keep together in `path` (each session is a process of its own), read
-/// and written whole with the file locked against the others meanwhile.
-fn together<T: Record, R>(path: &std::path::Path, f: impl FnOnce(&mut T) -> R) -> R {
+/// and written whole with the file locked against the others meanwhile; with whether it is kept
+/// (false where it could not be read, or written once changed: what `f` did is this process's
+/// alone then).
+fn together<T: Record, R>(path: &std::path::Path, f: impl FnOnce(&mut T, &dyn Fn(&T) -> bool) -> R) -> (R, bool) {
+    match locked(path, true, f) {
+        Ok(done) => done,
+        Err(_) => unreachable!("a lock waited for is never refused"),
+    }
+}
+
+/// `together` without waiting for another session that has the record now: None then.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn together_if_free<T: Record, R>(path: &std::path::Path, f: impl FnOnce(&mut T, &dyn Fn(&T) -> bool) -> R) -> Option<(R, bool)> {
+    locked(path, false, f).ok()
+}
+
+fn locked<T: Record, R, F: FnOnce(&mut T, &dyn Fn(&T) -> bool) -> R>(path: &std::path::Path, wait: bool, f: F) -> Result<(R, bool), F> {
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"));
     // Let go as the file closes.
-    let _held = lock.as_ref().ok().filter(|l| l.lock().is_ok());
-    let mut rec = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).map_or_else(T::default, |v| T::from_json(&v));
+    let _held = match &lock {
+        Ok(l) if wait => l.lock().is_ok().then_some(l),
+        Ok(l) => match l.try_lock() {
+            Ok(()) => Some(l),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(f),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    // One there but not to be read now is never written over with a record of nothing.
+    let (mut rec, readable) = match std::fs::read(path) {
+        Ok(b) => (serde_json::from_slice(&b).ok().map_or_else(T::default, |v| T::from_json(&v)), true),
+        Err(e) => (T::default(), e.kind() == std::io::ErrorKind::NotFound),
+    };
+    // Written at once by `f` before a step that may not finish (the lock still held).
+    let write = |r: &T| readable && serde_json::to_vec(&r.to_json()).is_ok_and(|b| crate::sys::write_whole(path, &b, true, false).is_ok());
     let was = rec.to_json();
-    let r = f(&mut rec);
+    let r = f(&mut rec, &write);
     // Written only when it changed (most calls only read it).
-    let now = rec.to_json();
-    if now != was || !path.exists() {
-        let _ = serde_json::to_vec(&now).map(|b| crate::sys::write_whole(path, &b, true, false));
-    }
-    r
+    let kept = if readable && (rec.to_json() != was || !path.exists()) { write(&rec) } else { readable };
+    Ok((r, kept))
 }
 
 /// What `together` keeps, as JSON.
@@ -275,31 +315,42 @@ fn size_of_json(v: &serde_json::Value) -> Option<(u16, u16)> {
     Some((v.get(0)?.as_u64()?.try_into().ok()?, v.get(1)?.as_u64()?.try_into().ok()?))
 }
 
+/// A session (a process): its number and when it started, which tells it from a later one with
+/// the same number (`sys::still`).
+type Who = (u32, u64);
+
 /// What the sessions on one desktop set: a screen one set, the resolution it had before the
 /// first did, and each session's since (the latest last). As one ends the screen takes the
-/// latest still held, and its own once none is.
+/// latest still held, and its own once none is. And the screens sessions added here by name
+/// (Sway's, Hyprland's, an X server's), taken away should their session end without a word.
 #[derive(Default)]
 struct Holds {
     screens: Vec<Hold>,
+    added: Vec<(String, Who)>,
 }
 
 struct Hold {
     id: String,
     own: (u16, u16),
-    by: Vec<(u32, (u16, u16))>,
+    by: Vec<(Who, (u16, u16))>,
 }
 
 impl Record for Holds {
     fn from_json(v: &serde_json::Value) -> Holds {
+        let who = |pid: &serde_json::Value, at: Option<&serde_json::Value>| Some((pid.as_u64()?.try_into().ok()?, at.and_then(serde_json::Value::as_u64).unwrap_or(0)));
         let hold = |h: &serde_json::Value| {
-            let by = h.get("by")?.as_array()?.iter().filter_map(|b| Some((b.get(0)?.as_u64()?.try_into().ok()?, size_of_json(b.get(1)?)?))).collect();
+            let by = h.get("by")?.as_array()?.iter().filter_map(|b| Some((who(b.get(0)?, b.get(2))?, size_of_json(b.get(1)?)?))).collect();
             Some(Hold { id: h.get("id")?.as_str()?.to_string(), own: size_of_json(h.get("own")?)?, by })
         };
-        Holds { screens: v.as_array().map(|a| a.iter().filter_map(hold).collect()).unwrap_or_default() }
+        // Version 0.33.3 kept the screens alone, as a list.
+        let screens = v.get("screens").unwrap_or(v);
+        let added = v.get("added").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), who(e.get(1)?, e.get(2))?))).collect()).unwrap_or_default();
+        Holds { screens: screens.as_array().map(|a| a.iter().filter_map(hold).collect()).unwrap_or_default(), added }
     }
 
     fn to_json(&self) -> serde_json::Value {
-        self.screens.iter().map(|h| serde_json::json!({"id": h.id, "own": [h.own.0, h.own.1], "by": h.by.iter().map(|(p, (w, ht))| serde_json::json!([p, [w, ht]])).collect::<Vec<_>>()})).collect()
+        let screens: Vec<_> = self.screens.iter().map(|h| serde_json::json!({"id": h.id, "own": [h.own.0, h.own.1], "by": h.by.iter().map(|((p, at), (w, ht))| serde_json::json!([p, [w, ht], at])).collect::<Vec<_>>()})).collect();
+        serde_json::json!({"screens": screens, "added": self.added.iter().map(|(id, (p, at))| serde_json::json!([id, p, at])).collect::<Vec<_>>()})
     }
 }
 
@@ -307,7 +358,7 @@ impl Holds {
     /// Sessions that ended without a word (a crash) hold nothing.
     fn tidy(&mut self) {
         for h in &mut self.screens {
-            h.by.retain(|(pid, _)| crate::sys::alive(*pid));
+            h.by.retain(|(who, _)| crate::sys::still(*who));
         }
     }
 
@@ -315,8 +366,8 @@ impl Holds {
         self.screens.iter().find(|h| h.id == id).map(|h| h.own)
     }
 
-    /// Session `pid` set screen `id` to `now`, from `was`.
-    fn took(&mut self, id: &str, pid: u32, was: (u16, u16), now: (u16, u16)) {
+    /// Session `who` set screen `id` to `now`, from `was`.
+    fn took(&mut self, id: &str, who: Who, was: (u16, u16), now: (u16, u16)) {
         let i = match self.screens.iter().position(|h| h.id == id) {
             Some(i) => i,
             None => {
@@ -325,21 +376,21 @@ impl Holds {
             }
         };
         let h = &mut self.screens[i];
-        h.by.retain(|(p, _)| *p != pid);
+        h.by.retain(|(p, _)| *p != who);
         if now != h.own {
-            h.by.push((pid, now));
+            h.by.push((who, now));
         }
         if h.by.is_empty() {
             self.screens.remove(i);
         }
     }
 
-    /// Session `pid` lets screen `id` go: what it is to have now (the latest another holds, or
+    /// Session `who` lets screen `id` go: what it is to have now (the latest another holds, or
     /// its own once nobody does).
-    fn let_go(&mut self, id: &str, pid: u32) -> Option<(u16, u16)> {
+    fn let_go(&mut self, id: &str, who: Who) -> Option<(u16, u16)> {
         let i = self.screens.iter().position(|h| h.id == id)?;
         let h = &mut self.screens[i];
-        h.by.retain(|(p, _)| *p != pid);
+        h.by.retain(|(p, _)| *p != who);
         match h.by.last() {
             Some((_, size)) => Some(*size),
             None => Some(self.screens.remove(i).own),
@@ -352,6 +403,19 @@ impl Holds {
         let (gone, kept) = std::mem::take(&mut self.screens).into_iter().partition(|h: &Hold| h.by.is_empty());
         self.screens = kept;
         gone.into_iter().map(|h| (h.id, h.own)).collect()
+    }
+
+    /// Screens added by sessions that ended without taking them away.
+    fn left_added(&mut self) -> Vec<String> {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.added).into_iter().partition(|(_, who)| !crate::sys::still(*who));
+        self.added = kept;
+        gone.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Screen `id` is no more: nobody holds it.
+    fn gone(&mut self, id: &str) {
+        self.screens.retain(|s| s.id != id);
+        self.added.retain(|(a, _)| a != id);
     }
 }
 
@@ -373,12 +437,13 @@ fn holds_file() -> Option<std::path::PathBuf> {
 
 /// Runs `f` on this desktop's `Holds`, those of sessions that ended without a word (a crash)
 /// let go; one of this process's alone where there is no file for it (its folder made first).
-fn holds<R>(f: impl FnOnce(&mut Holds) -> R) -> R {
+/// With whether the record is kept (`together`).
+fn holds<R>(f: impl FnOnce(&mut Holds) -> R) -> (R, bool) {
     holds_in(holds_file(), f)
 }
 
-fn holds_in<R>(file: Option<std::path::PathBuf>, f: impl FnOnce(&mut Holds) -> R) -> R {
-    static MINE: std::sync::Mutex<Holds> = std::sync::Mutex::new(Holds { screens: Vec::new() });
+fn holds_in<R>(file: Option<std::path::PathBuf>, f: impl FnOnce(&mut Holds) -> R) -> (R, bool) {
+    static MINE: std::sync::Mutex<Holds> = std::sync::Mutex::new(Holds { screens: Vec::new(), added: Vec::new() });
     let run = |h: &mut Holds| {
         h.tidy();
         f(h)
@@ -388,30 +453,50 @@ fn holds_in<R>(file: Option<std::path::PathBuf>, f: impl FnOnce(&mut Holds) -> R
             && std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p.with_extension("lock")).is_ok()
     };
     match file.filter(|p| usable(p)) {
-        Some(path) => together(&path, run),
-        None => run(&mut MINE.lock().unwrap_or_else(|e| e.into_inner())),
+        Some(path) => together(&path, |h, _| run(h)),
+        None => (run(&mut MINE.lock().unwrap_or_else(|e| e.into_inner())), true),
     }
+}
+
+/// What setting a screen of modes `m` (its own `own`, where a session set it) to `w`x`h` (0x0:
+/// its own again) would change it to: none when it has that already, an error when it cannot.
+fn plan_for(m: &Modes, own: Option<(u16, u16)>, w: u16, h: u16) -> Result<Option<(u16, u16)>, String> {
+    let (w, h) = if (w, h) == (0, 0) { own.unwrap_or(m.current) } else { (w, h) };
+    if (w, h) == m.current {
+        return Ok(None);
+    }
+    if !m.list.contains(&(w, h)) && Some((w, h)) != own {
+        return Err(format!("that screen has no {w}x{h}"));
+    }
+    Ok(Some((w, h)))
 }
 
 /// The screens a session set, set back when it ends (to what another session still holds, else
 /// as they were), and those it added, taken away.
 pub struct Session {
     way: Option<Way>,
-    /// Each screen this session set.
-    set: Vec<String>,
+    /// Each screen this session set, and the resolution it had before where the record the
+    /// sessions share could not keep it (set back to that then).
+    set: Vec<(String, Option<(u16, u16)>)>,
     added: Vec<Added>,
 }
 
 impl Session {
     pub fn new(backend: &str) -> Session {
         let way = Way::find(backend);
-        // A session that ended without setting its screens back (a crash) is set back now.
+        // A session that ended without setting its screens back (a crash) is set back now, and
+        // the screens it added taken away.
         if let Some(way) = way.as_ref() {
-            for (id, (w, h)) in holds(Holds::left) {
-                if way.modes(&id).is_some_and(|m| m.current != (w, h)) {
-                    let _ = way.set(&id, w, h);
+            holds(|h| {
+                for id in h.left_added() {
+                    let _ = way.remove(Added::named(id));
                 }
-            }
+                for (id, (w, ht)) in h.left() {
+                    if way.modes(&id).is_some_and(|m| m.current != (w, ht)) {
+                        let _ = way.set(&id, w, ht);
+                    }
+                }
+            });
             #[cfg(windows)]
             amyuni::tidy();
         }
@@ -444,6 +529,10 @@ impl Session {
         }
         let a = way.add(w, h)?;
         let id = a.id.clone();
+        // One that outlives its session unless taken away: noted, for the next to take away.
+        if way.added_by_name() {
+            holds(|r| r.added.push((id.clone(), crate::sys::me())));
+        }
         self.added.push(a);
         Ok(id)
     }
@@ -457,8 +546,8 @@ impl Session {
             return Err(n!("On Windows the screens added go in turn: the one added last first.").into());
         }
         let a = self.added.remove(i);
-        self.set.retain(|s| s != id);
-        holds(|h| h.screens.retain(|s| s.id != id));
+        self.set.retain(|s| s.0 != id);
+        holds(|h| h.gone(id));
         self.way.as_ref().ok_or(NO_ADDING)?.remove(a)
     }
 
@@ -479,7 +568,7 @@ impl Session {
     /// Screen `id`'s resolutions and the one it has, and its own (before this session set it).
     pub fn modes(&self, id: &str) -> Option<(Modes, (u16, u16))> {
         let m = self.way.as_ref()?.modes(id)?;
-        let own = holds(|h| h.own(id)).unwrap_or(m.current);
+        let own = holds(|h| h.own(id)).0.unwrap_or(m.current);
         Some((m, own))
     }
 
@@ -488,39 +577,38 @@ impl Session {
     pub fn plan(&self, id: &str, w: u16, h: u16) -> Result<Option<(u16, u16)>, String> {
         let way = self.way.as_ref().ok_or("the resolution of this computer's screen cannot be set from here")?;
         let m = way.modes(id).ok_or("that screen's resolutions are not known")?;
-        let own = holds(|h| h.own(id));
-        let (w, h) = if (w, h) == (0, 0) { own.unwrap_or(m.current) } else { (w, h) };
-        if (w, h) == m.current {
-            return Ok(None);
-        }
-        if !m.list.contains(&(w, h)) && Some((w, h)) != own {
-            return Err(format!("that screen has no {w}x{h}"));
-        }
-        Ok(Some((w, h)))
+        plan_for(&m, holds(|h| h.own(id)).0, w, h)
     }
 
-    /// Sets screen `id` to `w`x`h`, one of its resolutions (0x0: its own again).
+    /// Sets screen `id` to `w`x`h`, one of its resolutions (0x0: its own again): changed and
+    /// noted at once, the other sessions' changes waiting meanwhile.
     pub fn set(&mut self, id: &str, w: u16, h: u16) -> Result<(), String> {
-        let Some((w, h)) = self.plan(id, w, h)? else { return Ok(()) };
         let way = self.way.as_ref().ok_or("the resolution of this computer's screen cannot be set from here")?;
-        let m = way.modes(id).ok_or("that screen's resolutions are not known")?;
-        way.set(id, w, h)?;
-        // A screen may say yes and keep its size (one in a window of another desktop): what it
-        // has a moment later is what counts.
-        let now = (0..10).find_map(|i| {
-            if i > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        let (done, kept) = holds(|r| -> Result<Option<(u16, u16)>, String> {
+            let m = way.modes(id).ok_or("that screen's resolutions are not known")?;
+            let Some((w, h)) = plan_for(&m, r.own(id), w, h)? else { return Ok(None) };
+            way.set(id, w, h)?;
+            // A screen may say yes and keep its size (one in a window of another desktop): what it
+            // has a moment later is what counts.
+            let now = (0..10).find_map(|i| {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                way.modes(id).map(|m| m.current).filter(|c| *c == (w, h))
+            });
+            if now.is_none() {
+                // Asked back, so nothing is left waiting to take it later.
+                let _ = way.set(id, m.current.0, m.current.1);
+                return Err(format!("the screen kept its resolution; {w}x{h} was not taken"));
             }
-            way.modes(id).map(|m| m.current).filter(|c| *c == (w, h))
+            r.took(id, crate::sys::me(), m.current, (w, h));
+            Ok(Some(m.current))
         });
-        if now.is_none() {
-            // Asked back, so nothing is left waiting to take it later.
-            let _ = way.set(id, m.current.0, m.current.1);
-            return Err(format!("the screen kept its resolution; {w}x{h} was not taken"));
-        }
-        holds(|r| r.took(id, std::process::id(), m.current, (w, h)));
-        if !self.set.iter().any(|s| s == id) {
-            self.set.push(id.to_string());
+        let Some(was) = done? else { return Ok(()) };
+        match self.set.iter_mut().find(|s| s.0 == id) {
+            Some(s) if !kept && s.1.is_none() => s.1 = Some(was),
+            Some(_) => {}
+            None => self.set.push((id.to_string(), (!kept).then_some(was))),
         }
         Ok(())
     }
@@ -529,15 +617,22 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let Some(way) = self.way.as_ref() else { return };
-        for id in self.set.drain(..) {
-            if let Some((w, h)) = holds(|r| r.let_go(&id, std::process::id()))
-                && way.modes(&id).is_some_and(|m| m.current != (w, h))
-            {
-                let _ = way.set(&id, w, h);
-            }
-        }
+        // The screens it added first (one set back and then taken away is time lost), the one
+        // added last first.
         for a in self.added.drain(..).rev() {
+            let id = a.id.clone();
+            self.set.retain(|s| s.0 != id);
+            holds(|h| h.gone(&id));
             let _ = way.remove(a);
+        }
+        for (id, before) in self.set.drain(..) {
+            holds(|r| {
+                if let Some((w, h)) = r.let_go(&id, crate::sys::me()).or(before)
+                    && way.modes(&id).is_some_and(|m| m.current != (w, h))
+                {
+                    let _ = way.set(&id, w, h);
+                }
+            });
         }
     }
 }
@@ -881,10 +976,35 @@ pub(crate) mod amyuni {
     fn tool_says(args: &[&str]) -> Result<String, String> {
         let dir = unpack()?;
         let mut cmd = Command::new(dir.join("deviceinstaller64.exe"));
-        cmd.args(args).current_dir(&dir);
-        let out = crate::sys::quiet(&mut cmd).output().map_err(|e| format!("the virtual display driver's tool: {e}"))?;
-        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() { Ok(said) } else { Err(format!("the virtual display driver's tool said: {said}")) }
+        cmd.args(args).current_dir(&dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let mut child = crate::sys::quiet(&mut cmd).spawn().map_err(|e| format!("the virtual display driver's tool: {e}"))?;
+        // Its words read as they come; it is given a minute (the other sessions wait on it).
+        let mut out = child.stdout.take();
+        let reading = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(o) = out.as_mut() {
+                let _ = std::io::Read::read_to_end(o, &mut said);
+            }
+            said
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let said = String::from_utf8_lossy(&reading.join().unwrap_or_default()).trim().to_string();
+        match status {
+            Some(st) if st.success() => Ok(said),
+            Some(_) => Err(format!("the virtual display driver's tool said: {said}")),
+            None => Err("the virtual display driver's tool did not answer".into()),
+        }
     }
 
     fn tool(args: &[&str]) -> Result<(), String> {
@@ -985,21 +1105,22 @@ pub(crate) mod amyuni {
     }
 
     /// The screens added through the driver by every session on this computer, in turn: each
-    /// one's name, its session (a process), and whether that let it go. The driver takes away
-    /// the screen added last whoever asks, so one goes only once those added after it went.
+    /// one's name (empty until Windows lists it), its session, and whether that let it go. The
+    /// driver takes away the screen added last whoever asks, so one goes only once those added
+    /// after it went.
     #[derive(Default)]
     struct Screens {
-        list: Vec<(String, u32, bool)>,
+        list: Vec<(String, super::Who, bool)>,
     }
 
     impl super::Record for Screens {
         fn from_json(v: &serde_json::Value) -> Screens {
-            let one = |e: &serde_json::Value| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?.try_into().ok()?, e.get(2)?.as_bool()?));
+            let one = |e: &serde_json::Value| Some((e.get(0)?.as_str()?.to_string(), (e.get(1)?.as_u64()?.try_into().ok()?, e.get(3).and_then(serde_json::Value::as_u64).unwrap_or(0)), e.get(2)?.as_bool()?));
             Screens { list: v.as_array().map(|a| a.iter().filter_map(one).collect()).unwrap_or_default() }
         }
 
         fn to_json(&self) -> serde_json::Value {
-            self.list.iter().map(|(id, pid, gone)| serde_json::json!([id, pid, gone])).collect()
+            self.list.iter().map(|(id, (pid, at), gone)| serde_json::json!([id, pid, gone, at])).collect()
         }
     }
 
@@ -1007,22 +1128,40 @@ pub(crate) mod amyuni {
         folder().join("usbmmidd-screens.json")
     }
 
-    /// Takes away the screens at the end that nobody holds (let go, or their session ended).
-    fn take_away(s: &mut Screens) -> Result<(), String> {
-        while let Some((_, pid, gone)) = s.list.last() {
-            if !*gone && crate::sys::alive(*pid) {
+    fn listed(id: &str) -> bool {
+        displays().iter().any(|d| d.0 == id)
+    }
+
+    /// Takes away the screens at the end that nobody holds (let go, or their session ended),
+    /// each noted as gone as it goes.
+    fn take_away(s: &mut Screens, write: &dyn Fn(&Screens) -> bool) -> Result<(), String> {
+        while let Some((id, who, gone)) = s.list.last().cloned() {
+            if !gone && crate::sys::still(who) {
                 break;
             }
-            tool(&["enableidd", "0"])?;
+            // One Windows no longer lists went already (its record not written then): the
+            // driver is not asked, which would take away the one before it.
+            if id.is_empty() || listed(&id) {
+                tool(&["enableidd", "0"])?;
+                // Gone from Windows' list before the next is looked at, or one added next.
+                for _ in 0..30 {
+                    if id.is_empty() || !listed(&id) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             s.list.pop();
+            write(s);
         }
         Ok(())
     }
 
-    /// Those that sessions which ended without a word left, taken away where they can be.
+    /// Those that sessions which ended without a word left, taken away where they can be (not
+    /// waiting for another session busy with the driver: it takes them away itself).
     pub fn tidy() {
         if installed() {
-            super::together(&screens_file(), |s: &mut Screens| take_away(s).ok());
+            super::together_if_free(&screens_file(), |s: &mut Screens, write| take_away(s, write).ok());
         }
     }
 
@@ -1030,45 +1169,57 @@ pub(crate) mod amyuni {
         if !installed() {
             return Err(NO_DRIVER.into());
         }
-        super::together(&screens_file(), |s: &mut Screens| {
-            let _ = take_away(s);
+        super::together(&screens_file(), |s: &mut Screens, write| {
+            let _ = take_away(s, write);
             if crate::admin::elevated() {
                 offer(w, h);
             }
             let before: Vec<String> = displays().into_iter().map(|d| d.0).collect();
             tool(&["enableidd", "1"])?;
-            let new = (0..50)
-                .find_map(|_| {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    displays().into_iter().map(|d| d.0).find(|d| !before.contains(d))
-                })
-                .ok_or("Windows added no screen (four are the most)")?;
+            // Noted at once: should this session end before the screen is in place, the next
+            // takes it away.
+            s.list.push((String::new(), crate::sys::me(), false));
+            write(s);
+            let new = (0..100).find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                displays().into_iter().map(|d| d.0).find(|d| !before.contains(d))
+            });
+            let Some(new) = new else {
+                // None came (four are the most): nothing of this session's to take away.
+                s.list.pop();
+                return Err("Windows added no screen (four are the most)".to_string());
+            };
+            if let Some(e) = s.list.last_mut() {
+                e.0 = new.clone();
+            }
             if let Err(e) = place(&new, w, h) {
                 let _ = tool(&["enableidd", "0"]);
+                s.list.pop();
                 return Err(e);
             }
-            s.list.push((new.clone(), std::process::id(), false));
             Ok(new)
         })
+        .0
     }
 
     /// Lets screen `id` go: it is taken away at once when it is the one added last, else once
     /// those other sessions added after it went (the driver's way). One a session here added
     /// later goes first: the session takes them away in turn.
     pub fn remove(id: &str) -> Result<(), String> {
-        super::together(&screens_file(), |s: &mut Screens| {
-            let me = std::process::id();
-            match s.list.iter_mut().find(|(i, pid, _)| i == id && *pid == me) {
+        super::together(&screens_file(), |s: &mut Screens, write| {
+            let me = crate::sys::me();
+            match s.list.iter_mut().find(|(i, who, _)| i == id && *who == me) {
                 Some(e) => e.2 = true,
                 // One added before this record was kept: the driver's way alone.
                 None => return tool(&["enableidd", "0"]),
             }
-            take_away(s)?;
+            take_away(s, write)?;
             if s.list.iter().any(|(i, _, _)| i == id) {
                 return Err(n!("This screen goes once the screens other sessions added after it are taken away.").into());
             }
             Ok(())
         })
+        .0
     }
 }
 
@@ -1699,36 +1850,54 @@ mod tests {
 
     #[test]
     fn sessions_on_one_desktop_set_a_screen_back_in_turn() {
+        let (a, b) = ((1, 11), (2, 22));
         let mut h = Holds::default();
         // A sets 1920x1080 to 1280x720, then B to 1024x768.
-        h.took("S", 1, (1920, 1080), (1280, 720));
-        h.took("S", 2, (1280, 720), (1024, 768));
+        h.took("S", a, (1920, 1080), (1280, 720));
+        h.took("S", b, (1280, 720), (1024, 768));
         assert_eq!(h.own("S"), Some((1920, 1080)), "the screen's own, from before the first");
         // A ends first: B's stays.
-        assert_eq!(h.let_go("S", 1), Some((1024, 768)));
+        assert_eq!(h.let_go("S", a), Some((1024, 768)));
         // B ends: the screen's own again, and nothing left.
-        assert_eq!(h.let_go("S", 2), Some((1920, 1080)));
+        assert_eq!(h.let_go("S", b), Some((1920, 1080)));
         assert!(h.screens.is_empty());
         // The other way round: B ends first, A's comes back.
-        h.took("S", 1, (1920, 1080), (1280, 720));
-        h.took("S", 2, (1280, 720), (1024, 768));
-        assert_eq!(h.let_go("S", 2), Some((1280, 720)));
-        assert_eq!(h.let_go("S", 1), Some((1920, 1080)));
+        h.took("S", a, (1920, 1080), (1280, 720));
+        h.took("S", b, (1280, 720), (1024, 768));
+        assert_eq!(h.let_go("S", b), Some((1280, 720)));
+        assert_eq!(h.let_go("S", a), Some((1920, 1080)));
         // One set back to its own holds nothing; one never set lets nothing go.
-        h.took("S", 1, (1920, 1080), (1280, 720));
-        h.took("S", 1, (1280, 720), (1920, 1080));
+        h.took("S", a, (1920, 1080), (1280, 720));
+        h.took("S", a, (1280, 720), (1920, 1080));
         assert!(h.screens.is_empty());
-        assert_eq!(h.let_go("S", 1), None);
-        // Kept as a file between the sessions.
-        h.took("S", 1, (1920, 1080), (1280, 720));
+        assert_eq!(h.let_go("S", a), None);
+        // Kept as a file between the sessions, with the screens they added.
+        h.took("S", a, (1920, 1080), (1280, 720));
+        h.added.push(("HEADLESS-2".into(), b));
         let back = Holds::from_json(&h.to_json());
-        assert_eq!((back.screens[0].id.as_str(), back.screens[0].own, back.screens[0].by.clone()), ("S", (1920, 1080), vec![(1, (1280, 720))]));
-        h.let_go("S", 1);
+        assert_eq!((back.screens[0].id.as_str(), back.screens[0].own, back.screens[0].by.clone()), ("S", (1920, 1080), vec![(a, (1280, 720))]));
+        assert_eq!(back.added, vec![("HEADLESS-2".to_string(), b)]);
+        h.let_go("S", a);
+        h.gone("HEADLESS-2");
+        assert!(h.added.is_empty());
+        // As version 0.33.3 wrote it: a list of the screens, the sessions by number alone.
+        let old = Holds::from_json(&serde_json::json!([{"id": "S", "own": [1920, 1080], "by": [[7, [1280, 720]]]}]));
+        assert_eq!(old.screens[0].by, vec![((7, 0), (1280, 720))]);
         // A session that ended without a word: its screen is set back by the next.
-        h.took("T", 3, (800, 600), (640, 480));
+        h.took("T", (3, 33), (800, 600), (640, 480));
         h.screens[0].by.clear();
         assert_eq!(h.left(), vec![("T".to_string(), (800, 600))]);
         assert!(h.screens.is_empty());
+        // One whose number another process has now holds nothing either (it started later).
+        let me = crate::sys::me();
+        h.took("U", (me.0, me.1.wrapping_add(1).max(1)), (800, 600), (640, 480));
+        h.took("U", me, (640, 480), (1024, 768));
+        h.tidy();
+        assert_eq!(h.screens[0].by, vec![(me, (1024, 768))], "this process holds it, not one that had its number before");
+        // Screens added by a session that ended are left to be taken away.
+        h.added = vec![("X".into(), me), ("Y".into(), (me.0, me.1.wrapping_add(1).max(1)))];
+        assert_eq!(h.left_added(), vec!["Y".to_string()]);
+        assert_eq!(h.added, vec![("X".to_string(), me)]);
     }
 
     /// Kept in a file of a folder made for it, also where none was yet.
@@ -1738,11 +1907,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("cfg").join("screens-set-x.json");
         let at = || Some(path.clone());
-        holds_in(at(), |h| h.took("T", std::process::id(), (800, 600), (640, 480)));
+        let me = crate::sys::me();
+        assert!(holds_in(at(), |h| h.took("T", me, (800, 600), (640, 480))).1);
         assert!(path.exists(), "{}", path.display());
-        assert_eq!(holds_in(at(), |h| h.own("T")), Some((800, 600)));
-        assert_eq!(holds_in(at(), |h| h.let_go("T", std::process::id())), Some((800, 600)));
-        assert_eq!(holds_in(at(), |h| h.own("T")), None);
+        assert_eq!(holds_in(at(), |h| h.own("T")).0, Some((800, 600)));
+        assert_eq!(holds_in(at(), |h| h.let_go("T", me)).0, Some((800, 600)));
+        assert_eq!(holds_in(at(), |h| h.own("T")).0, None);
+        // A record there that cannot be read now (here: a folder in its place) is not written
+        // over, and says so.
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        assert!(!holds_in(at(), |h| h.took("T", me, (800, 600), (640, 480))).1);
+        assert!(path.join("x").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

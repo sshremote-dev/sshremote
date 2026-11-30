@@ -344,9 +344,15 @@ impl Card {
 
     /// What `crtc` scans out now: its framebuffer.
     fn crtc_fb(&self, crtc: u32) -> Result<u32, String> {
+        self.crtc_scan(crtc).map(|(fb, _)| fb)
+    }
+
+    /// What `crtc` scans out now and from where in it: one framebuffer may hold several screens
+    /// (an X server's, each screen at its place in it).
+    fn crtc_scan(&self, crtc: u32) -> Result<(u32, (usize, usize)), String> {
         let mut c = Crtc { crtc_id: crtc, ..Default::default() };
         ioctl(&self.file, GET_CRTC, &mut c).map_err(|e| format!("{}: {e}", self.path))?;
-        Ok(c.fb_id)
+        Ok((c.fb_id, (c.x as usize, c.y as usize)))
     }
 
     fn fb(&self, id: u32) -> Result<Fb2, String> {
@@ -559,6 +565,9 @@ pub struct Kms {
     /// screen is in it (`arrange`).
     range: (usize, usize),
     areas: Vec<uinput::Area>,
+    /// When the outputs were last read (a monitor plugged in, a mode changed, while the one
+    /// shown stays lit).
+    looked: Instant,
 }
 
 /// Samples of where the pointer showed, for each screen: the point given in the pointer's range,
@@ -621,6 +630,7 @@ impl Kms {
             input,
             range: (w, h),
             areas: Vec::new(),
+            looked: Instant::now(),
         };
         k.find_cursor();
         k.arrange();
@@ -686,7 +696,13 @@ impl Kms {
                         (Some(&x), Some(&y)) if x > 0 || y > 0 => (x as usize, y as usize),
                         _ => self.cursor_shape(p.fb_id).map_or((0, 0), |s| tip(&s)),
                     };
-                    seen[i].push((a, (signed("CRTC_X") + hot.0 as f64, signed("CRTC_Y") + hot.1 as f64)));
+                    let at = (signed("CRTC_X") + hot.0 as f64, signed("CRTC_Y") + hot.1 as f64);
+                    // At a screen's edge it may be held there (a point between screens, which the
+                    // compositor keeps on one): that says nothing of where the point is.
+                    let (w, h) = (self.outputs[i].w as f64, self.outputs[i].h as f64);
+                    if at.0 > 2.0 && at.1 > 2.0 && at.0 < w - 3.0 && at.1 < h - 3.0 {
+                        seen[i].push((a, at));
+                    }
                     break;
                 }
             }
@@ -723,24 +739,28 @@ impl Kms {
     /// The screen now, BGRx in `self.frame`.
     fn read(&mut self) -> Result<(), String> {
         let o = self.output().clone();
-        let fb = self.card.crtc_fb(o.crtc)?;
+        let (fb, at) = self.card.crtc_scan(o.crtc)?;
         if fb == 0 {
             return Err("the screen is off".into());
         }
-        read_framebuffer(&self.card, &mut self.gl, fb, o.w, o.h, &mut self.frame)
+        read_framebuffer(&self.card, &mut self.gl, fb, at, o.w, o.h, &mut self.frame)
     }
 }
 
-/// Framebuffer `fb` as BGRx rows into `out`, at most `w` x `h` of it: a linear one mapped and
-/// read, a tiled or compressed one laid out plainly by the GPU (`gl`, opened when first needed).
-fn read_framebuffer(card: &Card, gl: &mut Option<Result<gl::Gl, String>>, fb: u32, w: usize, h: usize, out: &mut Vec<u8>) -> Result<(), String> {
+/// Framebuffer `fb` as BGRx rows into `out`, at most `w` x `h` of it from `at`: a linear one
+/// mapped and read, a tiled or compressed one laid out plainly by the GPU (`gl`, opened when
+/// first needed).
+fn read_framebuffer(card: &Card, gl: &mut Option<Result<gl::Gl, String>>, fb: u32, at: (usize, usize), w: usize, h: usize, out: &mut Vec<u8>) -> Result<(), String> {
     let f = card.fb(fb)?;
     let modifier = if f.flags & FB_MODIFIERS != 0 { f.modifier[0] } else { MOD_LINEAR };
-    let (w, h) = ((f.width as usize).min(w.max(1)), (f.height as usize).min(h.max(1)));
+    let (fw, fh) = (f.width as usize, f.height as usize);
+    let (x, y) = (if at.0 < fw { at.0 } else { 0 }, if at.1 < fh { at.1 } else { 0 });
+    let (w, h) = ((fw - x).min(w.max(1)), (fh - y).min(h.max(1)));
     // Tests take the GPU's way for any buffer, to try it where no buffer is tiled.
     let plain = (modifier == MOD_LINEAR || modifier == MOD_INVALID) && !(cfg!(test) && std::env::var_os("SSHREMOTE_KMS_GL").is_some());
     let read = if plain {
-        card.map(&f).and_then(|m| to_bgrx(&m.bytes()[f.offsets[0] as usize..], f.pitches[0] as usize, f.pixel_format, w, h, out))
+        let start = f.offsets[0] as usize + y * f.pitches[0] as usize + x * if f.pixel_format == RGB565 { 2 } else { 4 };
+        card.map(&f).and_then(|m| to_bgrx(m.bytes().get(start..).ok_or("the screen's buffer is smaller than its size says")?, f.pitches[0] as usize, f.pixel_format, w, h, out))
     } else {
         match gl.get_or_insert_with(|| gl::Gl::open(&card.path)) {
             Ok(gl) => {
@@ -756,8 +776,8 @@ fn read_framebuffer(card: &Card, gl: &mut Option<Result<gl::Gl, String>>, fb: u3
                         fds.push(fd);
                     }
                     gl.read(f.width, f.height, f.pixel_format, &planes, out).map(|_| {
-                        if (w, h) != (f.width as usize, f.height as usize) {
-                            crop(out, f.width as usize, w, h);
+                        if (x, y, w, h) != (0, 0, fw, fh) {
+                            crop(out, fw, (x, y), w, h);
                         }
                     })
                 })();
@@ -771,9 +791,11 @@ fn read_framebuffer(card: &Card, gl: &mut Option<Result<gl::Gl, String>>, fb: u3
     read
 }
 
-fn crop(frame: &mut Vec<u8>, from_w: usize, w: usize, h: usize) {
-    for y in 1..h {
-        frame.copy_within(y * from_w * 4..y * from_w * 4 + w * 4, y * w * 4);
+/// The `w` x `h` part at `at` of a frame `from_w` wide, in its place.
+fn crop(frame: &mut Vec<u8>, from_w: usize, at: (usize, usize), w: usize, h: usize) {
+    for row in 0..h {
+        let from = ((at.1 + row) * from_w + at.0) * 4;
+        frame.copy_within(from..from + w * 4, row * w * 4);
     }
     frame.truncate(w * h * 4);
 }
@@ -866,6 +888,11 @@ impl Capture for Kms {
             self.screens_changed();
             if self.card.crtc_fb(self.output().crtc).is_ok_and(|fb| fb == 0) {
                 return Ok(None);
+            }
+        } else if self.looked.elapsed() > Duration::from_secs(2) {
+            self.looked = Instant::now();
+            if self.card.outputs().is_ok_and(|now| !now.is_empty() && (now.len() != self.outputs.len() || now.iter().zip(&self.outputs).any(|(a, b)| (a.crtc, a.w, a.h) != (b.crtc, b.w, b.h)))) {
+                self.screens_changed();
             }
         }
         self.read()?;
@@ -1159,11 +1186,11 @@ mod tests {
                 }
                 let mut out = Vec::new();
                 // The first read opens the GPU's reader; the best of the next ones is what a screen costs.
-                let mut r = read_framebuffer(&reader, &mut gl, fb.fb_id, w as usize, h as usize, &mut out);
+                let mut r = read_framebuffer(&reader, &mut gl, fb.fb_id, (0, 0), w as usize, h as usize, &mut out);
                 let mut took = Duration::MAX;
                 for _ in 0..5 {
                     let t = Instant::now();
-                    r = r.and_then(|_| read_framebuffer(&reader, &mut gl, fb.fb_id, w as usize, h as usize, &mut out));
+                    r = r.and_then(|_| read_framebuffer(&reader, &mut gl, fb.fb_id, (0, 0), w as usize, h as usize, &mut out));
                     took = took.min(t.elapsed());
                 }
                 let mut id = fb.fb_id;

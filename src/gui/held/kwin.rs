@@ -345,7 +345,23 @@ impl Held {
         }
         let what = if name.is_empty() { text.trim().trim_end_matches('/').rsplit('/').next().unwrap_or(text).to_string() } else { name };
         let now = Instant::now();
-        Held { token, catching, id: None, script: format!("sshremote-held-{pid}-{token}"), new: false, was: None, what, since: now, looked: now, said, ended: false, told: None, polled: now, asked: false }
+        let mut held = Held { token, catching, id: None, script: format!("sshremote-held-{pid}-{token}"), new: false, was: None, what, since: now, looked: now, said, ended: false, told: None, polled: now, asked: false };
+        // Nothing was started: the next window another program opens is none of this pane's.
+        if held.said.is_some() {
+            held.stop_catching();
+        }
+        held
+    }
+
+    /// The wait for its window is over: one caught meanwhile is another program's, shown again
+    /// where it was.
+    fn stop_catching(&mut self) {
+        if let Some(s) = self.catching.take() {
+            unload(&s);
+            if let Some(id) = self.take_caught() {
+                run_once(&format!("{}-go", self.script), &letgo(&id, false, None));
+            }
+        }
     }
 
     pub(in crate::gui) fn ended(&self) -> bool {
@@ -369,9 +385,7 @@ impl Held {
                 self.id = Some(id);
                 self.new = true;
             } else if self.since.elapsed() > GIVE_UP {
-                if let Some(s) = self.catching.take() {
-                    unload(&s);
-                }
+                self.stop_catching();
                 self.said = Some(t!("{} opened no window of its own to show here.", self.what));
             }
         }
@@ -381,7 +395,10 @@ impl Held {
             _ => t!("{} is here", self.what),
         };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui.visuals().weak_text_color());
-        ctx.request_repaint_after(LOOK.max(Duration::from_millis(200)));
+        // Nothing more to look for once it has said why.
+        if self.id.is_some() || self.said.is_none() {
+            ctx.request_repaint_after(LOOK.max(Duration::from_millis(200)));
+        }
         let Some(id) = self.id.clone() else { return };
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let shown = !minimized && !super::covered(&ctx, rect);

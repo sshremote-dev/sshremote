@@ -16,25 +16,39 @@ enum Out {
 
 /// What is typed into a program, written on a thread of its own: a program that does not read
 /// (a paste into a stopped one, say) holds that thread, never the window or the agent's loop.
-struct Input(mpsc::SyncSender<Vec<u8>>);
+struct Input(mpsc::SyncSender<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+/// The most typed (or pasted) into one program that waits for it to read, in bytes.
+const MOST_TYPED: usize = 16 << 20;
 
 impl Input {
     fn new(mut file: File) -> Input {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = waiting.clone();
         std::thread::spawn(move || {
             for data in rx {
-                if file.write_all(&data).and_then(|_| file.flush()).is_err() {
+                let done = file.write_all(&data).and_then(|_| file.flush());
+                written.fetch_sub(data.len(), std::sync::atomic::Ordering::Relaxed);
+                if done.is_err() {
                     return;
                 }
             }
         });
-        Input(tx)
+        Input(tx, waiting)
     }
 
-    /// Queues `data`; a program that has not read the last 256 writes loses this one, as keys
-    /// typed into a frozen program are.
+    /// Queues `data`; a program that has not read the last 256 writes (or 16 MB) loses this one,
+    /// as keys typed into a frozen program are.
     fn write(&self, data: &[u8]) {
-        let _ = self.0.try_send(data.to_vec());
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.1.load(Relaxed) + data.len() > MOST_TYPED {
+            return;
+        }
+        self.1.fetch_add(data.len(), Relaxed);
+        if self.0.try_send(data.to_vec()).is_err() {
+            self.1.fetch_sub(data.len(), Relaxed);
+        }
     }
 }
 
@@ -294,7 +308,8 @@ mod sys {
     const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
 
     pub struct Handle {
-        console: usize,
+        /// The pseudo console, 0 once closed (by the thread that sees the shell end).
+        console: std::sync::Arc<std::sync::Mutex<usize>>,
         process: usize,
     }
 
@@ -416,11 +431,17 @@ mod sys {
                 return Err(os_err("CreateProcess"));
             }
             CloseHandle(pi.hThread);
-            let (console, process) = (console as usize, pi.hProcess as usize);
-            // The output pipe stays open until the pseudo console is closed, so close it when the shell exits.
+            let (console, process) = (std::sync::Arc::new(std::sync::Mutex::new(console as usize)), pi.hProcess as usize);
+            // The output pipe stays open until the pseudo console is closed, so close it when the
+            // shell exits; once closed, nothing uses it again (`resize`).
+            let closing = console.clone();
             std::thread::spawn(move || {
                 if WaitForSingleObject(process as HANDLE, INFINITE) == WAIT_OBJECT_0 {
-                    ClosePseudoConsole(console as _);
+                    let mut c = closing.lock().unwrap_or_else(|e| e.into_inner());
+                    if *c != 0 {
+                        ClosePseudoConsole(*c as _);
+                        *c = 0;
+                    }
                 }
             });
             Ok((File::from_raw_handle(in_w), File::from_raw_handle(out_r), Handle { console, process }))
@@ -429,7 +450,11 @@ mod sys {
 
     impl Handle {
         pub fn resize(&self, cols: u16, rows: u16) {
-            unsafe { ResizePseudoConsole(self.console as _, COORD { X: cols as i16, Y: rows as i16 }) };
+            let c = self.console.lock().unwrap_or_else(|e| e.into_inner());
+            if *c != 0 {
+                // SAFETY: the pseudo console, open while held here (closing it takes this lock).
+                unsafe { ResizePseudoConsole(*c as _, COORD { X: cols as i16, Y: rows as i16 }) };
+            }
         }
 
         pub fn exit_text(&self) -> Option<String> {

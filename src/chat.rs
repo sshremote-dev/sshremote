@@ -1210,7 +1210,7 @@ pub(crate) fn when(at: u64) -> String {
 }
 
 /// How many earlier messages are kept with each host.
-const HISTORY_KEEP: usize = 300;
+pub const HISTORY_KEEP: usize = 300;
 /// The longest message kept or shown; a longer one is cut there (a chat is not for files).
 pub const MAX_MESSAGE: usize = 16 << 10;
 

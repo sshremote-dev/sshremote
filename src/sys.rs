@@ -636,6 +636,69 @@ pub fn write_whole(path: &std::path::Path, data: &[u8], private: bool, durable: 
     done
 }
 
+/// `text` cut to `most` characters (with an ellipsis): what another computer says is shown, and
+/// laid out each frame, as a line or a few.
+pub fn cut(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((at, _)) => format!("{}\u{2026}", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// When process `pid` started, in the system's own units, where this process may ask: with its
+/// number, it tells that process from a later one given the same number.
+pub fn started(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // Its 22nd field, after the name in parentheses (which may hold anything).
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        return stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the process's BSD information read into a buffer of its size.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let got = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+        return (got == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a handle opened to ask its times, and closed again.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let (mut made, mut a, mut b, mut c): (FILETIME, FILETIME, FILETIME, FILETIME) = Default::default();
+        let ok = unsafe { GetProcessTimes(h, &mut made, &mut a, &mut b, &mut c) };
+        unsafe { CloseHandle(h) };
+        return (ok != 0).then(|| (u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// This process: its number and when it started (`started`, 0 where that is not known).
+pub fn me() -> (u32, u64) {
+    static ME: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    *ME.get_or_init(|| (std::process::id(), started(std::process::id()).unwrap_or(0)))
+}
+
+/// Whether the process `me` once gave still runs: one of that number that started when it did.
+pub fn still(who: (u32, u64)) -> bool {
+    match (who.1, started(who.0)) {
+        (0, _) => alive(who.0),
+        (stamp, Some(now)) => now == stamp && alive(who.0),
+        // Not to be asked (another user's, as alive says), or gone.
+        (_, None) => alive(who.0),
+    }
+}
+
 /// Whether process `pid` still runs (one of another user's too).
 pub fn alive(pid: u32) -> bool {
     #[cfg(windows)]

@@ -147,8 +147,10 @@ export default class DeskHelper extends Extension {
     _onCreated(win) {
         if (!this._waits.size || win.get_window_type() !== Meta.WindowType.NORMAL || win.get_transient_for())
             return;
+        const now = GLib.get_monotonic_time();
         for (const wait of this._waits.values()) {
-            if (wait.id)
+            // One the app no longer waits for (it gave up, or ended without a word) catches nothing.
+            if (wait.id || now - wait.since > 30e6)
                 continue;
             if (win.get_pid() === wait.pid)
                 return;

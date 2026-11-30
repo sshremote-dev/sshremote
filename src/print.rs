@@ -49,15 +49,26 @@ fn as_them() -> Option<Option<crate::console_user::AsUser>> {
 }
 
 /// The service's part on Windows: SSH Remote's printer's pipe listened to from the start, so no
-/// other program takes its name first; looked for again while the printer is not there.
+/// other program takes its name first; looked for again while the printer is not there. While
+/// another program has the name, the printer holds its jobs, which go on once the service has it.
 #[cfg(windows)]
 pub fn serve_jobs() {
     let mut held = None;
     loop {
         if held.is_none() && os::installed() {
             held = os::listen();
+            os::hold_jobs(held.is_none());
         }
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_secs(if held.is_none() { 5 } else { 30 }));
+    }
+}
+
+/// The service stops: the printer holds its jobs until it is back (another program could take
+/// the pipe's name meanwhile).
+#[cfg(windows)]
+pub fn stop_jobs() {
+    if os::installed() {
+        os::hold_jobs(true);
     }
 }
 
@@ -65,6 +76,12 @@ pub fn serve_jobs() {
 /// their first job).
 pub fn installed() -> bool {
     spool_dir().is_some() && os::installed()
+}
+
+/// The printer's backend as this version writes it, where an older one set it up.
+#[cfg(target_os = "linux")]
+pub fn renew() {
+    os::renew()
 }
 
 /// One job taken from the folder and told to a viewer, not yet answered.
@@ -104,6 +121,11 @@ impl Spool {
         let dir = spool_dir()?;
         #[cfg(windows)]
         let _listen = os::listen();
+        // Held by a service that stopped: they go on to this one (where it may resume them).
+        #[cfg(windows)]
+        if _listen.is_some() {
+            os::hold_jobs(false);
+        }
         Some(Spool {
             dir,
             told: HashMap::new(),
@@ -174,6 +196,12 @@ pub fn set_up(on: bool) -> Result<String, String> {
 
 /// Prints the PDF at `path` on this computer's default printer; what to tell the person.
 pub fn print_here(path: &Path, title: &str) -> Result<String, String> {
+    // A PDF only, as a print job is: anything else a host sent is not handed to the printer.
+    let mut head = [0u8; 5];
+    let pdf = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && head == *b"%PDF-";
+    if !pdf {
+        return Err(n!("what came is no PDF").into());
+    }
     os::print(path, title)
 }
 
@@ -214,14 +242,16 @@ if [ $# -eq 0 ]; then
     exit 0
 fi
 uid=$(id -u "$2" 2>/dev/null) || { echo "ERROR: no user $2" >&2; exit 5; }
-dir=/var/spool/sshremote-print/$uid
+spool=/var/spool/sshremote-print
+dir=$spool/$uid
 mkdir -p "$dir" && chown "$uid" "$dir" && chmod 700 "$dir" || exit 1
 name=$(printf '%s' "$3" | tr -c 'A-Za-z0-9 ._()-' '_' | cut -c1-80)
 name=${name%.pdf}
 [ -n "$name" ] || name=document
-part="$dir/$1-$name.pdf.part"
-if [ -n "$6" ]; then cat "$6" > "$part"; else cat > "$part"; fi || exit 1
-chown "$uid" "$part" && chmod 600 "$part" && mv "$part" "$dir/$1-$name.pdf"
+# Written in root's own folder and renamed into the user's (where links are theirs to put).
+part=$(mktemp "$spool/.job.XXXXXXXX") || exit 1
+if [ -n "$6" ]; then cat "$6" > "$part"; else cat > "$part"; fi || { rm -f "$part"; exit 1; }
+chown "$uid" "$part" && chmod 600 "$part" && mv -fT "$part" "$dir/$1-$name.pdf" || { rm -f "$part"; exit 1; }
 "#;
 
     /// A printer of PDFs: CUPS turns whatever is printed into one before the backend has it.
@@ -268,6 +298,14 @@ chown "$uid" "$part" && chmod 600 "$part" && mv "$part" "$dir/$1-$name.pdf"
 
     pub fn installed() -> bool {
         std::path::Path::new(BACKEND).exists() && run("lpstat", &["-p", QUEUE]).is_ok()
+    }
+
+    /// A backend an older version set up is written again as this one's (as root alone can).
+    pub fn renew() {
+        // SAFETY: a plain call.
+        if unsafe { libc::geteuid() } == 0 && std::fs::read(BACKEND).is_ok_and(|on| on != SCRIPT.as_bytes()) {
+            let _ = std::fs::write(BACKEND, SCRIPT);
+        }
     }
 
     pub fn install() -> Result<String, String> {

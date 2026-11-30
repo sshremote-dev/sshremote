@@ -438,7 +438,11 @@ pub fn add_virtual(w: u16, h: u16) -> Result<(String, Virtual), String> {
         let mut added = sproxy.receive_signal("PipeWireStreamAdded").await.map_err(err("signal"))?;
         session.call::<_, _, ()>("Start", &()).await.map_err(err("Start"))?;
         let made = async {
-            let msg = added.next().await.ok_or("GNOME did not publish the new monitor's stream")?;
+            let msg = match futures_util::future::select(added.next(), std::pin::pin!(super::portal::after(STREAM_WITHIN))).await {
+                futures_util::future::Either::Left((m, _)) => m,
+                futures_util::future::Either::Right(_) => None,
+            }
+            .ok_or("GNOME did not publish the new monitor's stream")?;
             let (node,): (u32,) = msg.body().deserialize().map_err(err("PipeWire node"))?;
             let desc = format!("pipewiresrc path={node} do-timestamp=true keepalive-time=1000 ! video/x-raw,width={w},height={h} ! fakesink sync=false");
             let pipe = gst::parse::launch(&desc)
@@ -466,6 +470,10 @@ pub fn add_virtual(w: u16, h: u16) -> Result<(String, Virtual), String> {
     })
 }
 
+/// How long GNOME may take to publish a stream it started (it never does when the screen locks
+/// meanwhile).
+const STREAM_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Connectors and current modes of the monitors, primary first, from Mutter's DisplayConfig.
 async fn monitors(conn: &Connection) -> Vec<(String, Monitor, (i32, i32, f64))> {
     let Ok(dc) = Proxy::new(
@@ -479,10 +487,13 @@ async fn monitors(conn: &Connection) -> Vec<(String, Monitor, (i32, i32, f64))> 
         return Vec::new();
     };
     let state: Result<crate::display::MutterState, _> = dc.call("GetCurrentState", &()).await;
-    let Ok((_, mons, logical, _)) = state else { return Vec::new() };
+    let Ok((_, mons, logical, props)) = state else { return Vec::new() };
     let primary: Vec<String> = logical.iter().filter(|l| l.4).flat_map(|l| l.5.iter().map(|m| m.0.clone())).collect();
+    // In the physical layout (2) places and windows are in the screens' own pixels already; in
+    // the logical one (1), the default of GNOME on Wayland with fractional scaling, in points.
+    let physical = props.get("layout-mode").and_then(|v| u32::try_from(v).ok()) == Some(2);
     let place = |connector: &str| {
-        logical.iter().find(|l| l.5.iter().any(|m| m.0 == connector)).map_or((0, 0, 1.0), |l| (l.0, l.1, l.2))
+        logical.iter().find(|l| l.5.iter().any(|m| m.0 == connector)).map_or((0, 0, 1.0), |l| (l.0, l.1, if physical { 1.0 } else { l.2 }))
     };
     // Turned a quarter (transforms 1, 3 and their flipped 5, 7): the picture is the mode on its side.
     let sideways = |connector: &str| logical.iter().any(|l| l.3 % 2 == 1 && l.5.iter().any(|m| m.0 == connector));
@@ -526,7 +537,13 @@ impl Gnome {
         let Begun { conn, session, stream_path, list, current, mut added } = zbus::block_on(begin(index, src, own))?;
         const NO_FRAME: &str = "no frame from the GNOME stream within 5 s (is a desktop session logged in and unlocked?)";
         let started = (|| {
-            let msg = zbus::block_on(added.next()).ok_or("GNOME did not publish a PipeWire stream")?;
+            let msg = zbus::block_on(async {
+                match futures_util::future::select(added.next(), std::pin::pin!(super::portal::after(STREAM_WITHIN))).await {
+                    futures_util::future::Either::Left((m, _)) => m,
+                    futures_util::future::Either::Right(_) => None,
+                }
+            })
+            .ok_or("GNOME did not publish a PipeWire stream")?;
             let (node,): (u32,) = msg.body().deserialize().map_err(err("PipeWire node"))?;
             if own {
                 let s = super::pw::Stream::open(None, node, std::time::Duration::from_secs(5)).map_err(|(e, ours)| {

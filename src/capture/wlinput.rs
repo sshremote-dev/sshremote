@@ -12,6 +12,8 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
@@ -28,6 +30,10 @@ struct Globals {
     /// The monitors by their names, for a pointer kept to one of them; the registry's name each,
     /// and where each is among the others.
     outputs: Vec<(WlOutput, String, u32, Option<(i32, i32)>)>,
+    /// Where each monitor is, as xdg-output says by its registry name (wlroots desktops put 0, 0
+    /// in every wl_output's geometry).
+    xdg: Option<ZxdgOutputManagerV1>,
+    placed: Vec<(u32, ZxdgOutputV1, Option<(i32, i32)>)>,
 }
 
 impl Dispatch<WlRegistry, ()> for Globals {
@@ -37,11 +43,15 @@ impl Dispatch<WlRegistry, ()> for Globals {
                 "wl_seat" if g.seat.is_none() => g.seat = Some(r.bind(name, version.min(1), qh, ())),
                 "zwlr_virtual_pointer_manager_v1" => g.pointers = Some((r.bind(name, version.min(2), qh, ()), version.min(2))),
                 "zwp_virtual_keyboard_manager_v1" => g.keyboards = Some(r.bind(name, 1, qh, ())),
+                "zxdg_output_manager_v1" => g.xdg = Some(r.bind(name, version.min(3), qh, ())),
                 // Its name comes from version 4 on.
                 "wl_output" if version >= 4 => g.outputs.push((r.bind(name, 4, qh, name), String::new(), name, None)),
                 _ => {}
             },
-            wl_registry::Event::GlobalRemove { name } => g.outputs.retain(|o| o.2 != name),
+            wl_registry::Event::GlobalRemove { name } => {
+                g.outputs.retain(|o| o.2 != name);
+                g.placed.retain(|p| p.0 != name);
+            }
             _ => {}
         }
     }
@@ -58,6 +68,16 @@ impl Dispatch<WlOutput, u32> for Globals {
     }
 }
 
+impl Dispatch<ZxdgOutputV1, u32> for Globals {
+    fn event(g: &mut Globals, _: &ZxdgOutputV1, e: zxdg_output_v1::Event, id: &u32, _: &Connection, _: &QueueHandle<Globals>) {
+        if let zxdg_output_v1::Event::LogicalPosition { x, y } = e
+            && let Some(p) = g.placed.iter_mut().find(|p| p.0 == *id)
+        {
+            p.2 = Some((x, y));
+        }
+    }
+}
+
 macro_rules! ignore {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for Globals {
@@ -65,7 +85,7 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(WlSeat, ZwlrVirtualPointerManagerV1, ZwpVirtualKeyboardManagerV1, ZwlrVirtualPointerV1, ZwpVirtualKeyboardV1);
+ignore!(WlSeat, ZwlrVirtualPointerManagerV1, ZwpVirtualKeyboardManagerV1, ZwlrVirtualPointerV1, ZwpVirtualKeyboardV1, ZxdgOutputManagerV1);
 
 /// The modifiers' keysyms and their bits.
 const MODS: [(u32, u32); 8] =
@@ -196,7 +216,20 @@ impl WlInput {
     /// screen it shares is (it gives no names); false where none is there.
     pub fn keep_at(&mut self, at: (i32, i32)) -> bool {
         let _ = self.queue.roundtrip(&mut self.globals);
-        let found: Vec<String> = self.globals.outputs.iter().filter(|o| o.3 == Some(at) && !o.1.is_empty()).map(|o| o.1.clone()).collect();
+        // Each monitor's place among the others, asked of xdg-output where it is offered.
+        let qh = self.queue.handle();
+        let g = &mut self.globals;
+        if let Some(m) = g.xdg.clone() {
+            for o in &g.outputs {
+                if !g.placed.iter().any(|p| p.0 == o.2) {
+                    g.placed.push((o.2, m.get_xdg_output(&o.0, &qh, o.2), None));
+                }
+            }
+            let _ = self.queue.roundtrip(&mut self.globals);
+        }
+        let g = &self.globals;
+        let place = |o: &(WlOutput, String, u32, Option<(i32, i32)>)| g.placed.iter().find(|p| p.0 == o.2).and_then(|p| p.2).or(o.3);
+        let found: Vec<String> = g.outputs.iter().filter(|o| place(o) == Some(at) && !o.1.is_empty()).map(|o| o.1.clone()).collect();
         match found.as_slice() {
             [name] => {
                 let name = name.clone();
@@ -375,6 +408,22 @@ pub(super) fn tempfile_fd() -> Result<std::fs::File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a wlroots desktop with monitors side by side (SSHREMOTE_WL_KEEP="X,Y=NAME;..."): the
+    /// pointer is kept to the one at each place, as xdg-output says where it is (wl_output's
+    /// geometry says 0, 0 there).
+    #[test]
+    #[ignore]
+    fn the_pointer_is_kept_to_the_monitor_at_its_place() {
+        let Ok(cases) = std::env::var("SSHREMOTE_WL_KEEP") else { return };
+        let mut w = WlInput::open().unwrap();
+        for case in cases.split(';') {
+            let (at, name) = case.split_once('=').unwrap();
+            let (x, y) = at.split_once(',').unwrap();
+            assert!(w.keep_at((x.parse().unwrap(), y.parse().unwrap())), "{case}");
+            assert_eq!(w.bound.as_deref(), Some(name), "{case}");
+        }
+    }
 
     /// Super+Q reaches Hyprland as Q's own code with Super held, and Shift's characters come
     /// from the keys a US keyboard has them on.

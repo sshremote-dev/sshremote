@@ -165,6 +165,8 @@ struct Line {
     taken: AtomicBool,
     straight: Mutex<Option<SocketAddr>>,
     moved: AtomicU8,
+    /// Cut off here (`end`): what still comes is taken no more.
+    cut: AtomicBool,
     punch: Option<Punch>,
     /// The viewer's wait for the agent's addresses: UDP, whether its packets are checked, TCP.
     answer: Mutex<Option<mpsc::Sender<(Vec<SocketAddr>, bool, Vec<SocketAddr>)>>>,
@@ -414,6 +416,7 @@ pub struct Ender(Arc<Line>);
 
 impl Ender {
     pub fn end(&self) {
+        self.0.cut.store(true, Ordering::Release);
         self.0.ended.store(true, Ordering::Release);
         let _ = self.0.tcp.shutdown(std::net::Shutdown::Both);
         if let Some(t) = guard(&self.0.tcp_path).as_ref() {
@@ -631,6 +634,12 @@ impl SealedReader {
 impl Read for SealedReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.at == self.plain.len() {
+            // Cut off here (the person at the screen, a policy): nothing more is taken, whatever
+            // still comes (on Windows a read under way is not woken by the connection's shutdown,
+            // and goes on taking what the other side sends).
+            if self.line.cut.load(Ordering::Acquire) {
+                return Ok(0);
+            }
             let frame = match self.sealed_frame() {
                 // A straight path that went quiet (UDP, or a TCP one a router dropped): the relay
                 // alone for this computer a while, as `LOST` says.
@@ -1188,6 +1197,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         taken: AtomicBool::new(false),
         straight: Mutex::new(None),
         moved: AtomicU8::new(0),
+        cut: AtomicBool::new(false),
         punch,
         answer: Mutex::new(None),
         tried: AtomicU8::new(0),
@@ -1642,8 +1652,11 @@ mod tests {
         stop.store(true, Ordering::Release);
         let (sent1, sent2) = (w1.join().unwrap(), w2.join().unwrap());
         thread::sleep(Duration::from_millis(300));
+        // The viewer ends: the agent hears it; then the agent ends, and the viewer hears that
+        // (a read under way on Windows is woken by the other side's end, not by its own).
         ve.end();
         assert_eq!(r1.join().unwrap().unwrap(), sent1);
+        ae.end();
         assert_eq!(r2.join().unwrap().unwrap(), sent2);
     }
 

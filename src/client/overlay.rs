@@ -391,8 +391,7 @@ impl Viewer {
                 self.redraw()
             }
             'g' => {
-                self.sess.send(ToAgent::Fetch { tag: 0, path: text.clone() })?;
-                self.fetched = true;
+                self.fetch(text.clone())?;
                 self.notify(&format!("Downloading {text}..."))
             }
             _ => self.upload(&text),

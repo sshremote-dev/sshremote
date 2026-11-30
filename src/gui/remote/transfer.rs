@@ -75,11 +75,12 @@ impl Remote {
     /// unless they are too large to bring over unasked.
     pub(in crate::gui) fn files_copied_there(&mut self, list: Vec<crate::proto::ClipFile>) -> Result<(), String> {
         const MOST: u64 = 200 << 20;
-        let total: u64 = list.iter().map(|f| f.size).sum();
+        // As the host says: what comes is held to it (`fetch_started`).
+        let total = list.iter().try_fold(0u64, |a, f| a.checked_add(f.size)).unwrap_or(u64::MAX);
         if list.is_empty() {
             return Ok(());
         }
-        if total > MOST {
+        if total > MOST || list.len() > 1000 {
             self.notify(&t!("{} MB copied there: too much to bring over by itself; fetch it in Files", total >> 20));
             return Ok(());
         }
@@ -92,6 +93,7 @@ impl Remote {
             let tag = self.next_tag | crate::files::DONE_TAG;
             self.next_tag += 1;
             self.fetch_dirs.insert(tag, dir.clone());
+            self.clip_budget.insert(tag, f.size);
             tags.push(tag);
             paths.push(dir.join(&name));
             self.send(ToAgent::Fetch { tag, path: f.path })?;
@@ -461,6 +463,13 @@ impl Remote {
 impl Remote {
     /// A download begins: into the folder its request chose.
     pub(super) fn fetch_started(&mut self, id: u32, size: u64, tag: u32, name: String) -> Result<(), String> {
+        // Files copied there come to no more than the host said they were.
+        if let Some(left) = self.clip_budget.get_mut(&tag) {
+            if size > *left {
+                return self.send(ToAgent::FetchCancel { id, tag });
+            }
+            *left -= size;
+        }
         let dir = self.fetch_dirs.get(&tag).cloned().unwrap_or_else(crate::files::downloads);
         let started = self.sess.fetch_start(&mut self.inbox, id, size, &dir, &name).map_err(|e| t!("connection lost: {}", e))?;
         if let Some(crate::files::Note::Done { text, .. }) = started {

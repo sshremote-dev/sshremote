@@ -1089,6 +1089,9 @@ struct Team {
     /// The shared address books, by their ID, each kept in a file of its own. Taken after the
     /// record's lock when both are, never before it.
     books: Mutex<BTreeMap<String, Book>>,
+    /// The accounts asked a link to set a new password, mailed by a thread of their own (the
+    /// answer to an ask comes as soon for an account that gets one as for one that does not).
+    resets: (Mutex<Vec<String>>, std::sync::Condvar),
 }
 
 impl Team {
@@ -1113,6 +1116,7 @@ impl Team {
             pruned: AtomicU64::new(0),
             audit_file: Mutex::default(),
             books: Mutex::new(books),
+            resets: Default::default(),
         })
     }
 
@@ -1272,7 +1276,11 @@ impl Team {
             return Err(fail(429, "too many asks for this account: try again in 15 minutes"));
         }
         if let Some(name) = user {
-            let _ = self.mail_link(&name, true, None);
+            let mut r = lock(&self.resets.0);
+            if r.len() < 100 && !r.contains(&name) {
+                r.push(name);
+                self.resets.1.notify_one();
+            }
         }
         Ok(ok(json!({"sent": true})))
     }
@@ -1601,6 +1609,22 @@ pub fn serve(args: &[String]) -> Result<(), String> {
 }
 
 fn listen(server: TcpListener, team: Arc<Team>) {
+    // Links to set a new password, mailed one after the other.
+    {
+        let team = team.clone();
+        std::thread::spawn(move || {
+            loop {
+                let name = {
+                    let mut r = lock(&team.resets.0);
+                    while r.is_empty() {
+                        r = team.resets.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                    }
+                    r.remove(0)
+                };
+                let _ = team.mail_link(&name, true, None);
+            }
+        });
+    }
     // When computers were last seen is kept every half minute, not at every look.
     {
         let team = team.clone();
@@ -2198,17 +2222,28 @@ impl Team {
     /// once (the old ones no longer work). The password again, so a session left open on someone
     /// else's computer does not hand them a way past the authenticator.
     fn my_backup_codes(&self, req: &Req, method: &str) -> Reply {
-        let (_, me) = self.person(req)?;
+        let (session, me) = self.person(req)?;
         if method == "GET" {
             return Ok(ok(json!({"left": me.backup.len(), "totp": !me.totp.is_empty()})));
         }
         if me.totp.is_empty() {
             return Err(fail(400, "two-step sign-in is not set up for this account"));
         }
+        // New codes stand in for the authenticator: the app's month-long sign-in on a computer
+        // (whose file could be taken) never makes them, the console's does.
+        if self.store().sessions.get(&session).is_some_and(|x| x.app) {
+            return Err(fail(403, "the app's sign-in does not make backup codes: sign in to the team's console"));
+        }
         let v = req.json()?;
         let password = v["password"].as_str().unwrap_or("");
         if !self.try_from(req.who) {
             return Err(fail(429, "too many wrong tries from this address: try again in 15 minutes"));
+        }
+        // Guesses at one account are counted together, from however many addresses, as at sign-in.
+        let account = format!("name:{}", me.name.to_lowercase());
+        if !self.try_as(&account, MOST_NAME_TRIES) {
+            self.untry(req.who);
+            return Err(fail(429, "too many wrong tries at this account: try again in 15 minutes"));
         }
         let ldap = self.store().ldap.clone();
         let right = if !me.password.is_empty() {
@@ -2217,13 +2252,16 @@ impl Team {
             matches!(ldap_check(&l, &me.name, password), Ok(Some(_)))
         } else {
             self.untry(req.who);
+            self.untry_as(&account);
             return Err(fail(400, "this account has no password here: ask an administrator for new backup codes"));
         };
         // Not 401, which would sign the console out.
         if !right {
+            self.failed(req, "login-failed", &me.name, n!("wrong password"));
             return Err(fail(403, "the password is wrong"));
         }
         self.untry(req.who);
+        self.untry_as(&account);
         let (shown, hashes) = backup_codes();
         {
             let mut s = self.store();
@@ -2566,7 +2604,7 @@ fn curl_text(s: &str) -> Option<String> {
 fn run_curl(args: &[&str], config: &str) -> Result<std::process::Output, String> {
     use std::process::Stdio;
     let mut cmd = std::process::Command::new("curl");
-    cmd.args(args).args(["-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("-q").args(args).args(["-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::sys::quiet(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("curl is needed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -3280,8 +3318,13 @@ impl Team {
                     return Err(fail(403, "access rules name this device group: only an administrator may remove it"));
                 }
                 // Its computers would be left without its policy, which is an administrator's too.
-                if c.user.role != Role::Admin && s.device_groups.get(g).is_some_and(|p| *p != Policy::default()) && s.devices.values().any(|d| d.group == g) {
+                let held = c.user.role != Role::Admin && s.device_groups.get(g).is_some_and(|p| *p != Policy::default());
+                if held && s.devices.values().any(|d| d.group == g) {
                     return Err(fail(403, "computers are in this device group and its policy holds them: only an administrator may remove it"));
+                }
+                // So are those that join by its enrollment tokens.
+                if held && s.tokens.values().any(|t| t.group == g) {
+                    return Err(fail(403, "enrollment tokens join computers to this device group and its policy holds them: only an administrator may remove it"));
                 }
                 if s.device_groups.remove(g).is_none() {
                     return Err(fail(404, "there is no such device group"));
@@ -3573,6 +3616,11 @@ impl Team {
         if s.users.keys().any(|k| Some(k.as_str()) != old && k.eq_ignore_ascii_case(&name)) {
             return Err(fail(409, "there is a user of that name already"));
         }
+        // Without a password of its own, an account signs in by its name in the directory: renamed
+        // by a script, it would be another person's there.
+        if c.token.is_some() && before.as_ref().is_some_and(|b| b.password.is_empty() && !b.name.eq_ignore_ascii_case(&name)) {
+            return Err(fail(403, "an API token cannot rename an account that signs in through the directory or single sign-on"));
+        }
         let mut u = before.clone().unwrap_or_else(|| User { display: name.clone(), ..User::default() });
         u.name = name.clone();
         if let Some(d) = v["display"].as_str() {
@@ -3784,6 +3832,10 @@ impl Team {
 
     fn put_settings(&self, req: &Req, c: &Caller) -> Reply {
         let v = req.json()?;
+        // How people sign in (and where the links that set a password go): never a script's to change.
+        if c.token.is_some() && ["oidc", "ldap", "smtp"].iter().any(|k| v.get(*k).is_some()) {
+            return Err(fail(403, "an API token cannot change how people sign in or where the team's mail goes"));
+        }
         let mut kept = self.store();
         // Changed on a copy: a setting refused leaves the others as they were too.
         let mut s = kept.clone();

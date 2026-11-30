@@ -180,10 +180,10 @@ struct Viewer {
     target: Option<String>,
     files: RemoteFiles,
     transfers: Vec<Transfer>,
-    /// Screenshots asked for and not come yet, and whether any file was asked for: what the host
-    /// sends unasked is not kept.
+    /// Screenshots asked for and not come yet, and the files and folders asked for (the latest):
+    /// what the host sends unasked is not kept.
     snaps_asked: u32,
-    fetched: bool,
+    fetched: Vec<String>,
     /// Messages from the person at the screen not read yet.
     unread: usize,
     host: String,
@@ -216,6 +216,14 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// Asks for file or folder `path` to be downloaded.
+    fn fetch(&mut self, path: String) -> io::Result<()> {
+        if self.fetched.len() >= 64 {
+            self.fetched.remove(0);
+        }
+        self.fetched.push(path.clone());
+        self.sess.send(ToAgent::Fetch { tag: 0, path })
+    }
 
     fn run_action(&mut self, a: Action) -> io::Result<()> {
         match a {
@@ -566,7 +574,9 @@ impl Viewer {
                     self.files_go(path)?;
                 }
             }
-            ToClient::FetchStart { id, tag, .. } if !self.fetched => self.sess.send(ToAgent::FetchCancel { id, tag })?,
+            ToClient::FetchStart { id, tag, name, .. } if !self.fetched.iter().any(|path| crate::files::within_request(path, &name)) => {
+                self.sess.send(ToAgent::FetchCancel { id, tag })?
+            }
             ToClient::FetchStart { id, size, name, .. } => {
                 if let Some(crate::files::Note::Done { text, .. }) = self.sess.fetch_start(&mut self.inbox, id, size, &crate::files::downloads(), &name)? {
                     self.notify(&format!("Download of {name} failed: {text}"))?;
@@ -863,7 +873,7 @@ impl Viewer {
         files: RemoteFiles::default(),
         transfers: Vec::new(),
         snaps_asked: 0,
-        fetched: opt.probe_fetch.is_some(),
+        fetched: opt.probe_fetch.iter().cloned().collect(),
         unread: 0,
         peer: crate::chat::Peer::new(&host),
         host: host.clone(),
@@ -892,7 +902,7 @@ impl Viewer {
 pub fn run(opt: Options) -> Result<(), String> {
     // What is said before the screen comes (asking the person there, and the code to compare
     // when asking without a password) is shown on the terminal while it waits.
-    let (sess, tx, rx) = Session::open_noting(&opt.target()?, opt.gui, &|t: &str| eprintln!("sshremote: {}", t.replace('\n', "\n           ")))?;
+    let (sess, tx, rx) = Session::open_noting(&opt.target()?, opt.gui, &|t: &str| eprintln!("sshremote: {}", t.split('\n').map(clean).collect::<Vec<_>>().join("\n           ")))?;
     let mut v = Viewer::new(&opt, sess, if opt.probe.is_some() { Box::new(io::sink()) } else { Box::new(io::stdout()) });
     let interactive = opt.probe.is_none();
     let deadline = opt.probe.as_ref().map(|p| Instant::now() + Duration::from_secs_f64(p.0));

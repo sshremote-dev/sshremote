@@ -21,6 +21,8 @@ const SC: &str = "org.freedesktop.portal.ScreenCast";
 pub struct Screen {
     pub node: u32,
     pub at: (i32, i32),
+    /// Whether the portal said where it is (`at` is (0, 0) otherwise).
+    pub placed: bool,
     pub size: (i32, i32),
 }
 
@@ -55,12 +57,12 @@ const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Ready once `d` has passed, kept by a thread of its own (zbus's executor has no timers); the
 /// thread ends early when this is dropped.
-struct After {
+pub(super) struct After {
     state: std::sync::Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>,
     thread: std::thread::Thread,
 }
 
-fn after(d: std::time::Duration) -> After {
+pub(super) fn after(d: std::time::Duration) -> After {
     let state = std::sync::Arc::new(std::sync::Mutex::new((false, None::<std::task::Waker>)));
     let shared = std::sync::Arc::downgrade(&state);
     let until = std::time::Instant::now() + d;
@@ -234,7 +236,7 @@ async fn start_on(types: u32, restore: Option<&str>, input: bool, apart: bool) -
     // source_type 1 is a monitor, 2 a window.
     let monitor = props.get("source_type").and_then(|v| u32::try_from(v).ok()) == Some(1);
     let pair = |props: &HashMap<String, OwnedVariant>, k: &str| props.get(k).and_then(|v| <(i32, i32)>::try_from(v.clone()).ok()).unwrap_or((0, 0));
-    let mut screens: Vec<Screen> = streams.iter().map(|(node, p)| Screen { node: *node, at: pair(p, "position"), size: pair(p, "size") }).collect();
+    let mut screens: Vec<Screen> = streams.iter().map(|(node, p)| Screen { node: *node, at: pair(p, "position"), placed: p.contains_key("position"), size: pair(p, "size") }).collect();
     screens.sort_by_key(|s| (s.at.0, s.at.1));
 
     let fd: OwnedFd =

@@ -36,7 +36,7 @@
             <RegistryValue Root="HKLM" Key="Software\Classes\sshremote" Type="string" Value="URL:SSH Remote"/>
             <RegistryValue Root="HKLM" Key="Software\Classes\sshremote" Name="URL Protocol" Type="string" Value=""/>
             <RegistryValue Root="HKLM" Key="Software\Classes\sshremote\DefaultIcon" Type="string" Value="&quot;[INSTALLDIR]sshremote.exe&quot;,0"/>
-            <RegistryValue Root="HKLM" Key="Software\Classes\sshremote\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]sshremote.exe&quot; &quot;%1&quot;"/>
+            <RegistryValue Root="HKLM" Key="Software\Classes\sshremote\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]sshremote.exe&quot; --open-link &quot;%1&quot;"/>
           </Component>
         </Directory>
       </Directory>

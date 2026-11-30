@@ -1949,7 +1949,8 @@ async function boot() {
   if (langNow !== "en") localize();
   labels();
   brand();
-  if (bad) { try { note = said(decodeURIComponent(bad[1])); } catch { note = bad[1]; } }
+  // Words from the sign-on this tab began, not from any link to the console.
+  if (bad && begun) { try { note = said(decodeURIComponent(bad[1]).slice(0, 300)); } catch { note = bad[1].slice(0, 300); } }
   if (hand && appNonce && appNonceOk) { showHandoff(hand[1]); return; }
   if (link && !appNonce) { await showLink(link[1].toLowerCase()); return; }
   if (!appNonce && token) {

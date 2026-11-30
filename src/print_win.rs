@@ -68,7 +68,8 @@ pub fn uninstall() -> Result<String, String> {
     Ok(format!("The printer \"{}\" is gone.", super::NAME))
 }
 
-/// The name of the job the printer prints now and who printed it, if Windows says.
+/// The name of the job the printer prints now and who printed it (an account's name, without
+/// its domain), if Windows says: the one marked as printing, or the only one there is.
 fn printing_now() -> Option<(String, String)> {
     use windows_sys::Win32::Graphics::Printing::{ClosePrinter, EnumJobsW, JOB_INFO_1W, JOB_STATUS_PRINTING, OpenPrinterW, PRINTER_HANDLE};
     let name = wide(super::NAME);
@@ -94,7 +95,9 @@ fn printing_now() -> Option<(String, String)> {
                 }
                 String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
             };
-            jobs.iter().find(|j| j.Status & JOB_STATUS_PRINTING != 0).or(jobs.first()).map(|j| (text(j.pDocument), text(j.pUserName)))
+            // Another's job never decides whose this one is: with several and none printing, nobody's.
+            let job = jobs.iter().find(|j| j.Status & JOB_STATUS_PRINTING != 0).or(if jobs.len() == 1 { jobs.first() } else { None });
+            job.map(|j| (text(j.pDocument), text(j.pUserName)))
         } else {
             None
         };
@@ -110,30 +113,74 @@ fn file_name(title: &str) -> String {
     if t.is_empty() { "document".into() } else { t }
 }
 
-/// Puts job `n`'s PDF in the folder of `owner`, who printed it, written as them (never as
-/// SYSTEM, whom a link of theirs could lead elsewhere); a job of someone this process cannot
-/// act as, or of nobody signed in, goes nowhere.
-fn deliver(owner: &str, title: &str, data: &[u8], n: u64) {
+/// Puts job `n`'s PDF, as `read` gives it, in the folder of `owner` (the SID of whoever printed
+/// it), written as them as it comes (never as SYSTEM, whom a link of theirs could lead
+/// elsewhere); a job of someone this process cannot act as, or of nobody signed in, goes nowhere.
+fn deliver(owner: Option<&str>, title: &str, n: u64, read: &mut dyn FnMut(&mut [u8]) -> usize) {
     use crate::console_user::{User, own_name, running_as_system};
-    if !data.starts_with(b"%PDF") || owner.is_empty() {
+    use std::io::Write;
+    let Some(owner) = owner.filter(|o| !o.is_empty()) else { return };
+    let mut buf = vec![0u8; 1 << 16];
+    let mut head = 0;
+    while head < 4 {
+        let got = read(&mut buf[head..]);
+        if got == 0 {
+            break;
+        }
+        head += got;
+    }
+    if !buf[..head].starts_with(b"%PDF") {
         return;
     }
-    let write = |dir: &Path| {
+    let write = |dir: &Path, read: &mut dyn FnMut(&mut [u8]) -> usize, buf: &mut [u8]| {
         let part = dir.join(format!("{n}-{}.pdf.part", file_name(title)));
-        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&part, data).is_ok() {
-            let _ = std::fs::rename(&part, part.with_extension(""));
+        let done = std::fs::create_dir_all(dir).and_then(|_| std::fs::File::create(&part)).and_then(|mut f| {
+            f.write_all(&buf[..head])?;
+            loop {
+                let got = read(buf);
+                if got == 0 {
+                    return Ok(());
+                }
+                f.write_all(&buf[..got])?;
+            }
+        });
+        if done.is_err() || std::fs::rename(&part, part.with_extension("")).is_err() {
+            let _ = std::fs::remove_file(&part);
         }
     };
     if running_as_system() {
-        let Some(u) = User::all().into_iter().find(|u| u.name().is_some_and(|n| n.eq_ignore_ascii_case(owner))) else { return };
+        // Windows names the job's owner without the domain: of two accounts of that name signed
+        // in (a domain's and this computer's), the job is neither's.
+        let mut named: Vec<User> = User::all().into_iter().filter(|u| u.name().is_some_and(|n| n.eq_ignore_ascii_case(owner))).collect();
+        let sids: std::collections::HashSet<Vec<u8>> = named.iter().filter_map(User::sid).collect();
+        if sids.len() != 1 {
+            return;
+        }
+        let u = named.swap_remove(0);
         let dir = super::user_spool(&u.profile);
         if let Some(_as_them) = u.impersonate() {
-            write(&dir);
+            write(&dir, read, &mut buf);
         }
     } else if own_name().is_some_and(|me| me.eq_ignore_ascii_case(owner))
         && let Some(dir) = super::spool_dir()
     {
-        write(&dir);
+        write(&dir, read, &mut buf);
+    }
+}
+
+/// Holds the printer's jobs (paused) while `hold`: while another program has the pipe's name,
+/// none goes to it.
+pub fn hold_jobs(hold: bool) {
+    use windows_sys::Win32::Graphics::Printing::{ClosePrinter, OpenPrinterW, PRINTER_ACCESS_ADMINISTER, PRINTER_CONTROL_PAUSE, PRINTER_CONTROL_RESUME, PRINTER_DEFAULTSW, PRINTER_HANDLE, SetPrinterW};
+    let name = wide(super::NAME);
+    let defaults = PRINTER_DEFAULTSW { DesiredAccess: PRINTER_ACCESS_ADMINISTER, ..Default::default() };
+    let mut h = PRINTER_HANDLE::default();
+    // SAFETY: the printer opened to be paused or resumed, and closed again.
+    unsafe {
+        if OpenPrinterW(name.as_ptr(), &mut h, &defaults) != 0 {
+            SetPrinterW(h, 0, std::ptr::null(), if hold { PRINTER_CONTROL_PAUSE } else { PRINTER_CONTROL_RESUME });
+            ClosePrinter(h);
+        }
     }
 }
 
@@ -166,22 +213,18 @@ pub fn listen() -> Option<Listener> {
                 }
                 if connected {
                     n += 1;
-                    let (title, owner) = printing_now().unwrap_or_default();
-                    let mut data = Vec::new();
-                    let mut chunk = vec![0u8; 1 << 16];
-                    loop {
+                    let (title, owner) = printing_now().map_or((String::new(), None), |(t, o)| (t, Some(o)));
+                    // The job is whole when the spooler closes its end.
+                    let mut read = |buf: &mut [u8]| {
                         let mut got = 0u32;
-                        // SAFETY: reads into `chunk`, at most its length.
-                        let ok = unsafe { ReadFile(pipe, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, std::ptr::null_mut()) } != 0;
-                        if got > 0 {
-                            data.extend_from_slice(&chunk[..got as usize]);
-                        }
-                        // The job is whole when the spooler closes its end.
-                        if !ok || got == 0 {
-                            break;
-                        }
-                    }
-                    deliver(&owner, &title, &data, n);
+                        // SAFETY: reads into `buf`, at most its length.
+                        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut got, std::ptr::null_mut()) } != 0;
+                        if ok { got as usize } else { 0 }
+                    };
+                    deliver(owner.as_deref(), &title, n, &mut read);
+                    // What was not taken is read to its end, so the spooler is done with it.
+                    let mut rest = vec![0u8; 1 << 16];
+                    while read(&mut rest) > 0 {}
                 }
                 // SAFETY: the pipe this thread owns.
                 unsafe { DisconnectNamedPipe(pipe) };
@@ -226,9 +269,9 @@ fn default_printer() -> Option<String> {
     }
 }
 
-/// The PDF's pages drawn by Windows at `size` (each page fitted into it): BGRA rows, and each
-/// page's width and height.
-fn pages(path: &Path, fit: (u32, u32)) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
+/// The PDF's pages drawn by Windows at `size` (each page fitted into it), one at a time, each
+/// given to `each` as BGRA rows with its width and height: how many there were.
+fn pages(path: &Path, fit: (u32, u32), each: &mut dyn FnMut(&[u8], u32, u32)) -> Result<usize, String> {
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Storage::StorageFile;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -240,8 +283,8 @@ fn pages(path: &Path, fit: (u32, u32)) -> Result<Vec<(Vec<u8>, u32, u32)>, Strin
     let full = std::path::absolute(path).map_err(|x| x.to_string())?;
     let file = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(full.to_string_lossy().as_ref())).and_then(|a| a.join()).map_err(e("the file"))?;
     let doc = PdfDocument::LoadFromFileAsync(&file).and_then(|a| a.join()).map_err(e("the PDF"))?;
-    let mut out = Vec::new();
-    for i in 0..doc.PageCount().map_err(e("the PDF"))? {
+    let count = doc.PageCount().map_err(e("the PDF"))?;
+    for i in 0..count {
         let page = doc.GetPage(i).map_err(e("a page"))?;
         let size = page.Size().map_err(e("a page"))?;
         let scale = (fit.0 as f64 / size.Width.max(1.0) as f64).min(fit.1 as f64 / size.Height.max(1.0) as f64);
@@ -272,16 +315,16 @@ fn pages(path: &Path, fit: (u32, u32)) -> Result<Vec<(Vec<u8>, u32, u32)>, Strin
             let over = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
             bgra.extend_from_slice(&[over(b), over(g), over(r), 255]);
         }
-        out.push((bgra, info.width, info.height));
+        each(&bgra, info.width, info.height);
     }
-    Ok(out)
+    Ok(count as usize)
 }
 
 pub fn print(path: &Path, title: &str) -> Result<String, String> {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HORZRES, SRCCOPY, StretchDIBits, VERTRES,
     };
-    use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+    use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
     let printer = default_printer().ok_or(n!("this computer has no default printer"))?;
     let (spool, device) = (wide("WINSPOOL"), wide(&printer));
     // SAFETY: a printer's device context made, drawn on and deleted here.
@@ -294,31 +337,33 @@ pub fn print(path: &Path, title: &str) -> Result<String, String> {
         // At most about 40 million pixels a page.
         let shrink = (40e6 / (room.0 as f64 * room.1 as f64)).sqrt().min(1.0);
         let fit = ((room.0 as f64 * shrink) as u32, (room.1 as f64 * shrink) as u32);
-        let drawn = match pages(path, fit) {
-            Ok(p) => p,
-            Err(e) => {
-                DeleteDC(dc);
-                return Err(e);
-            }
-        };
         let name = wide(title);
         let doc = DOCINFOW { cbSize: std::mem::size_of::<DOCINFOW>() as i32, lpszDocName: name.as_ptr(), lpszOutput: std::ptr::null(), lpszDatatype: std::ptr::null(), fwType: 0 };
         if StartDocW(dc, &doc) <= 0 {
             DeleteDC(dc);
             return Err(crate::lang::fill(n!("{} did not take the job"), &[&printer]));
         }
-        for (px, w, h) in &drawn {
+        // Each page printed as it is drawn: a long document never waits in memory whole.
+        let mut page = |px: &[u8], w: u32, h: u32| {
             StartPage(dc);
-            let k = (room.0 as f64 / *w as f64).min(room.1 as f64 / *h as f64);
-            let (dw, dh) = ((*w as f64 * k) as i32, (*h as f64 * k) as i32);
+            let k = (room.0 as f64 / w as f64).min(room.1 as f64 / h as f64);
+            let (dw, dh) = ((w as f64 * k) as i32, (h as f64 * k) as i32);
             let (x, y) = ((room.0 as i32 - dw) / 2, (room.1 as i32 - dh) / 2);
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: *w as i32, biHeight: -(*h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
-            StretchDIBits(dc, x, y, dw, dh, 0, 0, *w as i32, *h as i32, px.as_ptr().cast(), &bi, DIB_RGB_COLORS, SRCCOPY);
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+            StretchDIBits(dc, x, y, dw, dh, 0, 0, w as i32, h as i32, px.as_ptr().cast(), &bi, DIB_RGB_COLORS, SRCCOPY);
             EndPage(dc);
-        }
+        };
+        let drawn = match pages(path, fit, &mut page) {
+            Ok(n) => n,
+            Err(e) => {
+                AbortDoc(dc);
+                DeleteDC(dc);
+                return Err(e);
+            }
+        };
         EndDoc(dc);
         DeleteDC(dc);
-        Ok(if drawn.len() == 1 { crate::lang::fill(n!("1 page printed on {}"), &[&printer]) } else { crate::lang::fill(n!("{} pages printed on {}"), &[&drawn.len(), &printer]) })
+        Ok(if drawn == 1 { crate::lang::fill(n!("1 page printed on {}"), &[&printer]) } else { crate::lang::fill(n!("{} pages printed on {}"), &[&drawn, &printer]) })
     }
 }

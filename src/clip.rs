@@ -361,6 +361,13 @@ impl Clip {
         }
     }
 
+    /// Puts text from the other side on the local clipboard, not waited for (the window's own:
+    /// nothing is pasted at once there).
+    pub fn set_soon(&mut self, text: String) {
+        let (tx, _) = mpsc::channel();
+        let _ = self.to_board.send(Req::Set(text, tx));
+    }
+
     /// Puts a picture (PNG) from the other side on the local clipboard, not waited for: what
     /// comes on the channel says whether it is there.
     pub fn set_image_later(&mut self, png: Vec<u8>) -> Receiver<bool> {

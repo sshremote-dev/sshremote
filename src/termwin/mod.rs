@@ -385,10 +385,65 @@ struct Search {
     missing: bool,
 }
 
+/// What a program writes, with each operating system command (`ESC ] ... BEL`) cut at a length:
+/// the parser keeps one whole however long, and a title once for each push of it (up to 4096).
+#[derive(Default)]
+struct OscCap {
+    /// 0 outside one, 1 after an ESC, 2 within one.
+    state: u8,
+    len: usize,
+    head: [u8; 3],
+}
+
+impl OscCap {
+    /// The clipboard's (OSC 52) may be large; a title, a link or a folder is not.
+    fn most(&self) -> usize {
+        if &self.head == b"52;" { 8 << 20 } else { 4096 }
+    }
+
+    fn pass<'a>(&mut self, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        let mut out: Option<Vec<u8>> = None;
+        for (i, &b) in data.iter().enumerate() {
+            let keep = match self.state {
+                2 if matches!(b, 0x07 | 0x18 | 0x1a) => {
+                    self.state = 0;
+                    true
+                }
+                2 if b == 0x1b => {
+                    self.state = 1;
+                    true
+                }
+                2 => {
+                    if self.len < 3 {
+                        self.head[self.len] = b;
+                    }
+                    self.len += 1;
+                    self.len <= self.most()
+                }
+                1 if b == b']' => {
+                    (self.state, self.len, self.head) = (2, 0, [0; 3]);
+                    true
+                }
+                _ => {
+                    self.state = u8::from(b == 0x1b);
+                    true
+                }
+            };
+            match (&mut out, keep) {
+                (Some(o), true) => o.push(b),
+                (None, false) => out = Some(data[..i].to_vec()),
+                _ => {}
+            }
+        }
+        out.map_or(std::borrow::Cow::Borrowed(data), std::borrow::Cow::Owned)
+    }
+}
+
 struct Tab {
     id: u32,
     term: Term<Listener>,
     parser: Processor,
+    osc: OscCap,
     events: mpsc::Receiver<TermEvent>,
     title: String,
     /// A name the user gave the tab, which the program's title does not replace.
@@ -756,6 +811,7 @@ impl TermWindow {
             id,
             term,
             parser: Processor::new(),
+            osc: OscCap::default(),
             events: rx,
             title: crate::lang::tr_msg(&profile.name).into_owned(),
             custom: None,
@@ -861,7 +917,8 @@ impl TermWindow {
     pub fn output(&mut self, id: u32, data: &[u8]) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.collect.saw(data);
-            t.parser.advance(&mut t.term, data);
+            let data = t.osc.pass(data);
+            t.parser.advance(&mut t.term, &data);
             t.rev += 1;
         }
     }
@@ -950,6 +1007,7 @@ impl TermWindow {
                 let (data, exit) = l.drain();
                 if !data.is_empty() {
                     t.collect.saw(&data);
+                    let data = t.osc.pass(&data);
                     t.parser.advance(&mut t.term, &data);
                     t.rev += 1;
                 }

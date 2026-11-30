@@ -90,8 +90,11 @@ impl Remote {
         } else {
             let keep = || -> std::io::Result<std::path::PathBuf> {
                 std::fs::create_dir_all(crate::files::downloads())?;
-                // The host names the job: only a name of its own in Downloads, never a path.
-                let (mut out, to) = crate::files::create_free(&crate::files::downloads(), &crate::files::local_name(&f.name))?;
+                // The host names the job: only a name of its own in Downloads, never a path, and a
+                // PDF's whatever it called it (never a program to run).
+                let name = crate::files::local_name(&f.name);
+                let stem = name.strip_suffix(".pdf").or_else(|| name.strip_suffix(".PDF")).unwrap_or(&name);
+                let (mut out, to) = crate::files::create_free(&crate::files::downloads(), &format!("{stem}.pdf"))?;
                 std::io::copy(&mut std::fs::File::open(&f.file)?, &mut out)?;
                 Ok(to)
             };

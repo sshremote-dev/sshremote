@@ -33,14 +33,31 @@ const QUEUED_MOST: usize = 256 << 20;
 struct Gate {
     queued: Mutex<(std::collections::VecDeque<usize>, usize)>,
     room: std::sync::Condvar,
+    /// Less than `QUEUED_MOST` where it is set (a web gateway's sessions, many on one server).
+    most: std::sync::atomic::AtomicUsize,
+}
+
+/// What a message of `bytes` takes once read, as the queue counts it: a list's entries become
+/// strings of their own (up to six times its bytes); the rest about what came.
+fn held_for(m: &ToClient, bytes: usize) -> usize {
+    match m {
+        ToClient::DirList { .. } | ToClient::Pointers(_) | ToClient::Monitors { .. } | ToClient::WindowList { .. } | ToClient::AppList { .. } | ToClient::UiTree { .. } | ToClient::ClipFiles(_) => {
+            bytes.saturating_mul(6)
+        }
+        _ => bytes,
+    }
 }
 
 /// Waits until a message of `n` bytes fits among those waiting (one alone always does), and
 /// counts it; false once nobody takes them any more.
 fn wait_room(gate: &std::sync::Weak<Gate>, n: usize) -> bool {
     let Some(g) = gate.upgrade() else { return false };
+    let most = match g.most.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => QUEUED_MOST,
+        m => m,
+    };
     let mut q = g.queued.lock().unwrap_or_else(|e| e.into_inner());
-    while q.1 > 0 && q.1 + n > QUEUED_MOST {
+    while q.1 > 0 && q.1 + n > most {
         q = g.room.wait_timeout(q, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
         // Only this reader holds it: what took the messages is gone.
         if Arc::strong_count(&g) == 1 {
@@ -60,6 +77,11 @@ pub struct Events {
 }
 
 impl Events {
+    /// Holds the agent's messages back once `bytes` of them wait, rather than `QUEUED_MOST`.
+    pub fn hold_at_most(&self, bytes: usize) {
+        self.gate.most.store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn took(&self, ev: Ev) -> Ev {
         if matches!(ev, Ev::Net(_)) {
             let mut q = self.gate.queued.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +266,14 @@ impl Session {
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n @ 1..) = errors.read(&mut buf) {
-                    errlog.lock().unwrap().extend_from_slice(&buf[..n]);
+                    // Only its last words are kept: they are shown after a failure, and a host's
+                    // endless ones would fill this computer's memory.
+                    let mut log = errlog.lock().unwrap_or_else(|e| e.into_inner());
+                    log.extend_from_slice(&buf[..n]);
+                    if log.len() > 64 << 10 {
+                        let cut = log.len() - (32 << 10);
+                        log.drain(..cut);
+                    }
                 }
             });
         }
@@ -280,7 +309,8 @@ impl Session {
                                 }
                                 Err(e) => Err(e.to_string()),
                             };
-                            (m, p.len())
+                            let n = m.as_ref().map_or(p.len(), |m| held_for(m, p.len()));
+                            (m, n)
                         }
                         Ok(None) => (Err(n!("connection closed").into()), 0),
                         Err(e) => (Err(e.to_string()), 0),
@@ -428,7 +458,7 @@ impl Session {
     }
 
     pub fn log(&self) -> String {
-        String::from_utf8_lossy(&self.errlog.lock().unwrap()).trim().to_string()
+        String::from_utf8_lossy(&self.errlog.lock().unwrap_or_else(|e| e.into_inner())).trim().to_string()
     }
 
     pub fn close(&mut self) {
@@ -747,7 +777,7 @@ impl Control {
     }
 
     fn use_preset(&mut self, i: usize) {
-        let p = &PRESETS[i];
+        let Some(p) = PRESETS.get(i) else { return };
         self.preset = p.name.into();
         let mode = if p.mode.to_u8() > self.max_mode.to_u8() { self.max_mode } else { p.mode };
         (self.s.scale, self.s.mode, self.s.fps) = (p.scale, mode, p.fps);

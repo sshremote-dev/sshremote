@@ -75,10 +75,14 @@ impl Punch {
     pub fn race(&self, peers: &[SocketAddr], until: Instant, check: Arc<dyn Fn(&mut TcpStream) -> bool + Send + Sync>) -> Option<TcpStream> {
         let (tx, rx) = mpsc::channel::<TcpStream>();
         let done = Arc::new(AtomicBool::new(false));
+        // Checks under way: one that began in time is let finish (the other side may take its
+        // connection as it ends).
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hand = {
-            let done = done.clone();
+            let (done, running) = (done.clone(), running.clone());
             move |mut s: TcpStream, tx: &mpsc::Sender<TcpStream>| {
-                let (tx, done, check) = (tx.clone(), done.clone(), check.clone());
+                let (tx, done, check, running) = (tx.clone(), done.clone(), check.clone(), running.clone());
+                running.fetch_add(1, Ordering::AcqRel);
                 std::thread::spawn(move || {
                     let _ = s.set_nodelay(true);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
@@ -86,6 +90,7 @@ impl Punch {
                         let _ = s.set_read_timeout(None);
                         let _ = tx.send(s);
                     }
+                    running.fetch_sub(1, Ordering::AcqRel);
                 });
             }
         };
@@ -123,7 +128,15 @@ impl Punch {
         drop(tx);
         let got = rx.recv_timeout(until.saturating_duration_since(Instant::now()) + Duration::from_secs(3)).ok();
         done.store(true, Ordering::Release);
-        got
+        got.or_else(|| {
+            // Time is up: no check begins now, but one under way (whose answer the other side
+            // may have) still hands its connection over.
+            let end = Instant::now() + Duration::from_secs(7);
+            while running.load(Ordering::Acquire) > 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            rx.try_recv().ok()
+        })
     }
 }
 

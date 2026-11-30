@@ -277,7 +277,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 Some(name) => {
                     let password = read_secret("team password: ").map_err(|e| e.to_string())?;
                     let user = match client::sign_in_password(url, name, &password, None) {
-                        Err(e) if e.contains("code") => {
+                        Err(e) if e == "code needed" => {
                             let code = read_secret("authenticator code: ").map_err(|e| e.to_string())?;
                             client::sign_in_password(url, name, &password, Some(code.trim()))?
                         }

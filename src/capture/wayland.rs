@@ -87,10 +87,20 @@ impl Wayland {
     /// The compositor's own virtual pointer kept to the screen shown, which the portal says the
     /// place of: unkept, it would go over every monitor as one.
     fn keep_pointer(&mut self) {
-        let at = self.origin();
+        let Some(at) = self.shared_at() else { return };
         if let Some(wl) = self.wl.as_mut().filter(|w| w.has_pointer()) {
             wl.keep_at(at);
         }
+    }
+
+    /// Where the screen shown is among the monitors, as the portal says (it shares one, or each
+    /// of several), or an added screen is.
+    fn shared_at(&self) -> Option<(i32, i32)> {
+        if let Some(e) = self.extra() {
+            return Some(e.at);
+        }
+        let l = self.live.as_ref()?;
+        l.portal.screens.iter().find(|s| s.node == l.portal.node).or(l.portal.screens.first()).filter(|s| s.placed).map(|s| s.at)
     }
 
     /// Whether input reaches the desktop (it has the remote-desktop portal).

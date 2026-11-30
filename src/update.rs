@@ -98,6 +98,8 @@ fn for_here(file: &serde_json::Value) -> bool {
 /// copy changed behind its back would confuse it. The command that updates it is returned.
 pub fn managed_by(exe: &Path) -> Option<&'static str> {
     let p = exe.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    // A canonical path on Windows begins \\?\ (C:\... after it).
+    let p = p.strip_prefix("//?/").map_or_else(|| p.clone(), str::to_string);
     if p.contains("/cellar/") || p.contains("/caskroom/") || p.contains("/homebrew/") || p.contains("/linuxbrew/") {
         Some("brew upgrade sshremote")
     } else if p.contains("/scoop/apps/") {
@@ -191,7 +193,13 @@ fn version_in(file: &Path) -> Option<String> {
     // ends), and no more of it than a program has.
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
+    // Never opened before it is known to be a file (opening some devices does something), and
+    // where it really is, its last part no link (one put there after the look is not followed).
+    let real = std::fs::canonicalize(file).ok()?;
+    if !std::fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY).open(&real).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
@@ -388,9 +396,26 @@ fn aside(exe: &Path) -> Option<PathBuf> {
 /// Removes what an update left behind: the programs it replaced, no longer running.
 pub fn tidy() {
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe()
+        && !installing()
+    {
         let _ = aside(&exe);
     }
+}
+
+/// Whether Windows Installer is installing something now (its `_MSIExecute` mutex is there):
+/// the copy a package of this program moved aside is what it puts back if the install fails.
+#[cfg(windows)]
+fn installing() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = crate::sys::wide(r"Global\_MSIExecute");
+    // SAFETY: a handle opened only to see that it can be, and closed at once.
+    let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+    true
 }
 
 /// `sshremote update [--check]`: says whether there is a newer version, and puts it in place.

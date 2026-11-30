@@ -248,7 +248,7 @@ fn parse_client(args: &[String]) -> Result<options::Options, String> {
             "--term" => {}
             "--preset" => {
                 let v = val()?;
-                o.preset = if v == "auto" { None } else { Some(v.parse().map_err(|_| "bad --preset")?) };
+                o.preset = if v == "auto" { None } else { Some(v.parse::<usize>().ok().filter(|i| *i < crate::proto::PRESETS.len()).ok_or("bad --preset")?) };
             }
             "--budget" => o.budget = Some(val()?.parse().map_err(|_| "bad --budget")?),
             "--mode" => o.mode = Some(Mode::parse(&val()?).ok_or("bad --mode")?),
@@ -288,7 +288,7 @@ fn parse_client(args: &[String]) -> Result<options::Options, String> {
             "--sound" => o.sound = true,
             "--fullscreen" => o.open.push_str(" fullscreen"),
             "--open" => o.open = val()?,
-            "--probe" => probe = Some(val()?.parse::<f64>().map_err(|_| "bad --probe")?),
+            "--probe" => probe = Some(val()?.parse::<f64>().ok().filter(|s| (0.0..=86_400.0).contains(s)).ok_or("bad --probe: 0 to 86400 seconds")?),
             "--view" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').ok_or("bad --view")?;
@@ -473,6 +473,35 @@ fn main() {
     if args.first().is_some_and(|a| a == "--saved-login") && args.len() > 3 && args[2] == "--" {
         std::process::exit(saved_login(&args[1], &args[3..]));
     }
+    // A sshremote:// link opened from a browser or another program (`--open-link LINK`, or the
+    // link alone as it was registered before): the window opens with it, and nothing else on the
+    // line is taken (a launcher that passes quotes through cannot add options).
+    // Started from the desktop's menu, which gives no link.
+    if args.len() == 1 && args[0] == "--open-link" {
+        args.clear();
+    }
+    let link = match args.as_slice() {
+        [flag, l] if flag == "--open-link" => Some(l.clone()),
+        [l] if l.starts_with("sshremote://") => Some(l.clone()),
+        [flag, ..] if flag == "--open-link" => Some(String::new()),
+        _ => None,
+    };
+    if let Some(l) = link {
+        #[cfg(feature = "remote")]
+        let fine = !l.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') && net::Address::parse(&l).is_some();
+        #[cfg(not(feature = "remote"))]
+        let fine = false;
+        if !fine {
+            eprintln!("sshremote: not a link to a computer: {l}");
+            std::process::exit(2);
+        }
+        let opt = parse_client(&["--gui".to_string(), l]).expect("a link's options");
+        if let Err(e) = open_window(opt) {
+            eprintln!("sshremote: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Started again with administrator rights, the window before's tabs with it.
     let again = args.len() == 1 && args[0] == admin::AGAIN;
     if args.is_empty() || again {
@@ -521,6 +550,8 @@ fn main() {
     }
     if let Err(e) = run(&args) {
         let who = if args[0] == "mcp" { "sshremote mcp" } else { "sshremote" };
+        // A host's words may be in it: none of its escape sequences reach this terminal.
+        let e: String = e.chars().map(|c| if c.is_control() && !matches!(c, '\n' | '\t') { '\u{fffd}' } else { c }).collect();
         eprintln!("{who}: {e}");
         std::process::exit(1);
     }

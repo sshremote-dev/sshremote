@@ -223,8 +223,20 @@ fn read() -> Vec<Computer> {
             }
             list
         }
-        Err(_) => from_older_files(path.parent()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => from_older_files(path.parent()),
+        // No text: kept aside, as one that does not parse.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let _ = std::fs::copy(&path, path.with_extension(format!("json.unreadable-{}", crate::sys::now_secs())));
+            Vec::new()
+        }
+        // There, but not to be read now (its rights, too many files open): nothing is written
+        // over it while this lasts.
+        Err(_) => {
+            UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Vec::new();
+        }
     };
+    UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
     if take_in_old_tunnels(path.parent(), &mut list) {
         write(&list);
     }
@@ -333,8 +345,14 @@ pub fn from_older_files(dir: Option<&std::path::Path>) -> Vec<Computer> {
     out
 }
 
+/// The list was there at the last look but could not be read.
+static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn write(list: &[Computer]) {
     let Some(path) = file() else { return };
+    if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }

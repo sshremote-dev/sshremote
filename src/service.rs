@@ -236,6 +236,7 @@ fn report(state: u32) {
 
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     if code == SERVICE_CONTROL_STOP {
+        crate::print::stop_jobs();
         report(SERVICE_STOPPED);
         std::process::exit(0);
     }
@@ -319,15 +320,8 @@ pub fn msi(args: &[String]) -> Result<(), String> {
             } else {
                 Ok(())
             };
-            // Copies the package moved aside, once nothing runs them.
-            if let Some(dir) = installed_exe().as_deref().and_then(std::path::Path::parent) {
-                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    if name.starts_with("sshremote") && name.ends_with(".old.exe") {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
-            }
+            // The copy the package moved aside stays until the install is over (it comes back if
+            // a later step fails): the program's next start outside it takes it away.
             r
         }
         "removing" if crate::admin::service_installed() => uninstall(),

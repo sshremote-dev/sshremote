@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
-use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND};
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -66,7 +66,8 @@ fn pipe(name: &str, access: u32, sddl: &[u16]) -> Result<File, String> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), access, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, &sa) };
+    // The first of its name (one made before by someone else is never joined).
+    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), access | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, &sa) };
     unsafe { LocalFree(sd as _) };
     if h == INVALID_HANDLE_VALUE {
         return Err(format!("could not create {name}: {}", io::Error::last_os_error()));
@@ -90,7 +91,8 @@ pub fn pipe_names(base: &str) -> (String, String) {
 }
 
 pub fn run(backend: &str) -> Result<(), String> {
-    let base = format!(r"\\.\pipe\sshremote-{}", std::process::id());
+    // Named past guessing, so nobody makes it first.
+    let base = format!(r"\\.\pipe\sshremote-{}-{}", std::process::id(), crate::sys::hex(&crate::sys::random(8)));
     let (down_name, up_name) = pipe_names(&base);
     let sddl = user_only_sddl()?;
     let mut down = pipe(&down_name, PIPE_ACCESS_OUTBOUND, &sddl)?;

@@ -47,8 +47,9 @@ struct Gate {
     local: Option<String>,
     /// Failed sign-ins by address: how many, and when the last was.
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// Open sockets by address, so one browser (or one attacker) cannot take them all.
-    sockets: Mutex<HashMap<IpAddr, usize>>,
+    /// Open sockets by address (`place_of`, and its wider range), so one browser (or one
+    /// attacker, with however many addresses of one network) cannot take them all.
+    sockets: Mutex<HashMap<(IpAddr, bool), usize>>,
     /// Served by a team server: its people only, the team's computers only.
     team: Option<Arc<dyn TeamGate>>,
 }
@@ -56,6 +57,20 @@ struct Gate {
 /// Connections served at once, and sockets from one address: enough for many tabs, not for a flood.
 const MOST_CONNECTIONS: usize = 512;
 const MOST_SOCKETS_EACH: usize = 32;
+const MOST_SOCKETS_WIDE: usize = 128;
+/// A session's own share of this server's memory: the agent's messages waiting for the browser,
+/// and the largest picture kept (an 8K screen, or three 4K ones side by side).
+const GATEWAY_QUEUED: usize = 32 << 20;
+const GATEWAY_PIXELS: usize = 36 << 20;
+
+/// An address as the limits count it: an IPv6 one by its /64 (a household's or a host's), or by
+/// its /48 (`wide`: a site's); an IPv4 one as it is.
+fn place_of(ip: IpAddr, wide: bool) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (!0u128 << if wide { 80 } else { 64 })).into()),
+        v4 => v4,
+    }
+}
 /// Wrong gateway passwords from all addresses together in a quarter of an hour before every
 /// password try waits.
 const MOST_FAILURES: u32 = 50;
@@ -190,7 +205,10 @@ impl Hurry {
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
-                let _ = c.shutdown(std::net::Shutdown::Both);
+                // Done in the last moment: it stays.
+                if !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                }
             });
         }
         Hurry(done)
@@ -328,28 +346,32 @@ fn serve(conn: TcpStream, gate: &Gate) -> Result<(), String> {
                 return respond(&conn, "403 Forbidden", "text/plain", b"wrong origin");
             }
             // A socket is held for as long as the page is open: a few per address.
+            let keys = [(place_of(who, false), false), (place_of(who, true), true)];
             let mut sockets = gate.sockets.lock().map_err(|e| e.to_string())?;
-            let open = sockets.entry(who).or_insert(0);
-            if *open >= MOST_SOCKETS_EACH {
+            if sockets.get(&keys[0]).is_some_and(|n| *n >= MOST_SOCKETS_EACH) || sockets.get(&keys[1]).is_some_and(|n| *n >= MOST_SOCKETS_WIDE) {
                 drop(sockets);
                 return respond(&conn, "429 Too Many Requests", "text/plain", b"too many connections");
             }
-            *open += 1;
+            for k in keys {
+                *sockets.entry(k).or_insert(0) += 1;
+            }
             drop(sockets);
-            struct Held<'a>(&'a Gate, IpAddr);
+            struct Held<'a>(&'a Gate, [(IpAddr, bool); 2]);
             impl Drop for Held<'_> {
                 fn drop(&mut self) {
-                    if let Ok(mut m) = self.0.sockets.lock()
-                        && let Some(n) = m.get_mut(&self.1)
-                    {
-                        *n -= 1;
-                        if *n == 0 {
-                            m.remove(&self.1);
+                    if let Ok(mut m) = self.0.sockets.lock() {
+                        for k in &self.1 {
+                            if let Some(n) = m.get_mut(k) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    m.remove(k);
+                                }
+                            }
                         }
                     }
                 }
             }
-            let _held = Held(gate, who);
+            let _held = Held(gate, keys);
             let accept = {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD
@@ -563,11 +585,14 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
     }
     let _ = socket2::SockRef::from(r.get_ref()).set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10)));
     let v: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+    // Wrong tries counted by the address's network (`place_of`), the browser's own address
+    // passed on to the relay.
+    let place = place_of(who, false);
     let blocked = gate
         .failures
         .lock()
         .map_err(|e| e.to_string())?
-        .get(&who)
+        .get(&place)
         .is_some_and(|(n, at)| *n >= 5 && at.elapsed() < Duration::from_secs(900));
     let size = |k: &str, d: u64, lo: u64, hi: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(d).clamp(lo, hi) as u16;
     let view = (size("w", 1280, 64, 7680), size("h", 720, 64, 4320));
@@ -594,7 +619,7 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         let name = v.get("open").and_then(|o| o.get("name")).and_then(|x| x.as_str()).map(crate::pointers::clean_name).filter(|n| !n.is_empty());
         let addr = crate::net::Address { id: device.clone(), relay, for_whom: Some(who) };
         let open = Open { name: name.unwrap_or_else(|| format!("ID {}", crate::computers::spaced(&device))), agent: crate::transport::Target::Direct { addr, password }, lazy: false, shell: None };
-        return client(r, w, open, view, term).map(|_| ());
+        return client(r, w, open, view, term, &|_| {}).map(|_| ());
     }
     // A computer by its remote access ID: its own password is the sign-in, checked by the computer.
     if v.get("id").is_some() {
@@ -622,7 +647,7 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         let reserved = {
             let mut f = gate.failures.lock().map_err(|e| e.to_string())?;
             f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(900));
-            let e = f.entry(who).or_insert((0, Instant::now()));
+            let e = f.entry(place).or_insert((0, Instant::now()));
             let free = e.0 < 5;
             if free {
                 *e = (e.0 + 1, Instant::now());
@@ -632,16 +657,29 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         if !reserved {
             return send_json(&w, serde_json::json!({ "error": n!("Too many failed tries; try again later.") }));
         }
-        let give_back = || -> Result<(), String> {
-            if let Some(e) = gate.failures.lock().map_err(|e| e.to_string())?.get_mut(&who) {
+        // This try's own count is given back as soon as the computer let it in (or could not be
+        // reached), not when the session ends: open sessions are no wrong tries, and one let in
+        // takes nothing off the others' count.
+        let give_back = || {
+            if let Ok(mut f) = gate.failures.lock()
+                && let Some(e) = f.get_mut(&place)
+            {
                 e.0 = e.0.saturating_sub(1);
             }
-            Ok(())
         };
-        match client(r, w, open, view, term)? {
-            Opened::Yes => drop(gate.failures.lock().map_err(|e| e.to_string())?.remove(&who)),
-            Opened::WrongPassword => std::thread::sleep(Duration::from_secs(2)),
-            Opened::No => give_back()?,
+        let settled = std::cell::Cell::new(false);
+        let settle = |o: &Opened| {
+            if !matches!(o, Opened::WrongPassword) {
+                give_back();
+            }
+            settled.set(true);
+        };
+        let out = client(r, w, open, view, term, &settle);
+        if !settled.get() {
+            give_back();
+        }
+        if matches!(out?, Opened::WrongPassword) {
+            std::thread::sleep(Duration::from_secs(2));
         }
         return Ok(());
     }
@@ -665,11 +703,11 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
             f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(900));
             // All addresses together: one that changes its X-Real-IP is held off as well.
             let everyone: u32 = f.values().map(|(n, _)| *n).sum();
-            let mine = f.get(&who).is_some_and(|(n, _)| *n >= 5);
+            let mine = f.get(&place).is_some_and(|(n, _)| *n >= 5);
             if mine || everyone >= MOST_FAILURES {
                 false
             } else {
-                let e = f.entry(who).or_insert((0, Instant::now()));
+                let e = f.entry(place).or_insert((0, Instant::now()));
                 *e = (e.0 + 1, Instant::now());
                 true
             }
@@ -690,7 +728,8 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         };
         return send_json(&w, serde_json::json!({ "error": text, "signin": true }));
     }
-    gate.failures.lock().map_err(|e| e.to_string())?.remove(&who);
+    // The gateway's own password known: its wrong tries before were the same person's.
+    gate.failures.lock().map_err(|e| e.to_string())?.remove(&place);
     let list = hosts();
     // Only signing in: the hosts, and a sign-in to remember when asked for.
     if v.get("open").is_none() {
@@ -716,7 +755,7 @@ fn session(mut r: BufReader<TcpStream>, w: TcpStream, gate: &Gate, who: IpAddr) 
         let password = o.get("password").and_then(|x| x.as_str()).filter(|p| !p.is_empty()).map(str::to_string);
         ssh_open(&host, port, password)
     };
-    client(r, w, open, view, term).map(|_| ())
+    client(r, w, open, view, term, &|_| {}).map(|_| ())
 }
 
 /// What the browser sends while it shows a screen.
@@ -1106,8 +1145,8 @@ enum Agent {
 
 /// A computer in the browser as in the app: a shell first, its screen (made only while shown) and
 /// its files. Says whether it was reached, refused the password, or could not be reached.
-fn client(r: BufReader<TcpStream>, w: Arc<Mutex<TcpStream>>, open: Open, view: (u16, u16), term: (u16, u16)) -> Result<Opened, String> {
-    let out = serve_page(r, w.clone(), open, view, term);
+fn client(r: BufReader<TcpStream>, w: Arc<Mutex<TcpStream>>, open: Open, view: (u16, u16), term: (u16, u16), opened: &dyn Fn(&Opened)) -> Result<Opened, String> {
+    let out = serve_page(r, w.clone(), open, view, term, opened);
     // Ended by an error on the way: the page hears why and its socket is shut, as at the end.
     if let Err(e) = &out {
         let _ = send_json(&w, serde_json::json!({ "end": plain(e) }));
@@ -1124,6 +1163,8 @@ fn serve_page(
     open: Open,
     view: (u16, u16),
     (cols, rows): (u16, u16),
+    // Told how opening the computer went as soon as that is known.
+    opened: &dyn Fn(&Opened),
 ) -> Result<Opened, String> {
     use crate::proto::{ToAgent, ToClient};
     use crate::session::Ev;
@@ -1148,13 +1189,17 @@ fn serve_page(
     } else {
         match reach(open.agent.clone(), settings(&ctl, view), w.clone()) {
             Ok((s, rx)) => {
+                opened(&Opened::Yes);
                 hook(&s);
+                rx.hold_at_most(GATEWAY_QUEUED);
                 Agent::Up(s, rx)
             }
             Err(e) => {
                 let refused = e.to_lowercase().contains("wrong password") || e.to_lowercase().contains("wrong code");
+                let how = if refused { Opened::WrongPassword } else { Opened::No };
+                opened(&how);
                 send_json(&w, serde_json::json!({ "error": plain(&e) }))?;
-                return Ok(if refused { Opened::WrongPassword } else { Opened::No });
+                return Ok(how);
             }
         }
     };
@@ -1185,7 +1230,9 @@ fn serve_page(
     send_json(&w, serde_json::json!({ "ready": { "host": open.name, "screen": desk, "backend": backend } }))?;
     send_json(&w, serde_json::json!({ "qualities": quality_list(), "quality": quality_state(&ctl) }))?;
     // The browser's messages on their own thread; a bounded queue so a fast sender waits.
-    let (in_tx, input) = mpsc::sync_channel(32);
+    // A few of the browser's messages wait (each up to 4 MB), then its socket is read no more
+    // until they are taken.
+    let (in_tx, input) = mpsc::sync_channel(8);
     let w_in = w.clone();
     let b = bell.clone();
     std::thread::spawn(move || {
@@ -1221,7 +1268,9 @@ fn serve_page(
     // Asks waiting for the agent to be reached.
     let mut waiting: Vec<ToAgent> = Vec::new();
     // Downloads under way: bytes passed on to the browser and bytes acknowledged to the agent.
-    let mut downloads: HashMap<u32, (u64, u64)> = HashMap::new();
+    // Each download's bytes passed on, acknowledged and announced; screenshots asked and not come.
+    let mut downloads: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+    let mut snaps_asked = 0u32;
     // Uploads under way: declared size and bytes passed on.
     let mut uploads: HashMap<u32, (u64, u64)> = HashMap::new();
     // A picture copied in the browser, as its parts come; None once it is larger than the host takes.
@@ -1262,6 +1311,7 @@ fn serve_page(
                         sess.send(m).map_err(io)?;
                     }
                     hook(&sess);
+                    rx.hold_at_most(GATEWAY_QUEUED);
                     agent = Agent::Up(sess, rx);
                 }
                 Ok(Err(e)) => {
@@ -1293,6 +1343,11 @@ fn serve_page(
             let Agent::Up(sess, _) = &mut agent else { break };
             match m {
                 ToClient::Frame(f) => {
+                    // The picture is kept here whole: of a size a browser shows (a host could send
+                    // ones as large as a viewer of its own takes, many sessions at once).
+                    if f.w as usize * f.h as usize > GATEWAY_PIXELS {
+                        break 'run n!("The computer's picture is larger than this gateway shows.").to_string();
+                    }
                     let resized = fb.apply(&f).map_err(io)?;
                     sess.send(ToAgent::Ack(f.id)).map_err(io)?;
                     if std::mem::take(&mut fb.need_key) {
@@ -1344,12 +1399,19 @@ fn serve_page(
                         let text = "Larger than 2 GB: too large for a browser download.";
                         let _ = send_json(&w, serde_json::json!({ "fetched": { "id": id, "ok": false, "name": name, "text": text, "tag": tag } }));
                     } else {
-                        downloads.insert(id, (0, 0));
+                        downloads.insert(id, (0, 0, size));
                         let _ = send_json(&w, serde_json::json!({ "fetch": { "id": id, "size": size, "name": name, "tag": tag } }));
                     }
                 }
                 ToClient::FetchData { id, data } => {
                     let Some(d) = downloads.get_mut(&id) else { continue };
+                    // No more than it said it has: the browser keeps it all in memory.
+                    if d.0 + data.len() as u64 > d.2 {
+                        downloads.remove(&id);
+                        sess.send(ToAgent::FetchCancel { id, tag: 0 }).map_err(io)?;
+                        let _ = send_json(&w, serde_json::json!({ "fetched": { "id": id, "ok": false, "text": n!("more data than the file's size") } }));
+                        continue;
+                    }
                     // Passed on before acknowledged: the browser's pace limits the agent's.
                     if send(&w, 0x2, &[&[3u8][..], &id.to_le_bytes(), &data].concat()).is_err() {
                         break 'run String::new();
@@ -1420,7 +1482,10 @@ fn serve_page(
                 ToClient::CallState(state) => {
                     let _ = send_json(&w, serde_json::json!({ "call": state }));
                 }
+                // Only one the page asked for: the page saves it as a file at once.
+                ToClient::Snapshot(_) if snaps_asked == 0 => {}
                 ToClient::Snapshot(png) => {
+                    snaps_asked -= 1;
                     if send(&w, 0x2, &[&[5u8][..], &png].concat()).is_err() {
                         break 'run String::new();
                     }
@@ -1594,6 +1659,9 @@ fn serve_page(
                 Ask::Gone => break 'run String::new(),
             };
             let Some(m) = to_agent else { continue };
+            if matches!(m, ToAgent::Snapshot) {
+                snaps_asked = (snaps_asked + 1).min(8);
+            }
             match &mut agent {
                 Agent::Up(sess, _) => sess.send(m).map_err(io)?,
                 Agent::Connecting(_) => waiting.push(m),

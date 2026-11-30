@@ -1323,3 +1323,24 @@ fn a_pagers_prompt_is_not_part_of_the_record() {
     draw(t, &rows);
     assert!(reader::pager_prompt(t), "at the file's end");
 }
+
+/// A program's endless title (or one pushed thousands of times) is cut; the clipboard's may be long.
+#[test]
+fn operating_system_commands_are_cut_at_a_length() {
+    let mut c = super::OscCap::default();
+    let title = [b"\x1b]2;".as_slice(), &vec![b'x'; 10_000], b"\x07after"].concat();
+    let out = c.pass(&title).into_owned();
+    // ESC ] and 4096 of what follows it ("2;" and the title), then BEL and the rest.
+    assert_eq!(out.len(), 2 + 4096 + 1 + 5, "the title cut, what follows kept");
+    assert!(out.ends_with(b"\x07after"));
+    let clip = [b"\x1b]52;c;".as_slice(), &vec![b'A'; 100_000], b"\x1b\\"].concat();
+    assert_eq!(c.pass(&clip).len(), clip.len(), "the clipboard's whole");
+    // Cut across pieces as the output comes.
+    let mut c = super::OscCap::default();
+    let mut total = 0;
+    for piece in [b"\x1b]0;".as_slice(), &[b'y'; 3000], &[b'y'; 3000], b"\x07"] {
+        total += c.pass(piece).len();
+    }
+    assert_eq!(total, 2 + 4096 + 1);
+    assert!(matches!(c.pass(b"plain text"), std::borrow::Cow::Borrowed(_)), "nothing copied when nothing is cut");
+}

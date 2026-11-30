@@ -458,9 +458,13 @@ pub fn cameras_arg() -> &'static str {
     if by_id() && CAMERAS.load(std::sync::atomic::Ordering::Relaxed) { " --cameras" } else { "" }
 }
 
-/// What the agent's loop hears: a message from the viewer, something to send, the viewer gone.
+/// The most of the viewer's messages, in bytes, read ahead of the loop that sees to them.
+const MOST_WAITING: usize = 64 << 20;
+
+/// What the agent's loop hears: a message from the viewer (and its size), something to send,
+/// the viewer gone.
 enum Heard {
-    Msg(ToAgent),
+    Msg(ToAgent, usize),
     /// Something came to send: a picture, a shell's output, a connection's data, sound.
     Wake,
     Gone,
@@ -591,9 +595,11 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
     let mut held = Held::default();
     // The resolutions this session sets, set back as they were when it ends.
     let mut screens = crate::display::Session::new(cap.name());
-    let result = serve_with(enc, input, &mut cap, &mut held, &mut screens, chat, allowed);
-    // What the viewer still held down at the host is let go, however the session ended.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve_with(enc, input, &mut cap, &mut held, &mut screens, chat, allowed)));
+    // What the viewer still held down at the host is let go, however the session ended (a panic
+    // too: Windows keeps an injected key down after its program is gone).
     held.release(cap.as_mut());
+    let result = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
     // The picture stops before the screens are set back (a stream may not take the change).
     drop(cap);
     drop(screens);
@@ -694,6 +700,9 @@ fn serve_with(
     }
 
     let (tx, rx) = mpsc::channel::<Heard>();
+    // The viewer's messages waiting to be seen to, in bytes: past `MOST_WAITING` its stream is
+    // read no more until they are (one alone always goes).
+    let waiting = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     // A capture that says when a picture comes lets the loop wait for it instead of looking; so
     // do shells, forwarded connections and sound, or they would wait for the loop's next look.
     let woken = {
@@ -712,6 +721,7 @@ fn serve_with(
     let (why_tx, why) = mpsc::channel::<String>();
     // Kinds of message this agent could not read, each reported once.
     let (skip_tx, skipped) = mpsc::channel::<u8>();
+    let room = waiting.clone();
     thread::spawn(move || {
         let mut input = BufReader::new(input);
         let mut told = std::collections::HashSet::new();
@@ -727,7 +737,19 @@ fn serve_with(
                     }
                     Ok(m) => {
                         first = false;
-                        if tx.send(Heard::Msg(m)).is_err() {
+                        let n = p.len();
+                        {
+                            let mut w = room.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while *w > 0 && *w + n > MOST_WAITING {
+                                w = room.1.wait_timeout(w, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                                // The loop that sees to them is gone.
+                                if std::sync::Arc::strong_count(&room) == 1 {
+                                    return;
+                                }
+                            }
+                            *w += n;
+                        }
+                        if tx.send(Heard::Msg(m, n)).is_err() {
                             break;
                         }
                     }
@@ -853,19 +875,35 @@ fn serve_with(
         }
         let mut msgs = Vec::new();
         let mut gone = false;
+        let mut took = 0;
         match rx.recv_timeout(wait) {
-            Ok(Heard::Msg(m)) => msgs.push(m),
+            Ok(Heard::Msg(m, n)) => {
+                msgs.push(m);
+                took += n;
+            }
             Ok(Heard::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Heard::Gone) | Err(_) => gone = true,
         }
         for h in rx.try_iter() {
             match h {
-                Heard::Msg(m) => msgs.push(m),
+                Heard::Msg(m, n) => {
+                    msgs.push(m);
+                    took += n;
+                }
                 Heard::Wake => {}
                 Heard::Gone => gone = true,
             }
         }
-        // The viewer's last messages are seen to before the loop ends.
+        if took > 0 {
+            let mut w = waiting.0.lock().unwrap_or_else(|e| e.into_inner());
+            *w = w.saturating_sub(took);
+            waiting.1.notify_one();
+        }
+        // The viewer's last messages are seen to before the loop ends; what it held down is let
+        // go at once (the process may be ended before the loop is).
+        if gone && !ending {
+            held.release(cap.as_mut());
+        }
         ending |= gone;
         if ending && msgs.is_empty() {
             if let Ok(why) = why.try_recv() {
@@ -1063,7 +1101,9 @@ fn serve_with(
                         send(enc, &ToClient::Notice(n!("The person at that computer does not let you use the clipboard.").into())).map_err(io_err)?;
                     } else if paths.is_empty() || !clip.set_files(paths) {
                         send(enc, &ToClient::Notice(n!("The files could not be put on that computer's clipboard.").into())).map_err(io_err)?;
-                    } else {
+                    } else if allowed & crate::grant::CONTROL != 0 {
+                        // Pasted where the person is, as one with the keyboard would; without it they
+                        // wait on the clipboard.
                         shortcut(cap.as_mut(), 'v');
                     }
                 }

@@ -547,7 +547,10 @@ impl Held {
             (None, None) => t!("Starting {}\u{2026}", self.what),
         };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui.visuals().weak_text_color());
-        ctx.request_repaint_after(if self.win.is_some() { Duration::from_millis(200) } else { LOOK });
+        // Nothing more to look for once it has said why.
+        if self.win.is_some() || self.said.is_none() {
+            ctx.request_repaint_after(if self.win.is_some() { Duration::from_millis(200) } else { LOOK });
+        }
         let Some(w) = self.win.as_mut() else { return };
         if !with(|x| x.alive(w.id)).unwrap_or(false) {
             held(None, Some(w.id));

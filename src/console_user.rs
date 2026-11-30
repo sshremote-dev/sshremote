@@ -53,25 +53,33 @@ pub fn acting() -> Acting {
     User::at_console().map_or(Acting::Nobody, Acting::User)
 }
 
-/// The name of the account `token` is of, without its domain.
-fn token_name(token: HANDLE) -> Option<String> {
-    use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+/// The SID of the account `token` is of, as its bytes.
+fn token_sid(token: HANDLE) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::GetLengthSid;
     let mut buf = vec![0u8; 256];
     let mut len = 0u32;
-    // SAFETY: the token's user read into a buffer of its size, its SID looked up into buffers of
-    // the sizes given.
+    // SAFETY: the token's user read into a buffer of its size; its SID is copied out of it, as
+    // long as Windows says it is.
     unsafe {
         if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as _, buf.len() as u32, &mut len) == 0 {
             return None;
         }
         let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
-        let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
-        let (mut n, mut d, mut kind) = (name.len() as u32, domain.len() as u32, SID_NAME_USE::default());
-        if LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) == 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&name[..n as usize]))
+        Some(std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec())
     }
+}
+
+/// The name of the account `token` is of, without its domain.
+fn token_name(token: HANDLE) -> Option<String> {
+    use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    let sid = token_sid(token)?;
+    let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+    let (mut n, mut d, mut kind) = (name.len() as u32, domain.len() as u32, SID_NAME_USE::default());
+    // SAFETY: the SID looked up into buffers of the sizes given.
+    if unsafe { LookupAccountSidW(std::ptr::null(), sid.as_ptr() as _, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) } == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..n as usize]))
 }
 
 /// The name of the account this process runs as, without its domain.
@@ -163,6 +171,12 @@ impl User {
     /// Their account's name, without its domain ("a" of "PC\a").
     pub fn name(&self) -> Option<String> {
         token_name(self.token)
+    }
+
+    /// The SID of their account, which tells two accounts of one name apart (a domain's and
+    /// this computer's).
+    pub fn sid(&self) -> Option<Vec<u8>> {
+        token_sid(self.token)
     }
 
     /// Their environment, as Windows makes it for their own programs.

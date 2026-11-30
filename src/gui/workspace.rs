@@ -223,6 +223,8 @@ struct Down {
 impl Down {
     fn new(again: bool, why: String) -> Down {
         let now = Instant::now();
+        // Shown each frame: the other computer's words are cut to a few lines.
+        let why = crate::sys::cut(&why, 2000);
         Down { rx: None, since: now, next: now, attempt: 0, why, given_up: false, again, asked: false, patience: GIVE_UP }
     }
 }
@@ -1289,7 +1291,8 @@ impl Workspace {
         if restarting {
             down.patience = GIVE_UP_RESTARTING;
         }
-        let soon = p.lost.filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(15)).map_or(0, |(_, n)| n + 1);
+        // Lost again within 15 s of coming back (the wait before it counts not): later and later.
+        let soon = p.lost.filter(|(at, n)| at.elapsed() < std::time::Duration::from_secs(15 + if *n > 0 { 1u64 << (*n).min(5) } else { 0 })).map_or(0, |(_, n)| n + 1);
         p.lost = Some((Instant::now(), soon));
         if soon > 0 && !restarting {
             down.attempt = soon;
@@ -1491,6 +1494,10 @@ impl Workspace {
         }
         if std::mem::take(&mut self.close_asked) {
             self.close_window(&ctx);
+            if self.tabs.is_empty() {
+                self.hold_pointer(&ctx, false);
+                return Out { empty: true, grab: false };
+            }
         }
         // Alt+F4 or the system's close: the window and its connections go only once confirmed.
         if ctx.input(|i| i.viewport().close_requested()) {

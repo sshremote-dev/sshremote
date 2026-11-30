@@ -563,10 +563,11 @@ impl Held {
             (None, false) => t!("Starting {}\u{2026}", self.what),
         };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui.visuals().weak_text_color());
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Nothing more to look for once it has said why.
         if self.said.is_some() {
             return;
         }
+        ctx.request_repaint_after(Duration::from_millis(250));
         let shown = !super::covered(&ctx, rect);
         let z = ctx.zoom_factor();
         let px = |v: f32| (v * z).round() as i32;

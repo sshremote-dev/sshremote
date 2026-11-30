@@ -151,16 +151,23 @@ pub struct Devices {
     area: Area,
     keys: Keymap,
     held: Vec<u16>,
+    /// When the pointer was made, until it is first moved: the system takes it in a moment
+    /// later, and its first place only as where it starts (no move).
+    fresh: Option<std::time::Instant>,
 }
 
 const BUTTONS: [u16; 5] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA];
 
+/// Keys the kernel and the system act on whatever the screen shows: SysRq (Alt+SysRq+B restarts
+/// at once), power, sleep, wake-up and suspend. This keyboard, made as root, has none of them.
+const NEVER: [u16; 5] = [99, 116, 142, 143, 205];
+
 impl Devices {
     pub fn open(w: usize, h: usize) -> Result<Devices, String> {
-        let all: Vec<u16> = (1..=248).collect();
+        let all: Vec<u16> = (1..=248).filter(|k| !NEVER.contains(k)).collect();
         let keyboard = device("SSH Remote keyboard", &all, &[], None)?;
         let pointer = device("SSH Remote pointer", &BUTTONS, &[REL_WHEEL, REL_HWHEEL], Some((w, h)))?;
-        Ok(Devices { keyboard, pointer, relative: None, size: (w, h), area: Area::plain((0, 0), (w, h)), keys: Keymap::system(), held: Vec::new() })
+        Ok(Devices { keyboard, pointer, relative: None, size: (w, h), area: Area::plain((0, 0), (w, h)), keys: Keymap::system(), held: Vec::new(), fresh: Some(std::time::Instant::now()) })
     }
 
     /// The one screen there is changed size: the pointer's range follows.
@@ -173,6 +180,7 @@ impl Devices {
     pub fn place(&mut self, range: (usize, usize), area: Area) -> Result<(), String> {
         if range != self.size {
             self.pointer = device("SSH Remote pointer", &BUTTONS, &[REL_WHEEL, REL_HWHEEL], Some(range))?;
+            self.fresh = Some(std::time::Instant::now());
             self.size = range;
         }
         self.area = area;
@@ -182,7 +190,14 @@ impl Devices {
     /// Puts the pointer at `(x, y)` of the whole range, to find where the screens are.
     pub fn point_at(&mut self, x: i32, y: i32) -> Result<(), String> {
         let (w, h) = self.size;
-        send(&mut self.pointer, &[(EV_ABS, 0, x.clamp(0, w.saturating_sub(1) as i32)), (EV_ABS, 1, y.clamp(0, h.saturating_sub(1) as i32))])
+        let (x, y) = (x.clamp(0, w.saturating_sub(1) as i32), y.clamp(0, h.saturating_sub(1) as i32));
+        // A pointer just made: given its moment to be taken in, then a place beside the one meant
+        // (taken as where it starts), so the one meant moves it.
+        if let Some(made) = self.fresh.take() {
+            std::thread::sleep(std::time::Duration::from_millis(300).saturating_sub(made.elapsed()));
+            send(&mut self.pointer, &[(EV_ABS, 0, if x > 0 { x - 1 } else { x + 1 }), (EV_ABS, 1, y)])?;
+        }
+        send(&mut self.pointer, &[(EV_ABS, 0, x), (EV_ABS, 1, y)])
     }
 
     /// Wakes a sleeping display, as a key nobody types does (Shift alone).
@@ -192,6 +207,9 @@ impl Devices {
     }
 
     fn key(&mut self, code: u16, down: bool) -> Result<(), String> {
+        if NEVER.contains(&code) {
+            return Ok(());
+        }
         if down && !self.held.contains(&code) {
             self.held.push(code);
         } else if !down {

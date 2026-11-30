@@ -634,7 +634,10 @@ mod imp {
             };
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui.visuals().weak_text_color());
             // Its state is followed (moved, closed) while nothing else wakes the window.
-            ctx.request_repaint_after(if self.win.is_some() { Duration::from_millis(200) } else { LOOK });
+            // Nothing more to look for once it has said why.
+            if self.win.is_some() || self.said.is_none() {
+                ctx.request_repaint_after(if self.win.is_some() { Duration::from_millis(200) } else { LOOK });
+            }
             let Some(w) = self.win.as_mut() else { return };
             if unsafe { IsWindow(w.hwnd as HWND) } == 0 {
                 held(None, Some(w.hwnd));

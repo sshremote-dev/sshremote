@@ -113,6 +113,9 @@ impl Workspace {
     /// tab's close asks first.
     pub(super) fn tab_strip(&mut self, ui: &mut egui::Ui, width: f32) -> Vec<Rect> {
         let n = self.tabs.len();
+        if n == 0 {
+            return Vec::new();
+        }
         let over = n as f32 * TAB_MIN > width + 0.5;
         // Too little room for arrows too: the current tab alone, and the list of all of them.
         let cramped = over && width < TAB_MIN + 3.0 * 32.0;
@@ -147,7 +150,8 @@ impl Workspace {
         }
         if self.scrolled_for != Some((self.current, shown)) {
             self.scrolled_for = Some((self.current, shown));
-            self.tab_first = self.tab_first.clamp((self.current + 1).saturating_sub(shown), self.current);
+            let lowest = (self.current + 1).saturating_sub(shown);
+            self.tab_first = self.tab_first.clamp(lowest.min(self.current), self.current);
         }
         self.tab_first = self.tab_first.min(n - shown);
         let first = self.tab_first;

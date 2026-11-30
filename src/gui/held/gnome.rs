@@ -95,7 +95,19 @@ impl Held {
         }
         let what = if name.is_empty() { text.trim().trim_end_matches('/').rsplit('/').next().unwrap_or(text).to_string() } else { name.clone() };
         let now = Instant::now();
-        Held { token, id: 0, new: false, what, name, since: now, looked: now, said, ended: false, told: None, polled: now - POLL, asked: None }
+        let mut held = Held { token, id: 0, new: false, what, name, since: now, looked: now, said, ended: false, told: None, polled: now - POLL, asked: None };
+        // Nothing was started: the next window another program opens is none of this pane's.
+        if held.said.is_some() {
+            held.forget();
+        }
+        held
+    }
+
+    /// The wait for its window is over: what the helper caught meanwhile is let be.
+    fn forget(&mut self) {
+        if let Some(t) = self.token.take() {
+            let _: Option<()> = call("Forget", &(t,));
+        }
     }
 
     pub(in crate::gui) fn ended(&self) -> bool {
@@ -129,6 +141,7 @@ impl Held {
             self.find();
             if self.id == 0 && self.since.elapsed() > GIVE_UP {
                 self.said = Some(t!("{} opened no window of its own to show here.", self.what));
+                self.forget();
             }
         }
         let text = match (self.id, &self.said) {
@@ -137,17 +150,19 @@ impl Held {
             _ => t!("{} is here", self.what),
         };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), ui.visuals().weak_text_color());
-        ctx.request_repaint_after(POLL);
         if self.id == 0 {
+            // Nothing more to look for once it has said why.
+            if self.said.is_none() {
+                ctx.request_repaint_after(POLL);
+            }
             return;
         }
+        ctx.request_repaint_after(POLL);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let shown = !minimized && !super::covered(&ctx, rect);
         self.tell(&ctx, rect, shown);
         // Held now: its wait is over.
-        if let Some(t) = self.token.take() {
-            let _: Option<()> = call("Forget", &(t,));
-        }
+        self.forget();
     }
 
     /// Where the pane is in this window, in logical pixels, and whether the window shows: told when

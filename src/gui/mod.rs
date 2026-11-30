@@ -280,7 +280,7 @@ fn connect_in_background(target: Target, ctx: &egui::Context) -> Pending {
         let r = {
             let wake = ctx.clone();
             let tell = move |t: &str| {
-                *said.lock().unwrap_or_else(|e| e.into_inner()) = t.to_string();
+                *said.lock().unwrap_or_else(|e| e.into_inner()) = crate::sys::cut(t, 600);
                 wake.request_repaint();
             };
             Session::open_noting(&target, true, &tell).map(|(s, _tx, rx)| (s, rx))

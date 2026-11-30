@@ -113,6 +113,8 @@ pub(super) struct Remote {
     /// The mark of the picture on this clipboard when that computer's clipboard last changed:
     /// it is older than what is there, and Ctrl+V does not paste it over it.
     pub(super) stale_picture: std::sync::Arc<std::sync::Mutex<Option<(usize, u64)>>>,
+    /// That picture is being looked at.
+    marking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Watching only: no key, click or wheel reaches the SSH host.
     view_only: bool,
     /// This computer's own screen in its own window: what is typed or clicked here would come back
@@ -141,6 +143,8 @@ pub(super) struct Remote {
     chat: Option<(Vec<crate::chat::Line>, String)>,
     /// Messages kept while the panel is closed, and how many are unread.
     chat_lines: Vec<crate::chat::Line>,
+    /// The second the host's last messages came in, and how many in it.
+    chat_flood: (std::time::Instant, u32),
     unread: usize,
     /// How many of the messages are from earlier sessions with this host.
     chat_earlier: usize,
@@ -204,9 +208,9 @@ pub(super) struct Remote {
     /// Files copied there coming over for the clipboard here: the folder, fetches left, and the
     /// paths to put on the clipboard.
     pub(super) clip_in: Option<(Vec<u32>, Vec<std::path::PathBuf>)>,
-    /// What this viewer asked the host for: the downloads' tags and pictures of the screen not yet
-    /// come. Files and pictures nobody here asked for are not kept.
-    pub(super) asked: std::collections::HashSet<u32>,
+    /// What this viewer asked the host for: the downloads' tags (with the path each asked for) and
+    /// pictures of the screen not yet come. Files and pictures nobody here asked for are not kept.
+    pub(super) asked: std::collections::HashMap<u32, String>,
     pub(super) snaps_asked: u32,
     /// A voice call (`chat::CALL_*`), and while talking the microphone here and a player for theirs.
     pub(super) call: u8,
@@ -248,6 +252,8 @@ pub(super) struct Remote {
     pick_at: Option<Instant>,
     /// Local folder each tagged download request writes into.
     fetch_dirs: std::collections::HashMap<u32, std::path::PathBuf>,
+    /// What each fetch of files copied there may still bring, in bytes, as the host said.
+    pub(super) clip_budget: std::collections::HashMap<u32, u64>,
     next_tag: u32,
     /// The host's print jobs waiting to be asked about (id, size, name, its path there), those
     /// being fetched (by tag), and what printing them here came to.
@@ -425,6 +431,7 @@ impl Remote {
             clip: Clip::new(),
             image_in: None,
             stale_picture: Default::default(),
+            marking: Default::default(),
             share_clipboard: true,
             view_only: false,
             mirror: false,
@@ -444,6 +451,7 @@ impl Remote {
             chat: None,
             chat_earlier: chat_lines.len(),
             chat_lines,
+            chat_flood: (std::time::Instant::now(), 0),
             unread: 0,
             chat_w: 340.0,
             term_split: false,
@@ -488,6 +496,7 @@ impl Remote {
             downloads: Vec::new(),
             files: None,
             fetch_dirs: Default::default(),
+            clip_budget: Default::default(),
             next_tag: 1,
             print_asks: Vec::new(),
             print_fetching: Default::default(),
@@ -615,8 +624,8 @@ impl Remote {
 
     pub(super) fn send(&mut self, m: ToAgent) -> Result<(), String> {
         match &m {
-            ToAgent::Fetch { tag, .. } | ToAgent::FetchFrom { tag, .. } => {
-                self.asked.insert(*tag);
+            ToAgent::Fetch { tag, path } | ToAgent::FetchFrom { tag, path, .. } => {
+                self.asked.insert(*tag, path.clone());
             }
             ToAgent::Snapshot => self.snaps_asked += 1,
             _ => {}
@@ -666,10 +675,7 @@ impl Remote {
 
     pub(super) fn notify(&mut self, text: &str) {
         // A notice is a line or two: a host's longer words are cut, never laid out whole each frame.
-        match text.char_indices().nth(600) {
-            Some((at, _)) => self.toasts.push(&format!("{}\u{2026}", &text[..at])),
-            None => self.toasts.push(text),
-        }
+        self.toasts.push(&crate::sys::cut(text, 600));
     }
 
     /// One UI pass: network, input, picture and toolbar. An error ends the session.
@@ -867,10 +873,15 @@ impl Remote {
 
     /// That computer's clipboard changed: the picture on this one now is older than it.
     fn copied_there(&mut self) {
-        let stale = self.stale_picture.clone();
+        // One look at a time, however many times the host says it copied.
+        if self.marking.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let (stale, marking) = (self.stale_picture.clone(), self.marking.clone());
         std::thread::spawn(move || {
             let m = crate::clip::image_mark();
             *stale.lock().unwrap_or_else(|e| e.into_inner()) = m;
+            marking.store(false, std::sync::atomic::Ordering::Release);
         });
     }
 
@@ -912,13 +923,17 @@ impl Remote {
                     self.can(bits)?
                 }
                 Ok(Ev::Net(ToClient::PrintJob { id, size, name, path })) => {
-                    self.print_job(id, size, name, path);
+                    self.print_job(id, size, crate::sys::cut(&name, 200), path);
                     ctx.request_repaint();
                 }
                 Ok(Ev::Net(ToClient::Trusted(token))) => self.trusted(token),
                 Ok(Ev::Net(ToClient::Unelevated)) => self.unelevated = true,
                 Ok(Ev::Net(ToClient::FileFrom { id, from })) => self.file_from(id, from)?,
-                Ok(Ev::Net(ToClient::FetchStart { id, tag, .. } | ToClient::FetchAt { id, tag, .. })) if !self.asked.contains(&tag) => self.send(ToAgent::FetchCancel { id, tag })?,
+                Ok(Ev::Net(ToClient::FetchStart { id, tag, name, .. } | ToClient::FetchAt { id, tag, name, .. }))
+                    if !self.asked.get(&tag).is_some_and(|path| crate::files::within_request(path, &name)) =>
+                {
+                    self.send(ToAgent::FetchCancel { id, tag })?
+                }
                 Ok(Ev::Net(ToClient::FetchAt { id, size, tag, from, name })) => self.fetch_at(id, size, tag, from, name)?,
                 Ok(Ev::Net(ToClient::Frame(f))) => {
                     let resized = self.fb.apply(&f).map_err(|e| e.to_string())?;
@@ -948,7 +963,12 @@ impl Remote {
                     }
                     ctx.request_repaint();
                 }
-                Ok(Ev::Net(ToClient::Pointers(list))) => {
+                Ok(Ev::Net(ToClient::Pointers(mut list))) => {
+                    // Names as the agent cuts them, from a host that may not.
+                    list.truncate(64);
+                    for p in &mut list {
+                        p.1 = crate::sys::cut(&p.1, 40);
+                    }
                     self.others = list;
                     ctx.request_repaint();
                 }
@@ -990,6 +1010,10 @@ impl Remote {
                     }
                 }
                 Ok(Ev::Net(ToClient::FetchDone { tag })) => {
+                    // Over: what was kept for it goes (a host could send many).
+                    self.asked.remove(&tag);
+                    self.clip_budget.remove(&tag);
+                    self.fetch_dirs.remove(&tag);
                     self.resume.done(tag);
                     if self.print_fetched(tag)? {
                         continue;
@@ -1014,17 +1038,31 @@ impl Remote {
                 }
                 Ok(Ev::Net(ToClient::Snapshot(_))) => {}
                 Ok(Ev::Net(ToClient::Chat(t))) => {
+                    // A person types a few a second at most: past that (a host's flood) they are
+                    // let go unshown and unkept.
+                    if self.chat_flood.0.elapsed() >= std::time::Duration::from_secs(1) {
+                        self.chat_flood = (std::time::Instant::now(), 0);
+                    }
+                    self.chat_flood.1 += 1;
+                    if self.chat_flood.1 > 30 {
+                        continue;
+                    }
                     // A message is cut where a chat stops being one.
                     let t = crate::chat::trimmed(&t);
                     crate::chat::append_history(self.host(), true, &t);
-                    match self.chat.as_mut() {
-                        Some((lines, _)) => lines.push((true, t, crate::chat::now())),
+                    let lines = match self.chat.as_mut() {
+                        Some((lines, _)) => lines,
                         None => {
                             self.notify(&t!("Message: {}", t));
-                            self.chat_lines.push((true, t, crate::chat::now()));
                             self.unread += 1;
+                            &mut self.chat_lines
                         }
-                    }
+                    };
+                    lines.push((true, t, crate::chat::now()));
+                    // As many as the history keeps, the earliest going first.
+                    let over = lines.len().saturating_sub(crate::chat::HISTORY_KEEP);
+                    lines.drain(..over);
+                    self.chat_earlier = self.chat_earlier.saturating_sub(over);
                 }
                 Ok(Ev::Net(ToClient::Monitors { list, current })) => {
                     let screens = |l: &[crate::proto::MonitorInfo]| l.iter().filter(|m| !m.camera()).count();
@@ -1050,7 +1088,7 @@ impl Remote {
                 // tab cannot replace what was just copied.
                 Ok(Ev::Net(ToClient::Clipboard(t))) => {
                     if self.share_clipboard && self.active {
-                        self.clip.set(t);
+                        self.clip.set_soon(t);
                     }
                     self.copied_there();
                 }
@@ -1070,7 +1108,7 @@ impl Remote {
                 }
                 Ok(Ev::Net(ToClient::DirList { path, entries, error })) => {
                     if let Some(f) = self.files.as_mut() {
-                        f.remote.set_list(path, entries, error);
+                        f.remote.set_list(path, entries, crate::sys::cut(&error, 600));
                     }
                 }
                 Ok(Ev::Net(ToClient::WindowList { list, error })) => {
@@ -1104,13 +1142,16 @@ impl Remote {
                     Some(t) => t.exited(id, text),
                     None => self.notify(&t!("Terminal: {}", crate::lang::tr_msg(&text))),
                 },
-                Ok(Ev::Net(ToClient::OpDone { ok, text })) => match self.files.as_mut() {
-                    Some(f) => {
-                        let cmd = f.op_done(ok, &text);
-                        self.file_cmd(cmd)?;
+                Ok(Ev::Net(ToClient::OpDone { ok, text })) => {
+                    let text = crate::sys::cut(&text, 600);
+                    match self.files.as_mut() {
+                        Some(f) => {
+                            let cmd = f.op_done(ok, &text);
+                            self.file_cmd(cmd)?;
+                        }
+                        None => self.notify(&crate::lang::tr_msg(&text)),
                     }
-                    None => self.notify(&crate::lang::tr_msg(&text)),
-                },
+                }
                 Ok(Ev::Net(ToClient::FetchStart { id, size, tag, name })) => self.fetch_started(id, size, tag, name)?,
                 Ok(Ev::Net(ToClient::FetchData { id, data })) => {
                     let note = self.sess.fetch_data(&mut self.inbox, id, &data).map_err(|e| t!("connection lost: {}", e))?;

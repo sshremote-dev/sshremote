@@ -41,16 +41,38 @@ fn ssh_destination(host: &str, port: Option<u16>) -> Option<String> {
 /// prompt of that destination (any, when it is not known), or a key's passphrase.
 pub fn askpass_answers(prompt: &str, dest: Option<&str>) -> bool {
     let p = prompt.trim_start().to_lowercase();
-    // ssh's own words for a key of this computer's: a server never says them first (its
-    // keyboard-interactive words come after "(user@host) ", the server's own name).
+    // ssh's own words for a key of this computer's, which it names ("Enter passphrase for key
+    // '/home/a/.ssh/id_ed25519': "): a file that is here. A server's keyboard-interactive words
+    // come after "(user@host) " from OpenSSH 8.4 on, but not before, so the file is what tells.
     if p.starts_with("enter passphrase for") {
-        return true;
+        return key_named(prompt.trim_start());
     }
     p.contains("password")
         && dest.is_none_or(|d| {
             let d = d.to_lowercase();
             p.starts_with(&format!("{d}'s password")) || p.starts_with(&format!("({d}) "))
         })
+}
+
+/// Whether a passphrase prompt names a key file of this computer's, between its quotes.
+fn key_named(prompt: &str) -> bool {
+    let (Some(a), Some(b)) = (prompt.find('\''), prompt.rfind('\'')) else { return false };
+    let Some(path) = prompt.get(a + 1..b).filter(|p| !p.is_empty()) else { return false };
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => Some(crate::sys::home_dir().join(rest)),
+        None => Some(std::path::PathBuf::from(path)),
+    };
+    path.is_some_and(|p| p.is_file())
+}
+
+/// The secret in what macOS's `security find-generic-password -g` says.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn keychain_secret(said: &str) -> Option<String> {
+    let line = said.lines().find_map(|l| l.strip_prefix("password: "))?;
+    match line.strip_prefix("0x") {
+        Some(hex) => String::from_utf8(crate::sys::unhex(hex.split_whitespace().next()?)?).ok(),
+        None => line.strip_prefix('"')?.strip_suffix('"').map(str::to_string),
+    }
 }
 
 /// The store's name, or None when this system has none sshremote can use.
@@ -172,15 +194,13 @@ mod sys {
     use std::process::{Command, Stdio};
 
     pub fn get(host: &str) -> Option<String> {
-        let out = Command::new("security")
-            .args(["find-generic-password", "-s", "sshremote", "-a", host, "-w"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
-        // `security` prints a password with anything but plain ASCII in it as hex: decoded back,
-        // as one of plain ASCII never comes so.
-        let decoded = crate::sys::unhex(&text).filter(|b| b.iter().any(|c| !(0x20..0x7f).contains(c))).and_then(|b| String::from_utf8(b).ok());
-        out.status.success().then(|| decoded.unwrap_or(text))
+        // `-g` says which form it gives: `password: "TEXT"` for plain ASCII, else
+        // `password: 0xHEX  "..."` (`-w` gives both bare, so "12345678" could be either).
+        let out = Command::new("security").args(["find-generic-password", "-s", "sshremote", "-a", host, "-g"]).stdout(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        super::keychain_secret(&String::from_utf8_lossy(&out.stderr))
     }
 
     pub fn set(host: &str, secret: &str) -> Result<(), String> {
@@ -360,13 +380,27 @@ fn forget_list() {
 
 #[cfg(test)]
 mod tests {
+    /// A Mac's keychain gives a secret as text or as hex, and says which (both as it printed them).
+    #[test]
+    fn the_keychain_says_which_form_its_secret_has() {
+        assert_eq!(super::keychain_secret("password: \"12345678\"\n").as_deref(), Some("12345678"));
+        assert_eq!(super::keychain_secret("password: \"two words\"").as_deref(), Some("two words"));
+        assert_eq!(super::keychain_secret("password: 0x6122625C63  \"a\"b\\134c\"").as_deref(), Some("a\"b\\c"));
+        assert_eq!(super::keychain_secret("password: 0x70C3A4737377C3B67274  \"p\\303\\244ssw\\303\\266rt\"").as_deref(), Some("p\u{e4}ssw\u{f6}rt"));
+        assert_eq!(super::keychain_secret("keychain: x"), None);
+    }
+
     /// The secret answers the destination's password prompt and a key's passphrase, never a
     /// jump host's password on the way.
     #[test]
     fn askpass_answers_only_the_destination() {
         let dest = Some("dev@build.example");
         assert!(super::askpass_answers("dev@build.example's password: ", dest));
-        assert!(super::askpass_answers("Enter passphrase for key '/home/a/.ssh/id_ed25519': ", dest));
+        let key = std::env::temp_dir().join(format!("sshremote-askpass-{}", std::process::id()));
+        std::fs::write(&key, "a key").unwrap();
+        assert!(super::askpass_answers(&format!("Enter passphrase for key '{}': ", key.display()), dest));
+        let _ = std::fs::remove_file(&key);
+        assert!(!super::askpass_answers(&format!("Enter passphrase for key '{}': ", key.display()), dest), "a server's words name no key that is here");
         assert!(!super::askpass_answers("dev@bastion.example's password: ", dest));
         assert!(!super::askpass_answers("Are you sure you want to continue connecting (yes/no)? ", dest));
         assert!(super::askpass_answers("dev@bastion's password: ", None), "a destination not known: as before");

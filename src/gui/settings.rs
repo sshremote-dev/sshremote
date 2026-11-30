@@ -281,7 +281,7 @@ impl App {
         kit::card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             kit::row(ui, t!("New screens"), |ui| {
-                let current = self.form.preset.map_or(t!("Auto (adapts to the connection)").into(), |i| preset_text(&PRESETS[i]));
+                let current = self.form.preset.map_or(t!("Auto (adapts to the connection)").into(), |i| PRESETS.get(i).map_or_else(String::new, preset_text));
                 let before = self.form.preset;
                 combo("quality", current).width(300.0).show_ui(ui, |ui| {
                     crate::gui::menu_look(ui);

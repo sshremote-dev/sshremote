@@ -754,7 +754,9 @@ pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     }
     let proxy = crate::proxy::current()?;
     let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "120", "--proto", "=https,http"]);
+    // No curlrc read (`-q` first): a copy run as root has the person's XDG_CONFIG_HOME. A slow
+    // link still gets a large download through, a stalled one gives up.
+    cmd.args(["-q", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60", "--proto", "=https,http"]);
     // In its environment, which only this user sees: on its command line `ps` shows the password.
     if let Some(p) = &proxy {
         for v in ["https_proxy", "HTTPS_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
@@ -769,7 +771,7 @@ pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
         // A system without curl (some Linux desktops): wget, if it has that.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut w = std::process::Command::new("wget");
-            w.args(["-q", "-O", "-", "--timeout=120", url]);
+            w.args(["--no-config", "-q", "-O", "-", "--timeout=120", url]);
             if let Some(p) = proxy {
                 // wget speaks only to HTTP proxies: past a SOCKS one it would go straight.
                 if p.kind != crate::proxy::Kind::Http {
@@ -797,6 +799,7 @@ pub const SIGNERS: &[&str] = &[
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIATWzVHrLab5YV9xWMNlhlQypG7ekpTUFEf16TNaSA+Q",
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFgMJKE5ZmC2xmWV5LZMjrpbZ3d9JoC0GJX0QNUEGsQX",
 ];
+#[cfg(not(feature = "remote"))]
 const SIGNER_ID: &str = "registry@sshremote.dev";
 const NAMESPACE: &str = "sshremote-registry";
 
@@ -807,6 +810,82 @@ fn verify(data: &[u8], sig: &[u8]) -> Result<(), String> {
 
 /// Checks `data` against an ssh signature by one of `keys` in `namespace`.
 pub(crate) fn verify_with(data: &[u8], sig: &[u8], keys: &[&str], namespace: &str) -> Result<(), String> {
+    // Here (OpenSSH before 8.1, as Windows Server 2019 has, cannot check one), with the curve
+    // the sessions use; else by ssh-keygen.
+    #[cfg(feature = "remote")]
+    return sshsig_check(data, sig, keys, namespace);
+    #[cfg(not(feature = "remote"))]
+    keygen_verify(data, sig, keys, namespace)
+}
+
+/// An Ed25519 signature in OpenSSH's form (PROTOCOL.sshsig: "SSHSIG", the key, the namespace, the
+/// hash of the data and the signature over them) of `data`, by one of `keys` in `namespace`.
+#[cfg(feature = "remote")]
+fn sshsig_check(data: &[u8], armored: &[u8], keys: &[&str], namespace: &str) -> Result<(), String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256, Sha512};
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let text = std::str::from_utf8(armored).map_err(|_| "not an ssh signature")?;
+    let body: String = text.lines().map(str::trim).skip_while(|l| *l != "-----BEGIN SSH SIGNATURE-----").skip(1).take_while(|l| *l != "-----END SSH SIGNATURE-----").collect();
+    let blob = b64.decode(body).map_err(|_| "not an ssh signature")?;
+    // SSH's strings: a big-endian length, then that many bytes.
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+        if b.len() < n {
+            return Err("a signature cut short".into());
+        }
+        let (h, t) = b.split_at(n);
+        *b = t;
+        Ok(h)
+    }
+    fn string<'a>(b: &mut &'a [u8]) -> Result<&'a [u8], String> {
+        let n = u32::from_be_bytes(take(b, 4)?.try_into().unwrap_or_default()) as usize;
+        take(b, n)
+    }
+    let mut b = blob.as_slice();
+    if take(&mut b, 6)? != b"SSHSIG" || take(&mut b, 4)? != [0, 0, 0, 1] {
+        return Err("not an ssh signature".into());
+    }
+    let (key_blob, ns, reserved, hash, sig_blob) = (string(&mut b)?, string(&mut b)?, string(&mut b)?, string(&mut b)?, string(&mut b)?);
+    if ns != namespace.as_bytes() {
+        return Err(format!("signed for {}, not {namespace}", String::from_utf8_lossy(ns)));
+    }
+    if !keys.iter().any(|k| k.split_whitespace().nth(1).and_then(|k| b64.decode(k).ok()).is_some_and(|k| k == key_blob)) {
+        return Err("signed by a key not trusted".into());
+    }
+    let (mut k, mut s) = (key_blob, sig_blob);
+    if string(&mut k)? != b"ssh-ed25519" || string(&mut s)? != b"ssh-ed25519" {
+        return Err("not an Ed25519 signature".into());
+    }
+    let (key, sig): ([u8; 32], [u8; 64]) = (string(&mut k)?.try_into().map_err(|_| "a bad key")?, string(&mut s)?.try_into().map_err(|_| "a bad signature")?);
+    let digest = match hash {
+        b"sha512" => Sha512::digest(data).to_vec(),
+        b"sha256" => Sha256::digest(data).to_vec(),
+        _ => return Err("an unknown hash".into()),
+    };
+    let mut signed = b"SSHSIG".to_vec();
+    for part in [ns, reserved, hash, &digest] {
+        signed.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        signed.extend_from_slice(part);
+    }
+    if ed25519_ok(&key, &signed, &sig) { Ok(()) } else { Err("bad signature".into()) }
+}
+
+/// RFC 8032's check of an Ed25519 signature: [S]B = R + [SHA-512(R, A, M)]A.
+#[cfg(feature = "remote")]
+fn ed25519_ok(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::Scalar;
+    use sha2::{Digest, Sha512};
+    let Some(a) = CompressedEdwardsY(*key).decompress().filter(|a| !a.is_small_order()) else { return false };
+    let r: [u8; 32] = sig[..32].try_into().unwrap_or_default();
+    let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(sig[32..].try_into().unwrap_or_default())) else { return false };
+    let h: [u8; 64] = Sha512::new().chain_update(r).chain_update(key).chain_update(msg).finalize().into();
+    let k = Scalar::from_bytes_mod_order_wide(&h);
+    EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &-a, &s).compress().to_bytes() == r
+}
+
+#[cfg(not(feature = "remote"))]
+fn keygen_verify(data: &[u8], sig: &[u8], keys: &[&str], namespace: &str) -> Result<(), String> {
     // A folder of its own that nobody else can put their own allowed signers in, or swap for
     // theirs: on Unix one made new, named at random and open to this user alone, in the temporary
     // folder (whose sticky bit keeps others from moving it; the settings folder may be another

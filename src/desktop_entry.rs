@@ -17,7 +17,7 @@ pub fn entry(exe: &Path) -> String {
     let quoted = format!("\"{}\"", exe.replace('\\', "\\\\\\\\").replace('"', "\\\\\"").replace('`', "\\\\`").replace('$', "\\\\$"));
     format!(
         "[Desktop Entry]\nType=Application\nName=SSH Remote\nGenericName=Remote desktop and SSH\n\
-         Comment=Split terminals, screens and files of your servers and computers\nExec={quoted} %u\nIcon=sshremote\n\
+         Comment=Split terminals, screens and files of your servers and computers\nExec={quoted} --open-link %u\nIcon=sshremote\n\
          Terminal=false\nCategories=Network;RemoteAccess;System;\nKeywords=ssh;remote;desktop;terminal;support;\n\
          StartupWMClass=sshremote\nMimeType=x-scheme-handler/sshremote;\n"
     )
@@ -46,7 +46,7 @@ pub fn ensure() {
         return;
     }
     let exe = exe.to_string_lossy().to_string();
-    let command = format!("\"{exe}\" \"%1\"");
+    let command = format!("\"{exe}\" --open-link \"%1\"");
     let key = |path: &str| -> Option<HKEY> {
         let mut h: HKEY = std::ptr::null_mut();
         let p = wide(path);
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn the_entry_starts_this_program_quoted_as_the_spec_says() {
         let e = entry(Path::new("/home/ana/My $apps/ssh\"remote"));
-        assert!(e.contains("Exec=\"/home/ana/My \\\\$apps/ssh\\\\\"remote\" %u\n"), "{e}");
+        assert!(e.contains("Exec=\"/home/ana/My \\\\$apps/ssh\\\\\"remote\" --open-link %u\n"), "{e}");
         assert!(e.contains("MimeType=x-scheme-handler/sshremote;\n") && e.contains("StartupWMClass=sshremote\n"));
         assert!(listed_elsewhere(Path::new("/usr/bin/sshremote")) && listed_elsewhere(Path::new("/home/a/src/target/debug/sshremote")));
         assert!(!listed_elsewhere(Path::new("/home/ana/.local/bin/sshremote")));

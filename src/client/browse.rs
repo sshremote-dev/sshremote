@@ -103,8 +103,7 @@ impl Viewer {
                 }
                 Some((name, false)) if k.code == KeyCode::Enter => {
                     let path = self.files.child(&name);
-                    self.sess.send(ToAgent::Fetch { tag: 0, path })?;
-                    self.fetched = true;
+                    self.fetch(path)?;
                     return self.notify(&format!("Downloading {name} to {}", crate::files::downloads().display()));
                 }
                 _ => {}
@@ -121,8 +120,7 @@ impl Viewer {
             KeyCode::Char('d') => {
                 if let Some((name, _)) = picked {
                     let path = self.files.child(&name);
-                    self.sess.send(ToAgent::Fetch { tag: 0, path })?;
-                    self.fetched = true;
+                    self.fetch(path)?;
                     return self.notify(&format!("Downloading {name} to {}", crate::files::downloads().display()));
                 }
             }

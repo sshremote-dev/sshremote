@@ -4,7 +4,8 @@
 //!
 //! Relay lines:
 //!   agent:  `listen ID TOKEN` → `ok` | `taken`; then the relay sends `call NONCE` for each viewer
-//!           and the agent answers with a new connection `accept ID NONCE` → `ok`.
+//!           and the agent answers with a new connection `accept ID NONCE` → `ok`, or turns it
+//!           away on its line with `no NONCE`.
 //!   viewer: `viewer ID` → `ok` | `offline` | `busy`; `status ID` → `online` | `offline`.
 //! The relay never learns the password: both ends run SPAKE2 through it and seal every byte.
 
@@ -201,14 +202,16 @@ impl Config {
 /// Changes the stored settings as they are now, one change at a time in this process (the
 /// sessions' threads each write some), keeping them when `change` says so.
 fn edit(change: impl FnOnce(&mut Config) -> bool) {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     // Settings that cannot be read now are never written over with new ones.
     let Ok(Some(mut c)) = stored() else { return };
     if change(&mut c) {
-        let _ = save(&c);
+        let _ = keep(&c);
     }
 }
+
+/// Held while this process reads the settings to change them and writes them back.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Trusts the device given `token` from now on (it came in with the two-step code).
 fn trust_device(token: &str, from: &str) {
@@ -555,6 +558,11 @@ pub(crate) fn hand_back(p: &std::path::Path) {
 }
 
 pub fn save(c: &Config) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    keep(c)
+}
+
+fn keep(c: &Config) -> Result<(), String> {
     // The team is changed by `set_team` alone: a window's older copy of the settings keeps it.
     let mut c = c.clone();
     if let Ok(Some(now)) = stored() {
@@ -565,6 +573,7 @@ pub fn save(c: &Config) -> Result<(), String> {
 
 /// Joins this computer's settings to a team (`team::client`), or out of one with null.
 pub fn set_team(team: serde_json::Value) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = stored()?.unwrap_or_else(fresh);
     c.team = team;
     write_config(&c)
@@ -628,7 +637,7 @@ pub fn dial_for(relay: &str, whom: std::net::IpAddr) -> io::Result<TcpStream> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     write!(s, "GET /relay HTTP/1.1\r\nHost: {host}\r\nUpgrade: sshremote-relay\r\nConnection: Upgrade\r\nX-Real-IP: {}\r\n\r\n", whom.to_canonical())?;
     let status = line(&mut s)?;
-    while !line(&mut s)?.is_empty() {}
+    headers_end(&mut s)?;
     if !status.contains(" 101") {
         return Err(io::Error::other(format!("the relay did not take the visitor's address: {status}")));
     }
@@ -1168,6 +1177,28 @@ fn end_sessions_but(now: Option<&Config>) {
     });
 }
 
+/// Reads an HTTP answer's headers to the empty line that ends them: within 20 seconds and 16 KB
+/// (someone on the path could send them for ever, a byte at a time).
+fn headers_end(s: &mut impl Read) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let (mut b, mut in_line, mut total) = ([0u8; 1], 0usize, 0usize);
+    loop {
+        if start.elapsed() > Duration::from_secs(20) || total > 16 << 10 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "an answer whose headers do not end"));
+        }
+        if s.read(&mut b)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        total += 1;
+        match b[0] {
+            b'\n' if in_line == 0 => return Ok(()),
+            b'\n' => in_line = 0,
+            b'\r' => {}
+            _ => in_line += 1,
+        }
+    }
+}
+
 pub(crate) fn line(s: &mut impl Read) -> io::Result<String> {
     // Byte by byte: what follows the line belongs to the handshake.
     let mut out = Vec::new();
@@ -1205,7 +1236,7 @@ pub fn dial(relay: &str) -> io::Result<TcpStream> {
         write!(s, "GET /relay HTTP/1.1\r\nHost: {host}\r\nUpgrade: sshremote-relay\r\nConnection: Upgrade\r\n\r\n")?;
         let status = line(&mut s)?;
         // The headers end with an empty line.
-        while !line(&mut s)?.is_empty() {}
+        headers_end(&mut s)?;
         if !status.contains(" 101") {
             return Err(io::Error::other(crate::lang::fill(n!("{}:80 did not pass the relay through: {}"), &[&host, &status])));
         }
@@ -1513,6 +1544,8 @@ pub fn with_policy(mut c: Config) -> Config {
 /// Keeps this computer reachable by its ID until `keep` says to stop: a line to the relay, a new
 /// connection for each viewer, and the agent run as a process of its own for each.
 pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
+    #[cfg(target_os = "linux")]
+    crate::print::renew();
     // In a team, its policy over the settings; looked up each minute, with the record sent.
     let keep = move || keep().map(with_policy);
     // While this run lasts (the threads that follow the settings end with it).
@@ -1551,10 +1584,13 @@ pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
         let (guard, watching) = (guard.clone(), watching.clone());
         thread::spawn(move || listen_direct(guard, watching));
     }
-    // The other relays it is reachable at, each a line of its own beside the first one's.
+    // The other relays it is reachable at, each a line of its own beside the first one's, for
+    // as long as this run lasts (turned off and on again quickly, the next run has its own).
+    let run = RUNS.fetch_add(1, Ordering::AcqRel) + 1;
     {
         let guard = guard.clone();
-        thread::spawn(move || also_at(keep, guard));
+        let mine = move || if RUNS.load(Ordering::Acquire) == run { keep() } else { None };
+        thread::spawn(move || also_at(mine, guard));
     }
     // Viewers the settings no longer let in go, whichever way they came and whatever the lines
     // to the relays are doing (the first one may be down while others serve).
@@ -1571,10 +1607,26 @@ pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     }
     serve_relay(keep, &guard, None);
     watching.store(false, Ordering::Relaxed);
+    let _ = RUNS.compare_exchange(run, run + 1, Ordering::AcqRel, Ordering::Acquire);
     set_state(State::Off);
     // Off: nobody stays in.
     end_sessions_but(None);
 }
+
+/// Whether a new ID may be taken for one a relay says is taken: three an hour, noted as taken.
+fn new_id_due() -> bool {
+    static TAKEN: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
+    let mut t = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|at| at.elapsed() < Duration::from_secs(3600));
+    let due = t.len() < 3;
+    if due {
+        t.push(std::time::Instant::now());
+    }
+    due
+}
+
+/// Each `run`'s number: the lines to the other relays a run started end with it.
+static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How each of the other relays' lines is (`Config::relays`), by relay.
 static ALSO: Mutex<std::collections::BTreeMap<String, State>> = Mutex::new(std::collections::BTreeMap::new());
@@ -1667,6 +1719,9 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
             Ok("taken") if also.is_some() => Some(crate::lang::fill(n!("Another computer has this ID at {}."), &[&relay])),
             // Another computer holds the ID the person chose: said, until they choose another.
             Ok("taken") if cfg.own_id => Some(crate::lang::fill(n!("Another computer has the ID {}: choose another, or take a new one."), &[&crate::computers::spaced(&cfg.id)])),
+            // Another computer holds that ID: a new one is taken, a few an hour at most (a relay
+            // that says so of every ID is not followed for ever).
+            Ok("taken") if !new_id_due() => Some(crate::lang::fill(n!("Another computer has the ID {}: choose another, or take a new one."), &[&crate::computers::spaced(&cfg.id)])),
             Ok("taken") => {
                 // Another computer holds that ID: take a new one, if it can be kept.
                 let id = new_id();
@@ -1677,7 +1732,10 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
                     true
                 });
                 match kept.and_then(|()| stored().ok().flatten().filter(|c| c.id == id).map(|_| ()).ok_or_else(|| String::from("not written"))) {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        sleep_while(&keep, 2);
+                        continue;
+                    }
                     Err(e) => Some(crate::lang::fill(n!("The ID is taken and a new one could not be kept: {}"), &[&e])),
                 }
             }
@@ -1771,8 +1829,14 @@ fn serve_relay(keep: impl Fn() -> Option<Config>, guard: &Arc<Guard>, also: Opti
                 } else if let Some(nonce) = l.strip_prefix("call ") {
                     let from = seen.remove(nonce);
                     // A flood of calls is not answered past a handful at once, nor at all while
-                    // no password is taken from there.
-                    let Some(slot) = guard.take_call(&place(from)) else { continue };
+                    // no password is taken from there: turned away at once, so the relay frees
+                    // the place it waits in (a relay from before passes the words by).
+                    let Some(slot) = guard.take_call(&place(from)) else {
+                        if writeln!(s, "no {nonce}").and_then(|_| s.flush()).is_err() {
+                            break 'line;
+                        }
+                        continue;
+                    };
                     let (cfg, nonce, guard) = (cfg.clone(), nonce.to_string(), guard.clone());
                     thread::spawn(move || {
                         let _slot = slot;
@@ -2019,7 +2083,9 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         } else if known.as_ref().is_some_and(|k| *k != key) {
             Err(crate::net::IdRefused::OtherDevice)
         } else {
-            if known.is_none() {
+            // Kept as this ID's device once it proved the password; one that only asks (the
+            // person at the screen has not let it in yet, and may not) is taken on its word.
+            if known.is_none() && took.get().is_none() {
                 pin_device(id, &key);
             }
             *who.borrow_mut() = Some((id.to_string(), key.clone()));
@@ -2043,8 +2109,8 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         guard.passed(&at);
     }
     let once = came == crate::net::Came::OneTime;
-    if once {
-        ONE_TIME_IN.fetch_add(1, Ordering::AcqRel);
+    if once && ONE_TIME_IN.fetch_add(1, Ordering::AcqRel) == 0 {
+        one_time_mark(true);
     }
     // Someone who asked is always let in by a click, which the code backs.
     let code = if let crate::net::Came::Request(c) = &came { Some(c.replace(' ', "")) } else { None };
@@ -2265,13 +2331,37 @@ pub fn device_key() -> [u8; 32] {
     let mut k = KEY.lock().unwrap_or_else(|e| e.into_inner());
     *k.get_or_insert_with(|| {
         let file = crate::hosts::config_dir().map(|d| d.join("device-key"));
-        if let Some(key) = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
-            return key;
-        }
         let key: [u8; 32] = random(32).try_into().expect("32 bytes");
-        if let Some(f) = &file {
-            let _ = f.parent().map(std::fs::create_dir_all);
-            let _ = crate::sys::write_whole(f, &key, true, true);
+        let Some(f) = &file else { return key };
+        // This device's identity: made anew only when there is none (a read that fails for a
+        // while, a file another program holds, is tried again, and never written over).
+        for i in 0..5 {
+            match std::fs::read(f) {
+                Ok(b) => match <[u8; 32]>::try_from(b.as_slice()) {
+                    Ok(kept) => return kept,
+                    Err(_) => {
+                        let _ = std::fs::rename(f, f.with_extension(format!("damaged-{}", crate::sys::now_secs())));
+                        break;
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if i < 4 => thread::sleep(Duration::from_millis(200)),
+                Err(_) => return key,
+            }
+        }
+        let _ = f.parent().map(std::fs::create_dir_all);
+        // Put in place only where none is yet: of two processes making one at once, both keep
+        // the first.
+        let new = f.with_extension(format!("new-{}", std::process::id()));
+        if crate::sys::write_whole(&new, &key, true, true).is_ok() {
+            // A folder that takes no links (a FAT drive) gets it by a rename.
+            if std::fs::hard_link(&new, f).is_err() && !f.exists() {
+                let _ = std::fs::rename(&new, f);
+            }
+            let _ = std::fs::remove_file(&new);
+            if let Ok(Ok(kept)) = std::fs::read(f).map(|b| <[u8; 32]>::try_from(b.as_slice())) {
+                return kept;
+            }
         }
         key
     })
@@ -2328,11 +2418,15 @@ const ONE_TIME_GRACE: Duration = Duration::from_secs(60);
 /// A session with the one-time password `used` ended: a minute later, with nobody in with it
 /// again, it is replaced.
 fn one_time_used(used: &str) {
-    ONE_TIME_IN.fetch_sub(1, Ordering::AcqRel);
+    if ONE_TIME_IN.fetch_sub(1, Ordering::AcqRel) == 1 {
+        one_time_mark(false);
+    }
     let used = used.to_string();
     thread::spawn(move || {
         thread::sleep(ONE_TIME_GRACE);
-        if ONE_TIME_IN.load(Ordering::Acquire) > 0 {
+        // Nobody in with it here, nor at the other copy that shares these settings (the login
+        // screen's and the person's own, which a viewer goes on to as the desktop opens).
+        if ONE_TIME_IN.load(Ordering::Acquire) > 0 || one_time_elsewhere() {
             return;
         }
         edit(|c| {
@@ -2343,6 +2437,35 @@ fn one_time_used(used: &str) {
             new
         });
     });
+}
+
+/// Beside the settings, a file for each process with a session in by the one-time password
+/// ("one-time-in-PID"), while it has one.
+fn one_time_mark(on: bool) {
+    let Some(f) = crate::hosts::config_dir().map(|d| d.join(format!("one-time-in-{}", std::process::id()))) else { return };
+    if on {
+        let _ = crate::sys::write_whole(&f, b"", false, false);
+        hand_back(&f);
+    } else {
+        let _ = std::fs::remove_file(&f);
+    }
+}
+
+/// Whether another process that runs on these settings has a session in by the one-time password.
+fn one_time_elsewhere() -> bool {
+    let Some(dir) = crate::hosts::config_dir() else { return false };
+    std::fs::read_dir(&dir).into_iter().flatten().flatten().any(|e| {
+        let pid = e.file_name().to_str().and_then(|n| n.strip_prefix("one-time-in-")).and_then(|p| p.parse::<u32>().ok());
+        match pid {
+            Some(p) if p != std::process::id() && crate::sys::alive(p) => true,
+            // One that ended without a word.
+            Some(p) if p != std::process::id() => {
+                let _ = std::fs::remove_file(e.path());
+                false
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The agent as a process of its own, its input and output the sealed stream.
@@ -2953,6 +3076,13 @@ pub fn uninstall_service() -> Result<(), String> {
 /// `sshremote remote-access [status | on | off | run | id [NUMBER] | also RELAY...|none | clipboard|files both|out|in | wallpaper on|off | auto-update on|off | headless on|off (Linux) | password [NEW] | relay HOST | install | uninstall]`
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut c = load();
+    // Settings that cannot be read are never written over with new ones (a new ID and password,
+    // out of the team, its trusted devices gone): what cannot be read is said instead.
+    let damaged = stored().err();
+    let save = |c: &Config| match &damaged {
+        Some(e) => Err(e.clone()),
+        None => save(c),
+    };
     let show = |c: &Config| {
         println!("ID:       {}", crate::computers::spaced(&c.id));
         if c.passwords.lasting() {

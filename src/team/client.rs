@@ -161,7 +161,7 @@ pub fn tidy_url(url: &str) -> String {
 /// proxies): the status and the JSON answer.
 pub fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(u16, Value), String> {
     let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sS", "--max-time", "30", "--proto", "=https,http", "-X", method, "-w", "\n%{http_code}"]);
+    cmd.args(["-q", "-sS", "--max-time", "30", "--proto", "=https,http", "-X", method, "-w", "\n%{http_code}"]);
     if let Some(p) = crate::proxy::current()? {
         for v in ["https_proxy", "HTTPS_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
             cmd.env(v, p.url());
@@ -332,12 +332,12 @@ pub fn refresh() -> Result<bool, String> {
     // The team moved to another relay: this computer is reached there from now on, as its people
     // look for it there.
     let relay = |t: &Value| t["relay"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
-    if let Some(r) = relay(&team).filter(|r| relay(&j.team).as_ref() != Some(r)) {
-        let mut cfg = crate::access::load();
-        if cfg.relay != r {
-            cfg.relay = r;
-            crate::access::save(&cfg)?;
-        }
+    if let Some(r) = relay(&team).filter(|r| relay(&j.team).as_ref() != Some(r))
+        && let Some(mut cfg) = crate::access::stored()?
+        && cfg.relay != r
+    {
+        cfg.relay = r;
+        crate::access::save(&cfg)?;
     }
     // Written when something changed, else every few minutes (when it was read, for the window).
     if policy != j.policy || team != j.team || super::now().saturating_sub(j.policy_at) >= 300 {
@@ -392,18 +392,37 @@ fn append(f: &std::path::Path, lines: &str) {
 fn flush_events(j: &Joined) {
     let Ok(_one) = FLUSHING.try_lock() else { return };
     let Some(f) = events_file() else { return };
+    let read = |p: &std::path::Path| {
+        let mut text = String::new();
+        if let Ok(mut t) = crate::sys::open_own(p, false) {
+            use std::io::Read;
+            let _ = t.read_to_string(&mut text);
+        }
+        text
+    };
+    // Those a process that ended while sending them left are sent again (twice at worst, never
+    // lost).
+    if let Some(dir) = f.parent()
+        && let Ok(list) = std::fs::read_dir(dir)
+    {
+        for e in list.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(pid) = name.strip_prefix("team-events.sending-").and_then(|p| p.parse::<u32>().ok())
+                && pid != std::process::id()
+                && !crate::sys::alive(pid)
+            {
+                append(&f, &read(&e.path()));
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     // Taken out whole first: of two services sending (the person's own and the login screen's),
     // one has them, and none is sent twice.
     let taking = f.with_extension(format!("sending-{}", std::process::id()));
     if std::fs::rename(&f, &taking).is_err() {
         return;
     }
-    let mut text = String::new();
-    if let Ok(mut t) = crate::sys::open_own(&taking, false) {
-        use std::io::Read;
-        let _ = t.read_to_string(&mut text);
-    }
-    let _ = std::fs::remove_file(&taking);
+    let text = read(&taking);
     let events: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     // At most a thousand at a time; the rest at the next look, as all of them if the server
     // could not be reached.
@@ -411,6 +430,8 @@ fn flush_events(j: &Joined) {
     let sent = !batch.is_empty() && device_call(j, "POST", "/api/device/events", Some(&json!({"events": batch}))).is_ok();
     let keep = if sent { batch.len() } else { 0 };
     append(&f, &events.iter().skip(keep).map(|e| format!("{e}\n")).collect::<String>());
+    // Gone only once the server has them or they are back in the file.
+    let _ = std::fs::remove_file(&taking);
 }
 
 /// A ticket as this computer checks it in the handshake: the tag it must be given, and what it

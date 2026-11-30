@@ -233,6 +233,9 @@ function said(text) {
   if (!text || typeof text !== "string") return text;
   const w = words.get(text);
   if (w) return w;
+  // A sentence of the app's is short: a host's long text is matched against no pattern (one
+  // that backtracks would hold the page for minutes).
+  if (text.length > 600) return text;
   for (const [re, to] of templates) {
     const m = re.exec(text);
     if (m) return fill(to, m.slice(1));
@@ -534,8 +537,9 @@ function renderSaved() {
   $("guide").hidden = list.length > 0;
   if (!list.length) { box.append(h("div", { class: "empty", text: T("Computers you open are kept here, to open again with a click.") })); return; }
   for (const e of list) {
+    // A name given is shown with what it stands for (one a link brought could be anyone's).
     const sub = [e.kind === "id" ? T("Remote access by ID") : e.kind === "gw" ? T("On this gateway") : e.port ? T("SSH · port {}", e.port) : "SSH",
-      e.pw ? T("password kept") : null, e.last ? ago(e.last) : null].filter(Boolean).join(" · ");
+      e.name ? title({ ...e, name: "" }) : null, e.pw ? T("password kept") : null, e.last ? ago(e.last) : null].filter(Boolean).join(" · ");
     const go = () => openSaved(e);
     const more = button("dots", null, { title: T("More"), class: "btn icon" });
     more.onclick = ev => {
@@ -2498,7 +2502,8 @@ let linked = location.hash;
     if (fresh.length) {
       // Asked once the page speaks the visitor's language.
       langSoon.then(() => {
-        const from = text(got.from, 80) || T("its old address"), names = fresh.map(title).join(", ");
+        const named = e => e.name ? `${e.name} (${title({ ...e, name: "" })})` : title(e);
+        const from = text(got.from, 80) || T("its old address"), names = fresh.map(named).join(", ");
         return ask({ title: T("Bring your computers along?"), ok: T("Add them"), text: fresh.length === 1
           ? T("This page moved here from {}. This browser kept one computer there: {}. Their passwords stay behind: type each once more.", from, names)
           : T("This page moved here from {}. This browser kept {} computers there: {}. Their passwords stay behind: type each once more.", from, fresh.length, names) });
