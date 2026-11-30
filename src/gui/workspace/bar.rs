@@ -326,7 +326,7 @@ impl Workspace {
             State::Down(_) | State::Held(_) => p.mode,
         };
         // A web app's page, by its address, or a program: a window of its own, whatever its mode says.
-        let web = matches!(&p.target, Target::Local { capture } if capture.starts_with("browser:") || capture.starts_with("app:"));
+        let web = matches!(&p.target, Target::Local { capture } if LocalKind::of(capture) != LocalKind::Screen);
         let glyph = match mode {
             _ if web => ic::APP_WINDOW,
             PaneMode::Terminal => ic::TERMINAL,

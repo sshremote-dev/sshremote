@@ -18,7 +18,7 @@ use crate::proto::{MOD_SUPER, PRESETS, SUPER_L, ToAgent, ToClient};
 use crate::session::{Action, Control, Ev, Framebuffer, Session};
 use crate::options::{Options, REMOTE};
 use workspace::{Launch, PaneMode, PaneStart, Place};
-use crate::options::Target;
+use crate::options::{LocalKind, Target};
 
 pub(crate) mod chrome;
 mod home;

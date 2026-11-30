@@ -2002,7 +2002,7 @@ static START: std::sync::Mutex<Option<(u8, String)>> = std::sync::Mutex::new(Non
 
 /// The capture to open, keeping aside a program to start (`app:KIND:TEXT`, on the desktop's own).
 fn starting(backend: &str) -> &str {
-    let Some(rest) = backend.strip_prefix("app:") else { return backend };
+    let crate::options::LocalKind::App(rest) = crate::options::LocalKind::of(backend) else { return backend };
     let (kind, text) = rest.split_once(':').unwrap_or(("1", rest));
     *START.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind.parse().unwrap_or(crate::apps::COMMAND), text.to_string()));
     "auto"

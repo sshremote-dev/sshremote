@@ -116,7 +116,7 @@ pub(super) struct PaneStart {
 /// in a picture where it cannot be held) does not start it again: it shows the screen it is on.
 fn connect_target(target: Target, again: bool) -> Target {
     match target {
-        Target::Local { capture } if again && capture.starts_with("app:") => Target::Local { capture: "auto".into() },
+        Target::Local { capture } if again && matches!(LocalKind::of(&capture), LocalKind::App(_)) => Target::Local { capture: "auto".into() },
         t => t,
     }
 }
@@ -143,9 +143,9 @@ fn item_of(p: &Pane) -> Option<super::project::Item> {
         State::Down(_) | State::Held(_) => p.mode,
     };
     match &p.target {
-        Target::Local { capture } if capture.starts_with("browser:") => Some(Item::Web { url: capture["browser:".len()..].to_string(), label: p.label.clone() }),
-        Target::Local { capture } if capture.starts_with("app:") => {
-            let (kind, text) = capture["app:".len()..].split_once(':')?;
+        Target::Local { capture } if let LocalKind::Web(url) = LocalKind::of(capture) => Some(Item::Web { url: url.to_string(), label: p.label.clone() }),
+        Target::Local { capture } if matches!(LocalKind::of(capture), LocalKind::App(_)) => {
+            let (kind, text) = LocalKind::of(capture).program()?;
             Some(Item::App { kind: kind.parse().ok()?, text: text.to_string(), label: p.label.clone() })
         }
         Target::Local { capture } if capture.starts_with("synthetic") => None,
@@ -718,7 +718,7 @@ impl Workspace {
                 // A program here, on Windows or in an X11 session: started, and its window held
                 // over the pane.
                 let held = match &target {
-                    Target::Local { capture } if super::held::here() => capture.strip_prefix("app:").and_then(|r| r.split_once(':')),
+                    Target::Local { capture } if super::held::here() => LocalKind::of(capture).program(),
                     _ => None,
                 };
                 let state = match held {
@@ -920,7 +920,7 @@ impl Workspace {
         t.root.leaves(&mut l);
         l.iter().filter_map(|id| self.index(*id)).map(|i| &self.panes[i]).find_map(|p| match &p.state {
             State::Held(_) => super::held::full_hides().then(|| t!("Sway shows no program over a full screen window.").to_string()),
-            _ => matches!(&p.target, Target::Local { capture } if capture.starts_with("app:")).then(|| t!("it would hide {}'s own window.", p.label)),
+            _ => matches!(&p.target, Target::Local { capture } if matches!(LocalKind::of(capture), LocalKind::App(_))).then(|| t!("it would hide {}'s own window.", p.label)),
         })
     }
 
@@ -1211,7 +1211,7 @@ impl Workspace {
         }
         // This computer's own screen (not a test desktop or a web page): nothing typed or clicked
         // in it is sent, as it would come back to this window.
-        if matches!(&p.target, Target::Local { capture } if !capture.starts_with("synthetic") && !capture.starts_with("browser:")) {
+        if matches!(&p.target, Target::Local { capture } if !capture.starts_with("synthetic") && !matches!(LocalKind::of(capture), LocalKind::Web(_))) {
             r.set_mirror();
         }
         if let Some(t) = p.terms.take() {

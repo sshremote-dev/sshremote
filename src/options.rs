@@ -44,6 +44,45 @@ pub struct Options {
     pub open: String,
 }
 
+/// What a pane on this computer shows, by its capture word.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LocalKind<'a> {
+    /// A web app in a page of a browser with no window (`browser:URL`).
+    Web(&'a str),
+    /// A program started for the pane, its window alone (`app:KIND:TEXT`).
+    App(&'a str),
+    /// A screen.
+    Screen,
+}
+
+impl<'a> LocalKind<'a> {
+    pub fn of(capture: &'a str) -> LocalKind<'a> {
+        if let Some(url) = capture.strip_prefix("browser:") {
+            LocalKind::Web(url)
+        } else if let Some(rest) = capture.strip_prefix("app:") {
+            LocalKind::App(rest)
+        } else {
+            LocalKind::Screen
+        }
+    }
+
+    /// A program's kind and what starts it.
+    pub fn program(self) -> Option<(&'a str, &'a str)> {
+        match self {
+            LocalKind::App(rest) => rest.split_once(':'),
+            _ => None,
+        }
+    }
+
+    pub fn web(url: &str) -> String {
+        format!("browser:{url}")
+    }
+
+    pub fn app(kind: impl std::fmt::Display, text: &str) -> String {
+        format!("app:{kind}:{text}")
+    }
+}
+
 /// Where the agent runs.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "remote"), allow(dead_code))]

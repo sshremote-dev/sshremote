@@ -333,7 +333,7 @@ pub fn open(name: &str) -> Result<Box<dyn Capture>, String> {
     match name {
         "synthetic" => Ok(Box::new(synthetic::Synthetic::new())),
         // A web app in a pane: a page of a browser run with no window.
-        n if n.starts_with("browser:") => Ok(Box::new(browser::Browser::open(&n["browser:".len()..])?)),
+        n if let crate::options::LocalKind::Web(url) = crate::options::LocalKind::of(n) => Ok(Box::new(browser::Browser::open(url)?)),
         "synthetic2" => Ok(Box::new(synthetic::Synthetic::with_screens(2))),
         "synthetic3" => Ok(Box::new(synthetic::Synthetic::with_screens(3))),
         #[cfg(target_os = "linux")]

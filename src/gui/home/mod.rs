@@ -325,12 +325,12 @@ impl App {
             }
             How::Web(url, label) => Launch::Agent {
                 label: if label.is_empty() { crate::computers::get(&url).filter(|c| !c.name.is_empty()).map_or_else(|| web_label(&url), |c| c.name) } else { label },
-                target: Target::Local { capture: format!("browser:{url}") },
+                target: Target::Local { capture: crate::options::LocalKind::web(&url) },
                 ssh_cmd: None,
                 mode: PaneMode::Screen,
             },
             How::App(kind, text, name) => Launch::Agent {
-                target: Target::Local { capture: format!("app:{kind}:{text}") },
+                target: Target::Local { capture: crate::options::LocalKind::app(kind, &text) },
                 label: name,
                 ssh_cmd: None,
                 mode: PaneMode::Screen,
@@ -420,13 +420,13 @@ impl App {
                 None
             }
             Item::Web { url, label } => Some(Launch::Agent {
-                target: Target::Local { capture: format!("browser:{url}") },
+                target: Target::Local { capture: crate::options::LocalKind::web(url) },
                 label: if label.is_empty() { web_label(url) } else { label.clone() },
                 ssh_cmd: None,
                 mode: PaneMode::Screen,
             }),
             Item::App { kind, text, label } => Some(Launch::Agent {
-                target: Target::Local { capture: format!("app:{kind}:{text}") },
+                target: Target::Local { capture: crate::options::LocalKind::app(kind, text) },
                 label: label.clone(),
                 ssh_cmd: None,
                 mode: PaneMode::Screen,
