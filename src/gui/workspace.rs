@@ -544,7 +544,7 @@ impl Workspace {
         let mut heard = false;
         for p in &mut self.panes {
             if let State::Live(r) = &mut p.state {
-                heard |= std::mem::take(&mut r.screens_heard) && Some(p.id) == active;
+                heard |= std::mem::take(&mut r.screens.heard) && Some(p.id) == active;
             }
         }
         if heard && self.full.on {
@@ -565,7 +565,7 @@ impl Workspace {
         if r.mode() != PaneMode::Screen || r.monitors().0 < 2 || crate::sys::monitors().len() < 2 {
             return false;
         }
-        r.spread_asked = true;
+        r.screens.spread_asked = true;
         true
     }
 
@@ -1456,7 +1456,7 @@ impl Workspace {
         let mut beside = Vec::new();
         for p in &mut self.panes {
             if let State::Live(r) = &mut p.state
-                && std::mem::take(&mut r.beside_asked)
+                && std::mem::take(&mut r.screens.beside_asked)
             {
                 let (n, shown) = r.monitors();
                 let others: Vec<(usize, remote::Prefs)> = (0..n).filter(|&m| m != shown).map(|m| (m, r.prefs_on(m as u8))).collect();
@@ -1468,7 +1468,7 @@ impl Workspace {
         }
         for p in &mut self.panes {
             if let State::Live(r) = &mut p.state
-                && std::mem::take(&mut r.spread_asked)
+                && std::mem::take(&mut r.screens.spread_asked)
             {
                 let (n, shown) = r.monitors();
                 self.spread_layout = r.screen_places();

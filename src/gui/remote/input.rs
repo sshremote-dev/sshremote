@@ -147,9 +147,9 @@ impl Remote {
             });
         }
         for e in events {
-            if self.click_pick && matches!(e, Event::Key { key: Key::Escape, .. }) {
+            if self.picking.by_click && matches!(e, Event::Key { key: Key::Escape, .. }) {
                 if matches!(e, Event::Key { pressed: true, .. }) {
-                    self.click_pick = false;
+                    self.picking.by_click = false;
                     self.notify(t!("Choosing a window cancelled"));
                 }
                 continue;
@@ -311,14 +311,14 @@ impl Remote {
                     }
                     let b = self.host_button(button);
                     self.send(ToAgent::Button { button: b, pressed })?;
-                    if self.click_pick && b == 1 && pressed {
-                        self.pick_pressed = true;
+                    if self.picking.by_click && b == 1 && pressed {
+                        self.picking.pressed = true;
                     }
-                    if self.click_pick && self.pick_pressed && b == 1 && !pressed {
-                        self.pick_pressed = false;
+                    if self.picking.by_click && self.picking.pressed && b == 1 && !pressed {
+                        self.picking.pressed = false;
                         // Once the window has come to the front, it becomes what is shared.
-                        self.click_pick = false;
-                        self.pick_at = Some(Instant::now() + Duration::from_millis(400));
+                        self.picking.by_click = false;
+                        self.picking.at = Some(Instant::now() + Duration::from_millis(400));
                     }
                 }
                 Event::MouseWheel { unit, delta, modifiers, .. } => {

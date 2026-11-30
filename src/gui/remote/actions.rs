@@ -375,9 +375,9 @@ fn toolbar_actions() {
     assert!(h.r.tex.is_some(), "the picture arrives");
 
     h.tool(ic::PAUSE).unwrap();
-    assert!(h.r.paused, "pause");
+    assert!(h.r.pause.on, "pause");
     h.tool(ic::PLAY).unwrap();
-    assert!(!h.r.paused, "resume");
+    assert!(!h.r.pause.on, "resume");
 
     // The terminal opens in a panel under the picture, with the keyboard.
     h.tool(ic::TERMINAL).unwrap();
@@ -397,9 +397,9 @@ fn toolbar_actions() {
     // In place of the screen the picture pauses; the toolbar's way back starts it again.
     h.tool_menu(ic::TERMINAL).unwrap();
     h.click("Terminal in place of the screen").unwrap();
-    assert!(h.r.term_inline && h.r.paused, "the terminal in place: the picture pauses");
+    assert!(h.r.term_inline && h.r.pause.on, "the terminal in place: the picture pauses");
     h.tool(ic::MONITOR).unwrap();
-    assert!(!h.r.term_inline && h.r.term_split && !h.r.paused, "back on the screen, running, the terminal under it");
+    assert!(!h.r.term_inline && h.r.term_split && !h.r.pause.on, "back on the screen, running, the terminal under it");
     h.tool(ic::TERMINAL).unwrap();
 
     h.tool(ic::CHAT).unwrap();
@@ -510,8 +510,8 @@ fn menus_remote() {
 fn screens_are_added_and_taken_away_from_the_menu() {
     let mut h = Harness::new(Vec2::new(1280.0, 800.0));
     let screen = |name: &str, added: bool| crate::proto::MonitorInfo { name: name.into(), w: 1280, h: 800, primary: !added, at: Some((0, 0)), added };
-    h.r.adds_screens = true;
-    h.r.monitors = vec![screen("DP-1", false), screen("HEADLESS-2", true)];
+    h.r.screens.adds = true;
+    h.r.screens.list = vec![screen("DP-1", false), screen("HEADLESS-2", true)];
     h.tool(ic::SQUARES_FOUR).unwrap();
     for _ in 0..6 {
         h.frame(Vec::new()).unwrap();
@@ -574,12 +574,12 @@ fn shortcuts_act_here_and_never_reach_the_host() {
     keys.set(Action::Pause, Some(Combo { ctrl: true, alt: true, shift: true, cmd: false, key: Key::U }));
     save(&keys);
     h.frame(vec![key(Key::U, true)]).unwrap();
-    assert!(h.r.paused && h.r.held.is_empty(), "paused, nothing down at the host");
+    assert!(h.r.pause.on && h.r.held.is_empty(), "paused, nothing down at the host");
     h.frame(vec![key(Key::U, false)]).unwrap();
     assert!(h.r.held.is_empty(), "its going up is not the host's either");
     h.frame(vec![key(Key::U, true)]).unwrap();
     h.frame(vec![key(Key::U, false)]).unwrap();
-    assert!(!h.r.paused, "and again: going");
+    assert!(!h.r.pause.on, "and again: going");
     h.frame(vec![key(view, true)]).unwrap();
     assert!(h.r.view_only, "view only on");
     h.frame(vec![key(view, false)]).unwrap();
@@ -763,8 +763,8 @@ fn the_picture_goes_to_the_monitor_the_pointer_moves_onto() {
     let mut h = Harness::new(Vec2::new(800.0, 600.0));
     h.frame(Vec::new()).unwrap();
     let m = |name: &str, w, hh, at| MonitorInfo { name: name.into(), w, h: hh, primary: false, at: Some(at), added: false };
-    h.r.monitors = vec![m("left", 1920, 1080, (0, 0)), m("right", 1280, 1024, (1920, 0))];
-    h.r.monitor = 0;
+    h.r.screens.list = vec![m("left", 1920, 1080, (0, 0)), m("right", 1280, 1024, (1920, 0))];
+    h.r.screens.current = 0;
     h.r.follow_screens = true;
     assert_eq!(h.r.screen_followed(Some((100, 100))), None, "first heard: where it is, not a move");
     assert_eq!(h.r.screen_followed(Some((200, 100))), None, "moved on the one shown");
@@ -772,7 +772,7 @@ fn the_picture_goes_to_the_monitor_the_pointer_moves_onto() {
     h.r.screen_changed = Some(std::time::Instant::now());
     assert_eq!(h.r.screen_followed(Some((2010, 100))), None, "not again at once");
     h.r.screen_changed = None;
-    h.r.monitor = 1;
+    h.r.screens.current = 1;
     assert_eq!(h.r.screen_followed(Some((-1900, 100))), None, "the same place said from the other monitor is no move");
     assert_eq!(h.r.screen_followed(Some((-1800, 100))), Some(0), "moved on the left one, shown the right one");
     h.r.follow_screens = false;
@@ -788,8 +788,8 @@ fn the_picture_goes_to_the_monitor_a_window_comes_in_front_on() {
     let mut h = Harness::new(Vec2::new(800.0, 600.0));
     h.frame(Vec::new()).unwrap();
     let m = |name: &str, w, hh, at| MonitorInfo { name: name.into(), w, h: hh, primary: false, at: Some(at), added: false };
-    h.r.monitors = vec![m("left", 1920, 1080, (0, 0)), m("right", 1280, 1024, (1920, 0))];
-    h.r.monitor = 0;
+    h.r.screens.list = vec![m("left", 1920, 1080, (0, 0)), m("right", 1280, 1024, (1920, 0))];
+    h.r.screens.current = 0;
     h.r.follow_screens = true;
     assert_eq!(h.r.focus_followed((2500, 500)), None, "where it is at the start");
     assert_eq!(h.r.focus_followed((900, 500)), None, "on the one shown");

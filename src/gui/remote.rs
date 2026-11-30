@@ -145,33 +145,12 @@ pub(super) struct Remote {
     term_split: bool,
     term_h: f32,
     term_focus: bool,
-    paused: bool,
-    /// The user paused the picture (rather than the pane showing something else).
-    user_paused: bool,
-    /// The picture was paused because the pane is not drawn (another tab, behind a zoomed pane).
-    hidden_paused: bool,
-    monitors: Vec<crate::proto::MonitorInfo>,
-    /// The agent adds screens to the host for the session (`CAN_SCREENS`), or would once the
-    /// helper is installed there (`CAN_SCREENS_WITH_HELPER`).
-    adds_screens: bool,
+    /// Why the picture is paused.
+    pause: Pause,
+    /// The host's monitors.
+    pub(super) screens: Screens,
     /// The agent encodes films in H.265 on its video hardware (`CAN_H265`).
     can_h265: bool,
-    screens_need_helper: bool,
-    monitor: usize,
-    /// The resolutions the shown screen can be set to, the one it has and its own (`Modes`).
-    modes: crate::proto::ScreenModes,
-    /// The host said them at all (one older than 0.21.0 never does).
-    modes_heard: bool,
-    /// The monitor the user picked, if any, to pick again after a reconnect.
-    chosen_monitor: Option<u8>,
-    /// Every monitor of the host was asked for, each in a window of its own (taken by the
-    /// workspace, which opens them).
-    pub(super) spread_asked: bool,
-    /// Every monitor of the host was asked for side by side in this tab, as they lie.
-    pub(super) beside_asked: bool,
-    /// The host turned out to have several screens (its list came, or grew): a window already in
-    /// full screen spreads them over this computer's monitors then.
-    pub(super) screens_heard: bool,
     /// What the person at a computer reached by its ID lets this viewer do (`grant`).
     pub(super) allowed: u8,
     /// What can be done to the computer itself and what is on (`hostctl` bits), once asked.
@@ -223,22 +202,14 @@ pub(super) struct Remote {
     /// The pane shows the file manager alone, with no screen.
     files_only: bool,
     ssh_cmd: Option<Vec<String>>,
-    /// The "what to share" chooser while open: the window list once it arrived, and the tab shown.
-    picker: Option<(Option<WindowList>, u8)>,
-    /// What is shared now: kind as in `capture::Share` and a description.
-    sharing: (u8, String),
-    /// The next click on the picture chooses the window to share.
-    click_pick: bool,
+    /// Choosing what to share.
+    picking: Picking,
     /// Where the remote picture was drawn last, to tell when the pointer is over it.
     last_shown: Option<Rect>,
     /// Enough of the background showed around the picture last time for it to move there.
     backdrop_shows: bool,
     /// The picture's place in egui's keyboard focus, held while its keys go to the host.
     keys_id: egui::Id,
-    /// That click has been pressed on the picture (the release of the click that opened the mode does not count).
-    pick_pressed: bool,
-    /// When to share the window that the choosing click brought to the front.
-    pick_at: Option<Instant>,
     /// Local folder each tagged download request writes into.
     fetch_dirs: std::collections::HashMap<u32, std::path::PathBuf>,
     /// What each fetch of files copied there may still bring, in bytes, as the host said.
@@ -255,6 +226,51 @@ pub(super) struct Remote {
     /// Uploads and downloads finished since the last notice about them.
     sent: Settled,
     got: Settled,
+}
+
+/// The picture paused: at all, by the user (rather than the pane showing something else), and
+/// because the pane is not drawn (another tab, behind a zoomed pane).
+struct Pause {
+    on: bool,
+    by_user: bool,
+    hidden: bool,
+}
+
+/// The host's monitors: their list and the one shown.
+pub(super) struct Screens {
+    list: Vec<crate::proto::MonitorInfo>,
+    current: usize,
+    /// The agent adds screens to the host for the session (`CAN_SCREENS`), or would once the
+    /// helper is installed there (`CAN_SCREENS_WITH_HELPER`).
+    adds: bool,
+    need_helper: bool,
+    /// The resolutions the shown screen can be set to, the one it has and its own (`Modes`).
+    modes: crate::proto::ScreenModes,
+    /// The host said them at all (one older than 0.21.0 never does).
+    modes_heard: bool,
+    /// The monitor the user picked, if any, to pick again after a reconnect.
+    chosen: Option<u8>,
+    /// Every monitor of the host was asked for, each in a window of its own (taken by the
+    /// workspace, which opens them).
+    pub(super) spread_asked: bool,
+    /// Every monitor of the host was asked for side by side in this tab, as they lie.
+    pub(super) beside_asked: bool,
+    /// The host turned out to have several screens (its list came, or grew): a window already in
+    /// full screen spreads them over this computer's monitors then.
+    pub(super) heard: bool,
+}
+
+/// Choosing what to share: the chooser while open (the window list once it arrived, and the tab
+/// shown), and what is shared now (kind as in `capture::Share`, and a description).
+struct Picking {
+    chooser: Option<(Option<WindowList>, u8)>,
+    sharing: (u8, String),
+    /// The next click on the picture chooses the window to share; that click has been pressed
+    /// (the release of the click that opened the mode does not count).
+    by_click: bool,
+    pressed: bool,
+    /// When to share the window that the choosing click brought to the front.
+    at: Option<Instant>,
 }
 
 /// The chat with the person at the screen.
@@ -416,14 +432,10 @@ impl Remote {
             term_inline: false,
             term_detached: false,
             files_only: false,
-            picker: None,
-            sharing: (0, String::new()),
-            click_pick: false,
+            picking: Picking { chooser: None, sharing: (0, String::new()), by_click: false, pressed: false, at: None },
             last_shown: None,
             backdrop_shows: true,
             keys_id: egui::Id::unique(("remote-keys", NEXT_KEYS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))),
-            pick_pressed: false,
-            pick_at: None,
             peer: crate::chat::Peer::new(label.split("  ").next().unwrap_or(&label)),
             label,
             sess,
@@ -481,20 +493,20 @@ impl Remote {
             term_split: false,
             term_h: 260.0,
             term_focus: false,
-            paused: false,
-            user_paused: false,
-            hidden_paused: false,
-            monitors: Vec::new(),
-            adds_screens: false,
+            pause: Pause { on: false, by_user: false, hidden: false },
+            screens: Screens {
+                list: Vec::new(),
+                current: 0,
+                adds: false,
+                need_helper: false,
+                modes: (Vec::new(), (0, 0), (0, 0)),
+                modes_heard: false,
+                chosen: None,
+                spread_asked: false,
+                beside_asked: false,
+                heard: false,
+            },
             can_h265: false,
-            screens_need_helper: false,
-            monitor: 0,
-            modes: (Vec::new(), (0, 0), (0, 0)),
-            modes_heard: false,
-            chosen_monitor: None,
-            spread_asked: false,
-            beside_asked: false,
-            screens_heard: false,
             allowed: crate::grant::ALL,
             host: None,
             host_asked: false,
@@ -547,7 +559,7 @@ impl Remote {
     /// The other viewers' pointers over the picture at `rect`, each in a colour of its own with
     /// its name: those on the monitor shown.
     fn draw_others(&self, painter: &egui::Painter, rect: Rect) {
-        let at = self.monitors.get(self.monitor).and_then(|m| m.at).unwrap_or((0, 0));
+        let at = self.screens.list.get(self.screens.current).and_then(|m| m.at).unwrap_or((0, 0));
         let k = rect.width() / self.sess.desk.0.max(1) as f32;
         for (id, name, x, y) in &self.others {
             let (lx, ly) = (x - at.0, y - at.1);
@@ -650,7 +662,7 @@ impl Remote {
 
     /// The host's screen `i` here from now on (kept for the next connection too).
     pub(in crate::gui) fn show_monitor(&mut self, i: usize) -> Result<(), String> {
-        self.chosen_monitor = Some(i as u8);
+        self.screens.chosen = Some(i as u8);
         self.screen_changed = Some(std::time::Instant::now());
         self.send(ToAgent::SelectMonitor(i as u8))
     }
@@ -659,33 +671,33 @@ impl Remote {
     /// is another than the one shown and the picture follows.
     fn focus_followed(&mut self, at: (i32, i32)) -> Option<usize> {
         let first = !std::mem::replace(&mut self.focus_heard, true);
-        if first || !self.follow_screens || self.spread_asked || self.beside_asked || self.screen_changed.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5) {
+        if first || !self.follow_screens || self.screens.spread_asked || self.screens.beside_asked || self.screen_changed.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5) {
             return None;
         }
         let inside = |m: &crate::proto::MonitorInfo| m.at.is_some_and(|(mx, my)| at.0 >= mx && at.1 >= my && at.0 < mx + m.w as i32 && at.1 < my + m.h as i32);
-        if self.monitors.get(self.monitor).is_some_and(inside) {
+        if self.screens.list.get(self.screens.current).is_some_and(inside) {
             return None;
         }
-        self.monitors.iter().position(|m| !m.camera() && inside(m))
+        self.screens.list.iter().position(|m| !m.camera() && inside(m))
     }
 
     /// The monitor there that the pointer moved onto, when it moved there by itself (the viewer
     /// moves it only on the one shown) onto another than the one shown.
     fn screen_followed(&mut self, at: Option<(i16, i16)>) -> Option<usize> {
         let (x, y) = at?;
-        let here = self.monitors.get(self.monitor)?;
+        let here = self.screens.list.get(self.screens.current)?;
         let (ox, oy) = here.at?;
         let desk = (ox + x as i32, oy + y as i32);
-        let was = self.pointer_desk.replace((desk, self.monitor));
-        let moved = was.is_some_and(|(p, m)| m == self.monitor && p != desk);
-        if !self.follow_screens || self.spread_asked || self.beside_asked || !moved || self.screen_changed.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5) {
+        let was = self.pointer_desk.replace((desk, self.screens.current));
+        let moved = was.is_some_and(|(p, m)| m == self.screens.current && p != desk);
+        if !self.follow_screens || self.screens.spread_asked || self.screens.beside_asked || !moved || self.screen_changed.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5) {
             return None;
         }
         let inside = |m: &crate::proto::MonitorInfo| m.at.is_some_and(|(mx, my)| desk.0 >= mx && desk.1 >= my && desk.0 < mx + m.w as i32 && desk.1 < my + m.h as i32);
         if inside(here) {
             return None;
         }
-        self.monitors.iter().position(|m| !m.camera() && inside(m))
+        self.screens.list.iter().position(|m| !m.camera() && inside(m))
     }
 
     pub(super) fn notify(&mut self, text: &str) {
@@ -697,7 +709,7 @@ impl Remote {
     pub(super) fn frame(&mut self, ui: &mut egui::Ui) -> Result<(), String> {
         let ctx = ui.ctx().clone();
         // Shown again: the picture comes back, whole.
-        if std::mem::take(&mut self.hidden_paused) && !self.paused {
+        if std::mem::take(&mut self.pause.hidden) && !self.pause.on {
             self.send(ToAgent::Pause(false))?;
             self.send(ToAgent::Refresh)?;
         }
@@ -804,11 +816,11 @@ impl Remote {
         self.term_window(&ctx)?;
         self.share_picker(&ctx)?;
         self.print_prompt(&ctx)?;
-        if self.pick_at.is_some_and(|t| Instant::now() >= t) {
-            self.pick_at = None;
+        if self.picking.at.is_some_and(|t| Instant::now() >= t) {
+            self.picking.at = None;
             self.send(ToAgent::Share(Share::ActiveWindow))?;
         }
-        if self.click_pick {
+        if self.picking.by_click {
             // A hint over the picture while the next click chooses the window.
             let text = format!("{}  {}   ·   {}", ic::CURSOR_CLICK, t!("Click the window to share"), t!("Esc cancels"));
             let painter =
@@ -849,8 +861,8 @@ impl Remote {
                     _ => None,
                 })
             })
-            && let Some(i) = self.monitors.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).nth(n)
-            && i != self.monitor
+            && let Some(i) = self.screens.list.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).nth(n)
+            && i != self.screens.current
         {
             self.show_monitor(i)?;
         }
@@ -873,8 +885,8 @@ impl Remote {
     /// transfers fed, the link watched; keys held at the host let go.
     pub(super) fn background(&mut self, ctx: &egui::Context) -> Result<(), String> {
         // Nobody sees the picture: it stops, costing the link and the host nothing meanwhile.
-        if !self.paused && !self.hidden_paused {
-            self.hidden_paused = true;
+        if !self.pause.on && !self.pause.hidden {
+            self.pause.hidden = true;
             self.send(ToAgent::Pause(true))?;
         }
         self.pump(ctx)?;
@@ -928,9 +940,9 @@ impl Remote {
             }
             match ev {
                 Ok(Ev::Net(ToClient::Can(bits))) => {
-                    self.adds_screens = bits & crate::proto::CAN_SCREENS != 0;
+                    self.screens.adds = bits & crate::proto::CAN_SCREENS != 0;
                     self.can_h265 = bits & crate::proto::CAN_H265 != 0;
-                    self.screens_need_helper = bits & crate::proto::CAN_SCREENS_WITH_HELPER != 0;
+                    self.screens.need_helper = bits & crate::proto::CAN_SCREENS_WITH_HELPER != 0;
                     // What the host prints comes here (each job asked about first).
                     if bits & crate::proto::CAN_PRINT != 0 {
                         self.send(ToAgent::Prints(true))?;
@@ -1081,12 +1093,12 @@ impl Remote {
                 }
                 Ok(Ev::Net(ToClient::Monitors { list, current })) => {
                     let screens = |l: &[crate::proto::MonitorInfo]| l.iter().filter(|m| !m.camera()).count();
-                    self.screens_heard |= screens(&self.monitors) < 2 && screens(&list) > 1;
-                    (self.monitors, self.monitor) = (list, current as usize)
+                    self.screens.heard |= screens(&self.screens.list) < 2 && screens(&list) > 1;
+                    (self.screens.list, self.screens.current) = (list, current as usize)
                 }
                 Ok(Ev::Net(ToClient::Modes { list, current, own })) => {
-                    self.modes = (list, current, own);
-                    self.modes_heard = true;
+                    self.screens.modes = (list, current, own);
+                    self.screens.modes_heard = true;
                 }
                 Ok(Ev::Net(ToClient::Hello { w, h, backend })) => {
                     if backend != self.sess.backend && swap_by_default(&backend) != self.swap_cmd {
@@ -1127,14 +1139,14 @@ impl Remote {
                     }
                 }
                 Ok(Ev::Net(ToClient::WindowList { list, error })) => {
-                    if let Some(p) = self.picker.as_mut() {
+                    if let Some(p) = self.picking.chooser.as_mut() {
                         p.0 = Some(if error.is_empty() { Ok(list) } else { Err(error) });
                     }
                 }
                 Ok(Ev::Net(ToClient::Launched { text, .. })) => self.notify(&crate::lang::tr_msg(&text)),
                 // The chooser shows what happened; a helper in place may list the windows already.
                 Ok(Ev::Net(ToClient::HelperInstalled { ok, text })) => {
-                    if let Some(p) = self.picker.as_mut() {
+                    if let Some(p) = self.picking.chooser.as_mut() {
                         p.0 = Some(Err(text.clone()));
                     }
                     self.notify(&crate::lang::tr_msg(&text));
@@ -1143,10 +1155,10 @@ impl Remote {
                     }
                 }
                 Ok(Ev::Net(ToClient::Sharing { kind, text })) => {
-                    if kind != self.sharing.0 || text != self.sharing.1 {
+                    if kind != self.picking.sharing.0 || text != self.picking.sharing.1 {
                         self.notify(&t!("Now sharing {}", crate::lang::tr_msg(&text)));
                     }
-                    self.sharing = (kind, text);
+                    self.picking.sharing = (kind, text);
                 }
                 Ok(Ev::Net(ToClient::TermOutput { id, data })) => {
                     if let Some(t) = self.terms.as_mut() {
@@ -1569,9 +1581,9 @@ impl Remote {
         // The picture stops while it is not shown, and stays stopped back on the screen if the
         // user paused it.
         let show = mode == PaneMode::Screen;
-        let pause = !show || self.user_paused;
-        if show != was_screen && pause != self.paused {
-            self.paused = pause;
+        let pause = !show || self.pause.by_user;
+        if show != was_screen && pause != self.pause.on {
+            self.pause.on = pause;
             self.send(ToAgent::Pause(pause))?;
             if !pause {
                 self.send(ToAgent::Refresh)?;
@@ -1643,9 +1655,9 @@ impl Remote {
     /// Does what a shortcut is for.
     pub(super) fn shortcut(&mut self, a: crate::gui::shortcuts::Action) -> Result<(), String> {
         use crate::gui::shortcuts::Action;
-        let screens: Vec<usize> = self.monitors.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).collect();
+        let screens: Vec<usize> = self.screens.list.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).collect();
         let step = |on: bool| {
-            let at = screens.iter().position(|&i| i == self.monitor)?;
+            let at = screens.iter().position(|&i| i == self.screens.current)?;
             let n = screens.len();
             screens.get(if on { (at + 1) % n } else { (at + n - 1) % n }).copied()
         };
@@ -1655,7 +1667,7 @@ impl Remote {
             Action::CtrlAltDel => return self.send(ToAgent::SecureAttention),
             Action::FullScreen => self.full_toggle = true,
             Action::NextScreen | Action::PrevScreen => match step(a == Action::NextScreen) {
-                Some(i) if i != self.monitor => return self.show_monitor(i),
+                Some(i) if i != self.screens.current => return self.show_monitor(i),
                 _ => self.notify(t!("That computer shows one screen")),
             },
             Action::Screenshot => return self.send(ToAgent::Snapshot),
@@ -1669,7 +1681,7 @@ impl Remote {
                 self.view_only = !self.view_only;
                 self.notify(if self.view_only { t!("View only: keys and clicks stay here") } else { t!("Keys and clicks reach that computer again") });
             }
-            Action::Pause => return self.set_paused(!self.paused),
+            Action::Pause => return self.set_paused(!self.pause.on),
             Action::Repaint => return self.menu('r'),
             Action::GameMouse if self.mirror || self.web => {}
             Action::GameMouse => {
@@ -1723,7 +1735,7 @@ impl Remote {
 
     /// The picture paused (to save traffic) or going again.
     pub(super) fn set_paused(&mut self, on: bool) -> Result<(), String> {
-        (self.paused, self.user_paused) = (on, on);
+        (self.pause.on, self.pause.by_user) = (on, on);
         self.send(ToAgent::Pause(on))
     }
 
@@ -1745,17 +1757,17 @@ impl Remote {
 
     /// The host's monitors (its cameras apart), and the one shown here.
     pub(super) fn monitors(&self) -> (usize, usize) {
-        (self.monitors.iter().filter(|m| !m.camera()).count(), self.monitor)
+        (self.screens.list.iter().filter(|m| !m.camera()).count(), self.screens.current)
     }
 
     /// Where the host's screens (its cameras apart) lie beside each other, where it says.
     pub(super) fn screen_places(&self) -> Vec<Option<(i32, i32)>> {
-        self.monitors.iter().filter(|m| !m.camera()).map(|m| m.at).collect()
+        self.screens.list.iter().filter(|m| !m.camera()).map(|m| m.at).collect()
     }
 
     /// The host's screens' sizes (its cameras apart).
     pub(super) fn screen_sizes(&self) -> Vec<(u16, u16)> {
-        self.monitors.iter().filter(|m| !m.camera()).map(|m| (m.w, m.h)).collect()
+        self.screens.list.iter().filter(|m| !m.camera()).map(|m| (m.w, m.h)).collect()
     }
 
     /// What the user chose here, for another connection to the host that shows its monitor `m`.
@@ -1785,8 +1797,8 @@ impl Remote {
             chat: self.chat.open.is_some(),
             chat_w: self.chat.width,
             term_h: self.term_h,
-            monitor: self.chosen_monitor,
-            paused: self.user_paused,
+            monitor: self.screens.chosen,
+            paused: self.pause.by_user,
             games: self.games.on,
         }
     }
@@ -1815,7 +1827,7 @@ impl Remote {
         }
         self.open_panels(false, p.chat);
         if let Some(m) = p.monitor {
-            self.chosen_monitor = Some(m);
+            self.screens.chosen = Some(m);
             self.send(ToAgent::SelectMonitor(m))?;
         }
         if p.sound {
@@ -1827,9 +1839,9 @@ impl Remote {
                 Err(e) => self.notify(&t!("Sound: {}", crate::lang::tr_msg(&e))),
             }
         }
-        self.user_paused = p.paused;
-        if p.paused && self.mode() == super::workspace::PaneMode::Screen && !self.paused {
-            self.paused = true;
+        self.pause.by_user = p.paused;
+        if p.paused && self.mode() == super::workspace::PaneMode::Screen && !self.pause.on {
+            self.pause.on = true;
             self.send(ToAgent::Pause(true))?;
         }
         Ok(())

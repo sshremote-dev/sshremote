@@ -5,12 +5,12 @@ use super::*;
 impl Remote {
     /// Chooses what the remote host shares, as in a video call: a screen, a window or a program.
     pub(in crate::gui) fn share_picker(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let Some((list, tab)) = self.picker.as_mut() else { return Ok(()) };
+        let Some((list, tab)) = self.picking.chooser.as_mut() else { return Ok(()) };
         let mut pick: Option<ToAgent> = None;
         let mut close = false;
         let mut click_pick = false;
-        let monitors = self.monitors.clone();
-        let current = self.monitor;
+        let monitors = self.screens.list.clone();
+        let current = self.screens.current;
         let (modal, fit) = crate::gui::modal(ctx, "sshremote-share-picker", Vec2::new(560.0, 440.0));
         let modal = modal.show(ctx, |ui| {
             ui.set_width(fit.x);
@@ -85,7 +85,7 @@ impl Remote {
                             .collect()
                     };
                     for (i, (name, sub)) in screens.iter().enumerate() {
-                        let on = self.sharing.0 == 0 && i == current;
+                        let on = self.picking.sharing.0 == 0 && i == current;
                         if row(ui, ic::MONITOR, t!("Screen {}  {}", i + 1, name).trim(), sub, on) {
                             pick = Some(if i == current || monitors.len() < 2 {
                                 ToAgent::Share(Share::Screen)
@@ -133,10 +133,10 @@ impl Remote {
             close = true;
         }
         if click_pick {
-            self.click_pick = true;
-            self.pick_pressed = false;
+            self.picking.by_click = true;
+            self.picking.pressed = false;
             close = true;
-            if self.sharing.0 != 0 {
+            if self.picking.sharing.0 != 0 {
                 // The whole screen first, so every window can be seen and clicked.
                 self.send(ToAgent::Share(Share::Screen))?;
             }
@@ -146,12 +146,12 @@ impl Remote {
             let installing = m == ToAgent::InstallHelper;
             self.send(m)?;
             close = !installing;
-            if installing && let Some(p) = self.picker.as_mut() {
+            if installing && let Some(p) = self.picking.chooser.as_mut() {
                 p.0 = None;
             }
         }
         if close {
-            self.picker = None;
+            self.picking.chooser = None;
         }
         Ok(())
     }
@@ -191,15 +191,15 @@ impl Remote {
             self.view_only = false;
         }
         if screen {
-        if self.sharing.0 != 0 {
-            let name: String = crate::lang::tr_msg(&self.sharing.1).chars().take(18).collect();
+        if self.picking.sharing.0 != 0 {
+            let name: String = crate::lang::tr_msg(&self.picking.sharing.1).chars().take(18).collect();
             let chip = egui::Button::new(RichText::new(format!("{}  {name}  {}", ic::APP_WINDOW, ic::X)).small())
                 .fill(super::selected_fill())
                 .stroke(egui::Stroke::new(1.0, super::selected_stroke()))
                 .corner_radius(CornerRadius::same(crate::gui::theme::R_MD));
             if ui
                 .add(chip)
-                .on_hover_text(t!("Sharing {}. Click to share the whole screen again.", crate::lang::tr_msg(&self.sharing.1)))
+                .on_hover_text(t!("Sharing {}. Click to share the whole screen again.", crate::lang::tr_msg(&self.picking.sharing.1)))
                 .clicked()
             {
                 *action = Some(Box::new(|r, _| r.send(ToAgent::Share(Share::Screen))));
@@ -275,7 +275,7 @@ impl Remote {
                 });
             }
             // The screen's own resolution (its display mode), not the picture's size.
-            let (list, current, own) = &self.modes;
+            let (list, current, own) = &self.screens.modes;
             if !list.is_empty() {
                 ui.separator();
                 ui.label(RichText::new(t!("Resolution of its screen")).strong())
@@ -296,7 +296,7 @@ impl Remote {
             } else if !matches!(self.sess.backend.as_str(), "camera" | "browser") {
                 // Where it would be, and why it is not: looked for here.
                 ui.separator();
-                let why = if self.modes_heard {
+                let why = if self.screens.modes_heard {
                     t!("Resolution of its screen: it cannot be set there")
                 } else {
                     t!("Resolution of its screen: SSH Remote there is too old for it (0.21 or later sets it)")
@@ -369,18 +369,18 @@ impl Remote {
         });
         // Its screen's own resolution is set here too, when it can be: said, as it is easy to miss.
         let (describe, fit) = (crate::lang::tr_msg(&self.ctl.describe()).into_owned(), crate::lang::tr_msg(&self.fit.label()).into_owned());
-        let tip = match &self.modes {
+        let tip = match &self.screens.modes {
             (list, (w, h), _) if !list.is_empty() => t!("Display: {}; its screen {} \u{d7} {}, its resolution can be set here; view {}", describe, w, h, fit),
             _ => t!("Display: {}; view {}", describe, fit),
         };
         display.on_hover_text(tip);
 
         // A few screens: one button each, the one shown lit, as RustDesk has them.
-        let screens: Vec<usize> = self.monitors.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).collect();
+        let screens: Vec<usize> = self.screens.list.iter().enumerate().filter(|(_, m)| !m.camera()).map(|(i, _)| i).collect();
         if (2..=4).contains(&screens.len()) {
             for (n, &i) in screens.iter().enumerate() {
-                let m = &self.monitors[i];
-                let on = i == self.monitor && self.sharing.0 == 0;
+                let m = &self.screens.list[i];
+                let on = i == self.screens.current && self.picking.sharing.0 == 0;
                 let digit = format!("{}", n + 1);
                 let b = crate::gui::tool_button(&digit, on).min_size(Vec2::new(24.0, 30.0));
                 let tip = if m.primary {
@@ -395,10 +395,10 @@ impl Remote {
         }
         // The host's screens, when it has several: which one shows here, or all, a window each;
         // and screens added to it for the session, where it can have them.
-        if self.monitors.len() > 1 || self.adds_screens || self.screens_need_helper {
+        if self.screens.list.len() > 1 || self.screens.adds || self.screens.need_helper {
             let screens = icon_menu(ui, ic::SQUARES_FOUR, |ui| {
                 ui.label(RichText::new(t!("Its screens")).strong());
-                for (i, m) in self.monitors.iter().enumerate() {
+                for (i, m) in self.screens.list.iter().enumerate() {
                     let size = match (m.primary, m.added) {
                         (false, false) => format!("{}x{}", m.w, m.h),
                         (true, false) => t!("{}x{}, primary", m.w, m.h),
@@ -407,12 +407,12 @@ impl Remote {
                     };
                     // A camera: to look at, shown by its name alone.
                     let text = if m.camera() { format!("{}  {}", ic::CAMERA, m.name) } else { format!("{}  {} ({size})", i + 1, m.name) };
-                    if ui.selectable_label(i == self.monitor, text).clicked() {
+                    if ui.selectable_label(i == self.screens.current, text).clicked() {
                         *action = Some(Box::new(move |r, _| r.show_monitor(i)));
                         ui.close();
                     }
                 }
-                let screens = self.monitors.iter().filter(|m| !m.camera()).count();
+                let screens = self.screens.list.iter().filter(|m| !m.camera()).count();
                 if screens > 1 {
                 ui.separator();
                 let locals = crate::sys::monitors().len();
@@ -423,7 +423,7 @@ impl Remote {
                 };
                 if ui.button(format!("{}  {}", ic::APP_WINDOW, t!("All its screens, a window each"))).on_hover_text(tip).clicked() {
                     *action = Some(Box::new(|r, _| {
-                        r.spread_asked = true;
+                        r.screens.spread_asked = true;
                         Ok(())
                     }));
                     ui.close();
@@ -431,19 +431,19 @@ impl Remote {
                 let tip = t!("Each of the host's screens beside the others in this tab, as they lie on the host, sized to fit; full screen keeps them together");
                 if ui.button(format!("{}  {}", ic::SPLIT_SIDE, t!("All its screens here, side by side"))).on_hover_text(tip).clicked() {
                     *action = Some(Box::new(|r, _| {
-                        r.beside_asked = true;
+                        r.screens.beside_asked = true;
                         Ok(())
                     }));
                     ui.close();
                 }
                 }
-                if self.screens_need_helper {
+                if self.screens.need_helper {
                     ui.separator();
                     ui.add_enabled(false, egui::Button::new(format!("{}  {}", ic::PLUS, t!("Add a screen")))).on_disabled_hover_text(
                         t!("That computer adds screens with a virtual display driver that comes with the helper: install the helper there (remote access started with the computer), then connect again"),
                     );
                 }
-                if self.adds_screens {
+                if self.screens.adds {
                     ui.separator();
                     // This computer's monitor first: the screen added fills it in full screen.
                     let mine = crate::sys::monitors().iter().find(|m| m.primary).map(|m| (m.w.clamp(640, 7680) as u16, m.h.clamp(480, 4320) as u16));
@@ -465,7 +465,7 @@ impl Remote {
                     })
                     .response
                     .on_hover_text(tip);
-                    for (i, m) in self.monitors.iter().enumerate().filter(|(_, m)| m.added) {
+                    for (i, m) in self.screens.list.iter().enumerate().filter(|(_, m)| m.added) {
                         if ui.button(format!("{}  {}", ic::X, t!("Take away screen {} ({}x{})", i + 1, m.w, m.h))).on_hover_text(t!("Unplugs the screen added: its windows go to the others")).clicked() {
                             let name = m.name.clone();
                             *action = Some(Box::new(move |r, _| r.send(ToAgent::RemoveScreen(name))));
@@ -474,7 +474,7 @@ impl Remote {
                     }
                 }
             });
-            screens.on_hover_text(t!("Its screens: {} of {} shows here; Ctrl+Alt+Shift+1, 2, ... picks one", self.monitor + 1, self.monitors.len()));
+            screens.on_hover_text(t!("Its screens: {} of {} shows here; Ctrl+Alt+Shift+1, 2, ... picks one", self.screens.current + 1, self.screens.list.len()));
         }
 
         // By ID: through the relay, or straight once a path through the routers was found.
@@ -494,11 +494,11 @@ impl Remote {
             let tip = t!("The person at that computer lets you use: {}", crate::grant::shown(self.allowed));
             ui.label(egui::RichText::new(ic::SHIELD).size(17.0).color(crate::gui::warn())).on_hover_text(tip);
         }
-        if icon(ui, ic::APP_WINDOW, t!("Share: the entire screen, one window or one application"), self.sharing.0 != 0)
+        if icon(ui, ic::APP_WINDOW, t!("Share: the entire screen, one window or one application"), self.picking.sharing.0 != 0)
             .clicked()
         {
             *action = Some(Box::new(|r, _| {
-                r.picker = Some((None, if r.sharing.0 == 0 { 0 } else { 1 }));
+                r.picking.chooser = Some((None, if r.picking.sharing.0 == 0 { 0 } else { 1 }));
                 r.send(ToAgent::ListWindows)
             }));
         }
@@ -698,7 +698,7 @@ impl Remote {
         let chat_glyph = if self.chat.unread > 0 { format!("{} {}", ic::CHAT, self.chat.unread) } else { ic::CHAT.into() };
         let chat_tip = t!("Chat with the person at the SSH host's screen");
         let shot_tip = t!("Screenshot: save the SSH host's screen as a PNG in Pictures");
-        let (pause_glyph, pause_tip) = if self.paused {
+        let (pause_glyph, pause_tip) = if self.pause.on {
             (ic::PLAY, t!("Resume the picture"))
         } else {
             (ic::PAUSE, t!("Pause the picture to save traffic; fetch single frames when needed"))
@@ -727,9 +727,9 @@ impl Remote {
         // Paused: the play button shows as on, so the frozen state is plain to see.
         let (mut pause, mut frame, mut helper) = (false, false, false);
         if screen {
-            let b = tool_button(pause_glyph, self.paused);
+            let b = tool_button(pause_glyph, self.pause.on);
             pause = ui.add(b).on_hover_text(pause_tip).clicked();
-            frame = self.paused && icon(ui, ic::ARROW_CLOCKWISE, t!("Fetch one frame"), false).clicked();
+            frame = self.pause.on && icon(ui, ic::ARROW_CLOCKWISE, t!("Fetch one frame"), false).clicked();
         }
 
         // A voice call with the person at that computer: started, called off while it rings, hung up.
@@ -792,7 +792,7 @@ impl Remote {
         if helper {
             // The answer shows in the window chooser, opened on its windows' page.
             *action = Some(Box::new(|r, _| {
-                r.picker = Some((None, 1));
+                r.picking.chooser = Some((None, 1));
                 r.send(ToAgent::InstallHelper)
             }));
         }
@@ -806,7 +806,7 @@ impl Remote {
             *action = Some(Box::new(|r, _| r.send(ToAgent::Snapshot)));
         }
         if pause {
-            let on = !self.paused;
+            let on = !self.pause.on;
             *action = Some(Box::new(move |r, _| r.set_paused(on)));
         }
         if frame {
