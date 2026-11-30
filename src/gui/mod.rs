@@ -380,12 +380,8 @@ pub struct App {
     start_panels: (bool, bool),
     /// `sshremote terminal`: the program ends with its last pane, as a terminal does.
     quit_when_empty: bool,
-    /// The open window's close button was clicked; whether closing was asked about, and agreed.
-    close_clicked: bool,
-    quit_asked: bool,
-    quitting: bool,
-    /// Quitting once the other windows have closed (their programs asked first).
-    quit_waits: bool,
+    /// The program closing: asked, agreed, and waiting for its other windows.
+    closing: Closing,
     /// Logic passes since the last frame, and when that was: two in a row and a while since, the
     /// window gets no frames (wholly under a program held full screen over it, under Wayland).
     unseen: u8,
@@ -418,6 +414,15 @@ pub struct App {
     /// Whether the sshremote service is installed here, looked up when the tools menu opens.
     #[cfg_attr(not(windows), allow(dead_code))]
     service: Option<bool>,
+}
+
+/// The open window's close button was clicked; whether closing was asked about, and agreed; and
+/// quitting once the other windows have closed (their programs asked first).
+struct Closing {
+    clicked: bool,
+    asked: bool,
+    agreed: bool,
+    waits: bool,
 }
 
 impl Form {
@@ -851,10 +856,7 @@ impl App {
             windows: Vec::new(),
             windows_made: 0,
             quit_when_empty: false,
-            close_clicked: false,
-            quit_asked: false,
-            quitting: false,
-            quit_waits: false,
+            closing: Closing { clicked: false, asked: false, agreed: false, waits: false },
             unseen: 0,
             drawn: std::time::Instant::now(),
             pending_ports: Default::default(),
@@ -1099,7 +1101,7 @@ impl eframe::App for App {
         let window_grab = self.other_windows(&ctx, window_keys, &mut reached);
         self.end_groups();
         // The main window closing (told yes) ends the app: other windows' programs are asked first.
-        if closing && !self.quit_waits && !self.quitting && !self.ask_programs() {
+        if closing && !self.closing.waits && !self.closing.agreed && !self.ask_programs() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         self.follow_quit(&ctx);
@@ -1208,11 +1210,11 @@ impl App {
     /// Closing the open window ends the other windows and anyone connected by this computer's ID:
     /// that is asked first. With neither, it just closes.
     fn ask_before_quitting(&mut self, ctx: &egui::Context) {
-        let requested = ctx.input(|i| i.viewport().close_requested()) || std::mem::take(&mut self.close_clicked);
+        let requested = ctx.input(|i| i.viewport().close_requested()) || std::mem::take(&mut self.closing.clicked);
         // Closed while remote access by ID or tunnels are kept up here: the window goes to the
         // notification area, and they go on (Quit in its menu ends them).
         #[cfg(windows)]
-        if requested && !self.quitting && !tray::QUIT.load(std::sync::atomic::Ordering::Relaxed) && self.keeps_going() && !tray::alone_runs()
+        if requested && !self.closing.agreed && !tray::QUIT.load(std::sync::atomic::Ordering::Relaxed) && self.keeps_going() && !tray::alone_runs()
             && let Some(main) = tray::front_window()
         {
             if self.tray.is_none() {
@@ -1227,7 +1229,7 @@ impl App {
                 return;
             }
         }
-        if requested && !self.quitting {
+        if requested && !self.closing.agreed {
             let others = self.windows.len();
             #[cfg(feature = "remote")]
             let viewers = crate::access::viewers_here();
@@ -1235,14 +1237,14 @@ impl App {
             let viewers = 0;
             if others + viewers > 0 {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.quit_asked = true;
+                self.closing.asked = true;
             } else {
                 self.quit_session();
-                self.quitting = true;
+                self.closing.agreed = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
-        if !self.quit_asked {
+        if !self.closing.asked {
             return;
         }
         let others = self.windows.len();
@@ -1264,11 +1266,11 @@ impl App {
             });
         }
         if let Some(yes) = workspace::ask(ctx, t!("Close SSH Remote?"), &body.join(" "), t!("Close")) {
-            self.quit_asked = false;
+            self.closing.asked = false;
             if yes {
                 self.quit_session();
                 if self.ask_programs() {
-                    self.quitting = true;
+                    self.closing.agreed = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -1284,25 +1286,25 @@ impl App {
         for (_, w, _) in &mut self.windows {
             w.close_asked = true;
         }
-        self.quit_waits = true;
+        self.closing.waits = true;
         false
     }
 
     /// Quitting once the other windows have closed; when one stays (its program did not close),
     /// the app does too.
     fn follow_quit(&mut self, ctx: &egui::Context) {
-        if !self.quit_waits {
+        if !self.closing.waits {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if self.windows.is_empty() {
-            self.quit_waits = false;
-            self.quitting = true;
+            self.closing.waits = false;
+            self.closing.agreed = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if !self.windows.iter().any(|(_, w, _)| w.close_asked || w.closing()) {
-            self.quit_waits = false;
+            self.closing.waits = false;
             if let Screen::Work(w) = &mut self.screen {
                 w.closing_window = false;
             }
@@ -1700,15 +1702,15 @@ mod tests {
             ..Default::default()
         };
         let mut alone = App::new(Form::from(&opt), None, "", None);
-        alone.close_clicked = true;
+        alone.closing.clicked = true;
         ctx.run_test(input(), |ui| alone.ask_before_quitting(ui.ctx()));
-        assert!(alone.quitting && !alone.quit_asked, "nothing else open: it closes");
+        assert!(alone.closing.agreed && !alone.closing.asked, "nothing else open: it closes");
         let mut app = App::new(Form::from(&opt), None, "", None);
         let w = workspace::Workspace::new(app.options());
         app.windows.push((egui::ViewportId::from_hash_of("other"), Box::new(w), Pos2::ZERO));
-        app.close_clicked = true;
+        app.closing.clicked = true;
         ctx.run_test(input(), |ui| app.ask_before_quitting(ui.ctx()));
-        assert!(app.quit_asked && !app.quitting, "another window open: asked first");
+        assert!(app.closing.asked && !app.closing.agreed, "another window open: asked first");
         app.windows.clear();
     }
 

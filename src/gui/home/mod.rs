@@ -44,7 +44,7 @@ impl App {
         });
         if bar.close {
             // Asked first when other windows or people connected by ID would go with it.
-            self.close_clicked = true;
+            self.closing.clicked = true;
         }
         if open_settings {
             self.settings = Some(super::settings::Settings::new());
@@ -137,7 +137,7 @@ impl App {
         if restart && let Some(exe) = u.done.clone() {
             let _ = RESTART.set(exe);
             self.quit_session();
-            self.quitting = true;
+            self.closing.agreed = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
