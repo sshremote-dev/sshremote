@@ -25,15 +25,19 @@ impl Carry {
 
 pub(super) type Deferred = Box<dyn FnOnce(&mut Remote, &egui::Context) -> Result<(), String>>;
 
+pub(super) struct Screens {
+    pub(super) spread_asked: bool,
+    pub(super) beside_asked: bool,
+    pub(super) heard: bool,
+}
+
 pub(super) struct Remote {
     pub(super) active: bool,
     pub(super) full_toggle: bool,
     pub(super) filling: bool,
     pub(super) grab_wanted: bool,
     pub(super) pane_closed: bool,
-    pub(super) spread_asked: bool,
-    pub(super) beside_asked: bool,
-    pub(super) screens_heard: bool,
+    pub(super) screens: Screens,
     never: Session,
 }
 
