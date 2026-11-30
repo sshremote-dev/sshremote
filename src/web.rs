@@ -1166,7 +1166,7 @@ fn serve_page(
     // Told how opening the computer went as soon as that is known.
     opened: &dyn Fn(&Opened),
 ) -> Result<Opened, String> {
-    use crate::proto::{ToAgent, ToClient};
+    use crate::proto::ToAgent;
     use crate::session::Ev;
     let io = |e: std::io::Error| e.to_string();
     let _ = send_json(&w, serde_json::json!({ "status": crate::lang::fill(n!("Connecting to {}\u{2026}"), &[&open.name]) }));
@@ -1253,30 +1253,10 @@ fn serve_page(
             }
         }
     });
-    let mut fb = crate::session::Framebuffer::default();
-    // The screen shows in the browser, and the user did not pause its picture.
-    let (mut shown, mut paused) = (false, false);
-    // What changed of the picture since the browser was last sent it, and the moves the agent
-    // made before any of that (sent as moves, not as pictures of what moved).
-    let (mut damage, mut moves): (Vec<Area>, Vec<crate::scroll::Move>) = (Vec::new(), Vec::new());
-    // Updates sent and not drawn yet: their numbers, and when they went. At most two wait, so a
-    // slow browser gets fewer, larger updates rather than a queue of stale ones.
-    let mut drawing: Vec<(u32, Instant)> = Vec::new();
-    let mut seq = 0u32;
-    // How long the browser takes to draw, which auto counts as part of the round trip.
-    let mut draw_ms = 0.0f64;
-    let mut sent_bytes = (0u64, Instant::now());
+    let mut page = Page::new();
     let mut view = view;
     // Asks waiting for the agent to be reached.
     let mut waiting: Vec<ToAgent> = Vec::new();
-    // Downloads under way: bytes passed on to the browser and bytes acknowledged to the agent.
-    // Each download's bytes passed on, acknowledged and announced; screenshots asked and not come.
-    let mut downloads: HashMap<u32, (u64, u64, u64)> = HashMap::new();
-    let mut snaps_asked = 0u32;
-    // Uploads under way: declared size and bytes passed on.
-    let mut uploads: HashMap<u32, (u64, u64)> = HashMap::new();
-    // A picture copied in the browser, as its parts come; None once it is larger than the host takes.
-    let mut clip_image: Option<Vec<u8>> = Some(Vec::new());
     let end = 'run: loop {
         // The agent's messages, or a short wait when there is no agent to hear from.
         let mut msgs = Vec::new();
@@ -1306,7 +1286,7 @@ fn serve_page(
                 Ok(Ok((mut sess, rx))) => {
                     // Reached: what was asked meanwhile goes now.
                     let _ = send_json(&w, serde_json::json!({ "agent": { "screen": [sess.desk.0, sess.desk.1], "backend": sess.backend } }));
-                    if shown && !paused {
+                    if page.shown && !page.paused {
                         let _ = sess.send(ToAgent::Pause(false));
                     }
                     for m in waiting.drain(..) {
@@ -1343,177 +1323,8 @@ fn serve_page(
                 _ => continue,
             };
             let Agent::Up(sess, _) = &mut agent else { break };
-            match m {
-                ToClient::Frame(f) => {
-                    // The picture is kept here whole: of a size a browser shows (a host could send
-                    // ones as large as a viewer of its own takes, many sessions at once).
-                    if f.w as usize * f.h as usize > GATEWAY_PIXELS {
-                        break 'run n!("The computer's picture is larger than this gateway shows.").to_string();
-                    }
-                    let resized = fb.apply(&f).map_err(io)?;
-                    sess.send(ToAgent::Ack(f.id)).map_err(io)?;
-                    if std::mem::take(&mut fb.need_key) {
-                        sess.send(ToAgent::Refresh).map_err(io)?;
-                    }
-                    ctl.frame_done(f.covered() * 2 >= fb.w * fb.h);
-                    if resized {
-                        (damage, moves) = (vec![(0, 0, fb.w, fb.h)], Vec::new());
-                    } else {
-                        // A move goes as a move while nothing waits; after other changes, as the
-                        // picture of where it landed.
-                        // The page moves areas up and down only: one moved sideways goes as a picture.
-                        if damage.is_empty() && f.moves.iter().all(|m| m.dx == 0) {
-                            moves.extend(f.moves.iter().copied());
-                        } else {
-                            damage.extend(f.moves.iter().map(|m| (m.x, m.y, m.w, m.h)));
-                        }
-                        damage.extend(f.tiles.iter().chain(f.video.iter()).map(|t| (t.x as usize, t.y as usize, t.w as usize, t.h as usize)));
-                    }
-                }
-                ToClient::Pong(t) => ctl.pong(t),
-                // Another monitor, or its resolution changed: the pointer's place scales with it.
-                ToClient::Hello { w: dw, h: dh, backend } => {
-                    sess.hello(dw, dh, backend.clone());
-                    let _ = send_json(&w, serde_json::json!({ "screen": [dw, dh], "backend": backend }));
-                }
-                ToClient::Error(e) => break 'run plain(&e),
-                ToClient::TermOutput { id, data } if id == shell && pty.is_none() => {
-                    if send(&w, 0x2, &[&[1u8][..], &data].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                ToClient::TermExit { id, text } if id == shell && pty.is_none() => {
-                    let _ = send_json(&w, serde_json::json!({ "exit": text }));
-                }
-                ToClient::DirList { path, entries, error } => {
-                    let list: Vec<_> = entries
-                        .iter()
-                        .map(|e| serde_json::json!({ "name": e.name, "dir": e.dir, "size": e.size, "mtime": e.mtime }))
-                        .collect();
-                    let _ = send_json(&w, serde_json::json!({ "dir": { "path": path, "entries": list, "error": error } }));
-                }
-                ToClient::OpDone { ok, text } => {
-                    let _ = send_json(&w, serde_json::json!({ "opDone": { "ok": ok, "text": text } }));
-                }
-                ToClient::FetchStart { id, size, tag, name } => {
-                    if size > MAX_TRANSFER {
-                        sess.send(ToAgent::FetchCancel { id, tag: 0 }).map_err(io)?;
-                        let text = "Larger than 2 GB: too large for a browser download.";
-                        let _ = send_json(&w, serde_json::json!({ "fetched": { "id": id, "ok": false, "name": name, "text": text, "tag": tag } }));
-                    } else {
-                        downloads.insert(id, (0, 0, size));
-                        let _ = send_json(&w, serde_json::json!({ "fetch": { "id": id, "size": size, "name": name, "tag": tag } }));
-                    }
-                }
-                ToClient::FetchData { id, data } => {
-                    let Some(d) = downloads.get_mut(&id) else { continue };
-                    // No more than it said it has: the browser keeps it all in memory.
-                    if d.0 + data.len() as u64 > d.2 {
-                        downloads.remove(&id);
-                        sess.send(ToAgent::FetchCancel { id, tag: 0 }).map_err(io)?;
-                        let _ = send_json(&w, serde_json::json!({ "fetched": { "id": id, "ok": false, "text": n!("more data than the file's size") } }));
-                        continue;
-                    }
-                    // Passed on before acknowledged: the browser's pace limits the agent's.
-                    if send(&w, 0x2, &[&[3u8][..], &id.to_le_bytes(), &data].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                    d.0 += data.len() as u64;
-                    if d.0 - d.1 >= crate::files::REPORT {
-                        d.1 = d.0;
-                        sess.send(ToAgent::FetchAck { id, received: d.0 }).map_err(io)?;
-                    }
-                }
-                ToClient::FetchEnd { id, ok, text } => {
-                    downloads.remove(&id);
-                    let _ = send_json(&w, serde_json::json!({ "fetched": { "id": id, "ok": ok, "text": text } }));
-                }
-                ToClient::FetchDone { tag } => {
-                    let _ = send_json(&w, serde_json::json!({ "fetchDone": tag }));
-                }
-                ToClient::FileProgress { id, received } => {
-                    let _ = send_json(&w, serde_json::json!({ "progress": [id, received] }));
-                }
-                ToClient::FileDone { id, ok, text } => {
-                    uploads.remove(&id);
-                    let _ = send_json(&w, serde_json::json!({ "uploaded": { "id": id, "ok": ok, "text": text } }));
-                }
-                ToClient::Clipboard(t) => {
-                    let _ = send_json(&w, serde_json::json!({ "clipboard": t }));
-                }
-                ToClient::Monitors { list, current } => {
-                    let list: Vec<_> = list.iter().map(|m| serde_json::json!({ "name": m.name, "w": m.w, "h": m.h, "primary": m.primary })).collect();
-                    let _ = send_json(&w, serde_json::json!({ "monitors": { "list": list, "current": current } }));
-                }
-                ToClient::Modes { list, current, own } => {
-                    let pair = |(a, b): (u16, u16)| [a, b];
-                    let list: Vec<_> = list.iter().map(|m| pair(*m)).collect();
-                    let _ = send_json(&w, serde_json::json!({ "modes": { "list": list, "current": pair(current), "own": pair(own) } }));
-                }
-                ToClient::Notice(t) => {
-                    let _ = send_json(&w, serde_json::json!({ "notice": t }));
-                }
-                // What the person at that computer lets this viewer use.
-                ToClient::Allowed(bits) => {
-                    let all = bits & crate::grant::ALL == crate::grant::ALL;
-                    let _ = send_json(&w, serde_json::json!({ "allowed": { "all": all, "words": crate::grant::words(bits) } }));
-                }
-                ToClient::HostState { can, on } => {
-                    let _ = send_json(&w, serde_json::json!({ "host": { "can": can, "on": on } }));
-                }
-                ToClient::Chat(t) => {
-                    let _ = send_json(&w, serde_json::json!({ "chat": t }));
-                }
-                ToClient::WindowList { list, error } => {
-                    let list: Vec<_> = list.iter().map(|w| serde_json::json!({ "id": w.id.to_string(), "title": w.title, "app": w.app, "w": w.w, "h": w.h })).collect();
-                    let _ = send_json(&w, serde_json::json!({ "windows": { "list": list, "error": error } }));
-                }
-                ToClient::Sharing { kind, text } => {
-                    let _ = send_json(&w, serde_json::json!({ "sharing": { "kind": kind, "text": text } }));
-                }
-                ToClient::Audio(packet) => {
-                    if send(&w, 0x2, &[&[6u8][..], &packet].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                ToClient::Voice(packet) => {
-                    if send(&w, 0x2, &[&[7u8][..], &packet].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                ToClient::CallState(state) => {
-                    let _ = send_json(&w, serde_json::json!({ "call": state }));
-                }
-                // Only one the page asked for: the page saves it as a file at once.
-                ToClient::Snapshot(_) if snaps_asked == 0 => {}
-                ToClient::Snapshot(png) => {
-                    snaps_asked -= 1;
-                    if send(&w, 0x2, &[&[5u8][..], &png].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                ToClient::ClipImage(png) => {
-                    if send(&w, 0x2, &[&[8u8][..], &png].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                // The pointer's picture as a PNG with the pixel that points, for the page to use
-                // as its own pointer over the screen.
-                ToClient::PointerShape { w: pw, h: ph, hot_x, hot_y, rgba } => {
-                    let mut png = Vec::new();
-                    let ok = image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut png), &rgba, pw as u32, ph as u32, image::ExtendedColorType::Rgba8).is_ok();
-                    let head = [9u8, hot_x as u8, (hot_x >> 8) as u8, hot_y as u8, (hot_y >> 8) as u8];
-                    if ok && send(&w, 0x2, &[&head[..], &png].concat()).is_err() {
-                        break 'run String::new();
-                    }
-                }
-                // Where the host has it, in the picture's pixels.
-                ToClient::PointerAt(at) => {
-                    let (dw, dh) = (sess.desk.0.max(1) as f64, sess.desk.1.max(1) as f64);
-                    let at = at.map(|(x, y)| [(x as f64 * fb.w as f64 / dw) as i32, (y as f64 * fb.h as f64 / dh) as i32]);
-                    let _ = send_json(&w, serde_json::json!({ "hostPointer": at }));
-                }
-                _ => {}
+            if let Some(end) = page.heard(&w, sess, &mut ctl, m, pty.is_none().then_some(shell))? {
+                break 'run end;
             }
         }
         // The shell here: its output, and its end.
@@ -1567,7 +1378,7 @@ fn serve_page(
                     | ToAgent::Scroll { .. }
                     | ToAgent::HScroll { .. }
                     | ToAgent::KeyState { .. },
-                ) if !shown => None,
+                ) if !page.shown => None,
                 Ask::Agent(a) => Some(a),
                 Ask::View(vw, vh) => {
                     view = (vw, vh);
@@ -1584,13 +1395,13 @@ fn serve_page(
                     Some(ToAgent::Settings(settings(&ctl, view)))
                 }
                 Ask::Pause(on) => {
-                    paused = on;
-                    Some(ToAgent::Pause(on || !shown))
+                    page.paused = on;
+                    Some(ToAgent::Pause(on || !page.shown))
                 }
                 Ask::Drawn(n) => {
-                    if let Some(i) = drawing.iter().position(|d| d.0 == n) {
-                        let ms = drawing.remove(i).1.elapsed().as_secs_f64() * 1000.0;
-                        draw_ms = draw_ms * 0.7 + ms * 0.3;
+                    if let Some(i) = page.drawing.iter().position(|d| d.0 == n) {
+                        let ms = page.drawing.remove(i).1.elapsed().as_secs_f64() * 1000.0;
+                        page.draw_ms = page.draw_ms * 0.7 + ms * 0.3;
                     }
                     None
                 }
@@ -1608,49 +1419,49 @@ fn serve_page(
                         });
                         agent = Agent::Connecting(rx);
                     }
-                    if on == shown {
+                    if on == page.shown {
                         None
                     } else {
-                        shown = on;
+                        page.shown = on;
                         // Shown again: the whole picture, as it is now.
-                        if on && fb.w > 0 {
-                            (damage, moves) = (vec![(0, 0, fb.w, fb.h)], Vec::new());
-                            drawing.clear();
+                        if on && page.fb.w > 0 {
+                            (page.damage, page.moves) = (vec![(0, 0, page.fb.w, page.fb.h)], Vec::new());
+                            page.drawing.clear();
                         }
                         if let Agent::Up(sess, _) = &mut agent {
-                            sess.send(ToAgent::Pause(!on || paused)).map_err(io)?;
+                            sess.send(ToAgent::Pause(!on || page.paused)).map_err(io)?;
                         }
                         on.then_some(ToAgent::Refresh)
                     }
                 }
                 Ask::Upload { id, size, dir, name } => {
-                    if size > MAX_TRANSFER || uploads.len() >= 8 || uploads.contains_key(&id) {
-                        let text = if size > MAX_TRANSFER { "Larger than 2 GB: too large to send from a browser." } else { "Too many uploads at once." };
+                    if size > MAX_TRANSFER || page.uploads.len() >= 8 || page.uploads.contains_key(&id) {
+                        let text = if size > MAX_TRANSFER { "Larger than 2 GB: too large to send from a browser." } else { "Too many page.uploads at once." };
                         let _ = send_json(&w, serde_json::json!({ "uploaded": { "id": id, "ok": false, "text": text } }));
                         None
                     } else {
-                        uploads.insert(id, (size, 0));
+                        page.uploads.insert(id, (size, 0));
                         Some(ToAgent::FileStart { id, size, dir, name })
                     }
                 }
                 // Never more than the size it announced.
-                Ask::Chunk(id, data) => match uploads.get_mut(&id) {
+                Ask::Chunk(id, data) => match page.uploads.get_mut(&id) {
                     Some(u) if u.1 + data.len() as u64 <= u.0 => {
                         u.1 += data.len() as u64;
                         Some(ToAgent::FileData { id, data })
                     }
                     _ => None,
                 },
-                Ask::UploadEnd(id) if uploads.contains_key(&id) => Some(ToAgent::FileEnd { id }),
+                Ask::UploadEnd(id) if page.uploads.contains_key(&id) => Some(ToAgent::FileEnd { id }),
                 Ask::UploadEnd(_) => None,
                 Ask::ClipPart(data) => {
-                    clip_image = clip_image.take().filter(|b| b.len() + data.len() <= crate::clip::IMAGE_MAX).map(|mut b| {
+                    page.clip_image = page.clip_image.take().filter(|b| b.len() + data.len() <= crate::clip::IMAGE_MAX).map(|mut b| {
                         b.extend_from_slice(&data);
                         b
                     });
                     None
                 }
-                Ask::ClipEnd => match clip_image.replace(Vec::new()) {
+                Ask::ClipEnd => match page.clip_image.replace(Vec::new()) {
                     Some(png) if !png.is_empty() => Some(ToAgent::ClipImage(png)),
                     Some(_) => None,
                     None => {
@@ -1662,7 +1473,7 @@ fn serve_page(
             };
             let Some(m) = to_agent else { continue };
             if matches!(m, ToAgent::Snapshot) {
-                snaps_asked = (snaps_asked + 1).min(8);
+                page.snaps_asked = (page.snaps_asked + 1).min(8);
             }
             match &mut agent {
                 Agent::Up(sess, _) => sess.send(m).map_err(io)?,
@@ -1684,30 +1495,17 @@ fn serve_page(
                 }
             }
         }
-        // An answer lost on the way never stops the picture.
-        drawing.retain(|d| d.1.elapsed() < Duration::from_secs(3));
-        if shown && fb.w > 0 && drawing.len() < 2 && (!damage.is_empty() || !moves.is_empty()) {
-            let areas = merge_areas(&damage, fb.w, fb.h);
-            // Lossless at the best preset; photographs as JPEG otherwise, sharper at the crisp one.
-            let lossless = ctl.auto.is_none() && ctl.preset == crate::proto::PRESETS[crate::proto::PRESETS.len() - 1].name;
-            let q = if ctl.preset == "crisp" { 88 } else { 78 };
-            seq = seq.wrapping_add(1);
-            let update = picture_update(seq, &fb, &moves, &areas, lossless, q)?;
-            (damage, moves) = (Vec::new(), Vec::new());
-            sent_bytes.0 += update.len() as u64;
-            if send(&w, 0x2, &update).is_err() {
-                break String::new();
-            }
-            drawing.push((seq, Instant::now()));
+        if !page.draw(&w, &ctl)? {
+            break String::new();
         }
         // Once a second: what auto makes of the link (the browser's drawing counted in its round
         // trip), and the figures for the page.
-        if shown && let Agent::Up(sess, _) = &mut agent {
-            ctl.rtt = ctl.rtt.max(draw_ms);
+        if page.shown && let Agent::Up(sess, _) = &mut agent {
+            ctl.rtt = ctl.rtt.max(page.draw_ms);
             if ctl.tick(sess).map_err(io)? {
-                let secs = sent_bytes.1.elapsed().as_secs_f64().max(0.001);
-                let kbps = sent_bytes.0 as f64 / 1024.0 / secs;
-                sent_bytes = (0, Instant::now());
+                let secs = page.sent_bytes.1.elapsed().as_secs_f64().max(0.001);
+                let kbps = page.sent_bytes.0 as f64 / 1024.0 / secs;
+                page.sent_bytes = (0, Instant::now());
                 let _ = send_json(&w, serde_json::json!({ "stats": { "kbps": kbps, "fps": ctl.fps_now, "rtt": ctl.rtt }, "quality": quality_state(&ctl) }));
             }
         }
@@ -1724,6 +1522,256 @@ fn serve_page(
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
     Ok(Opened::Yes)
+}
+
+/// What a browser's page has of the computer: its picture as sent and drawn, and the files on
+/// their way.
+struct Page {
+    fb: crate::session::Framebuffer,
+    /// The screen shows in the browser, and the user did not pause its picture.
+    shown: bool,
+    paused: bool,
+    /// What changed of the picture since the browser was last sent it, and the moves the agent
+    /// made before any of that (sent as moves, not as pictures of what moved).
+    damage: Vec<Area>,
+    moves: Vec<crate::scroll::Move>,
+    /// Updates sent and not drawn yet: their numbers, and when they went. At most two wait, so a
+    /// slow browser gets fewer, larger updates rather than a queue of stale ones.
+    drawing: Vec<(u32, Instant)>,
+    seq: u32,
+    /// How long the browser takes to draw, which auto counts as part of the round trip.
+    draw_ms: f64,
+    sent_bytes: (u64, Instant),
+    /// Each download's bytes passed on to the browser, acknowledged to the agent and announced.
+    downloads: HashMap<u32, (u64, u64, u64)>,
+    /// Screenshots asked for and not come.
+    snaps_asked: u32,
+    /// Uploads under way: declared size and bytes passed on.
+    uploads: HashMap<u32, (u64, u64)>,
+    /// A picture copied in the browser, as its parts come; None once it is larger than the host takes.
+    clip_image: Option<Vec<u8>>,
+}
+
+impl Page {
+    fn new() -> Page {
+        Page {
+            fb: crate::session::Framebuffer::default(),
+            shown: false,
+            paused: false,
+            damage: Vec::new(),
+            moves: Vec::new(),
+            drawing: Vec::new(),
+            seq: 0,
+            draw_ms: 0.0,
+            sent_bytes: (0, Instant::now()),
+            downloads: HashMap::new(),
+            snaps_asked: 0,
+            uploads: HashMap::new(),
+            clip_image: Some(Vec::new()),
+        }
+    }
+
+    /// A message of the agent's, passed on to the page as it takes it. `shell`: the agent's
+    /// terminal the page shows (none while a program here is its terminal). The words the
+    /// session ends with, when it ends.
+    fn heard(&mut self, w: &Mutex<TcpStream>, sess: &mut crate::session::Session, ctl: &mut crate::session::Control, m: crate::proto::ToClient, shell: Option<u32>) -> Result<Option<String>, String> {
+        use crate::proto::{ToAgent, ToClient};
+        let io = |e: std::io::Error| e.to_string();
+        match m {
+            ToClient::Frame(f) => {
+                // The picture is kept here whole: of a size a browser shows (a host could send
+                // ones as large as a viewer of its own takes, many sessions at once).
+                if f.w as usize * f.h as usize > GATEWAY_PIXELS {
+                    return Ok(Some(n!("The computer's picture is larger than this gateway shows.").to_string()));
+                }
+                let resized = self.fb.apply(&f).map_err(io)?;
+                sess.send(ToAgent::Ack(f.id)).map_err(io)?;
+                if std::mem::take(&mut self.fb.need_key) {
+                    sess.send(ToAgent::Refresh).map_err(io)?;
+                }
+                ctl.frame_done(f.covered() * 2 >= self.fb.w * self.fb.h);
+                if resized {
+                    (self.damage, self.moves) = (vec![(0, 0, self.fb.w, self.fb.h)], Vec::new());
+                } else {
+                    // A move goes as a move while nothing waits; after other changes, as the
+                    // picture of where it landed.
+                    // The page moves areas up and down only: one moved sideways goes as a picture.
+                    if self.damage.is_empty() && f.moves.iter().all(|m| m.dx == 0) {
+                        self.moves.extend(f.moves.iter().copied());
+                    } else {
+                        self.damage.extend(f.moves.iter().map(|m| (m.x, m.y, m.w, m.h)));
+                    }
+                    self.damage.extend(f.tiles.iter().chain(f.video.iter()).map(|t| (t.x as usize, t.y as usize, t.w as usize, t.h as usize)));
+                }
+            }
+            ToClient::Pong(t) => ctl.pong(t),
+            // Another monitor, or its resolution changed: the pointer's place scales with it.
+            ToClient::Hello { w: dw, h: dh, backend } => {
+                sess.hello(dw, dh, backend.clone());
+                let _ = send_json(w, serde_json::json!({ "screen": [dw, dh], "backend": backend }));
+            }
+            ToClient::Error(e) => return Ok(Some(plain(&e))),
+            ToClient::TermOutput { id, data } if Some(id) == shell => {
+                if send(w, 0x2, &[&[1u8][..], &data].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            ToClient::TermExit { id, text } if Some(id) == shell => {
+                let _ = send_json(w, serde_json::json!({ "exit": text }));
+            }
+            ToClient::DirList { path, entries, error } => {
+                let list: Vec<_> = entries
+                    .iter()
+                    .map(|e| serde_json::json!({ "name": e.name, "dir": e.dir, "size": e.size, "mtime": e.mtime }))
+                    .collect();
+                let _ = send_json(w, serde_json::json!({ "dir": { "path": path, "entries": list, "error": error } }));
+            }
+            ToClient::OpDone { ok, text } => {
+                let _ = send_json(w, serde_json::json!({ "opDone": { "ok": ok, "text": text } }));
+            }
+            ToClient::FetchStart { id, size, tag, name } => {
+                if size > MAX_TRANSFER {
+                    sess.send(ToAgent::FetchCancel { id, tag: 0 }).map_err(io)?;
+                    let text = "Larger than 2 GB: too large for a browser download.";
+                    let _ = send_json(w, serde_json::json!({ "fetched": { "id": id, "ok": false, "name": name, "text": text, "tag": tag } }));
+                } else {
+                    self.downloads.insert(id, (0, 0, size));
+                    let _ = send_json(w, serde_json::json!({ "fetch": { "id": id, "size": size, "name": name, "tag": tag } }));
+                }
+            }
+            ToClient::FetchData { id, data } => {
+                let Some(d) = self.downloads.get_mut(&id) else { return Ok(None) };
+                // No more than it said it has: the browser keeps it all in memory.
+                if d.0 + data.len() as u64 > d.2 {
+                    self.downloads.remove(&id);
+                    sess.send(ToAgent::FetchCancel { id, tag: 0 }).map_err(io)?;
+                    let _ = send_json(w, serde_json::json!({ "fetched": { "id": id, "ok": false, "text": n!("more data than the file's size") } }));
+                    return Ok(None);
+                }
+                // Passed on before acknowledged: the browser's pace limits the agent's.
+                if send(w, 0x2, &[&[3u8][..], &id.to_le_bytes(), &data].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+                d.0 += data.len() as u64;
+                if d.0 - d.1 >= crate::files::REPORT {
+                    d.1 = d.0;
+                    sess.send(ToAgent::FetchAck { id, received: d.0 }).map_err(io)?;
+                }
+            }
+            ToClient::FetchEnd { id, ok, text } => {
+                self.downloads.remove(&id);
+                let _ = send_json(w, serde_json::json!({ "fetched": { "id": id, "ok": ok, "text": text } }));
+            }
+            ToClient::FetchDone { tag } => {
+                let _ = send_json(w, serde_json::json!({ "fetchDone": tag }));
+            }
+            ToClient::FileProgress { id, received } => {
+                let _ = send_json(w, serde_json::json!({ "progress": [id, received] }));
+            }
+            ToClient::FileDone { id, ok, text } => {
+                self.uploads.remove(&id);
+                let _ = send_json(w, serde_json::json!({ "uploaded": { "id": id, "ok": ok, "text": text } }));
+            }
+            ToClient::Clipboard(t) => {
+                let _ = send_json(w, serde_json::json!({ "clipboard": t }));
+            }
+            ToClient::Monitors { list, current } => {
+                let list: Vec<_> = list.iter().map(|m| serde_json::json!({ "name": m.name, "w": m.w, "h": m.h, "primary": m.primary })).collect();
+                let _ = send_json(w, serde_json::json!({ "monitors": { "list": list, "current": current } }));
+            }
+            ToClient::Modes { list, current, own } => {
+                let pair = |(a, b): (u16, u16)| [a, b];
+                let list: Vec<_> = list.iter().map(|m| pair(*m)).collect();
+                let _ = send_json(w, serde_json::json!({ "modes": { "list": list, "current": pair(current), "own": pair(own) } }));
+            }
+            ToClient::Notice(t) => {
+                let _ = send_json(w, serde_json::json!({ "notice": t }));
+            }
+            // What the person at that computer lets this viewer use.
+            ToClient::Allowed(bits) => {
+                let all = bits & crate::grant::ALL == crate::grant::ALL;
+                let _ = send_json(w, serde_json::json!({ "allowed": { "all": all, "words": crate::grant::words(bits) } }));
+            }
+            ToClient::HostState { can, on } => {
+                let _ = send_json(w, serde_json::json!({ "host": { "can": can, "on": on } }));
+            }
+            ToClient::Chat(t) => {
+                let _ = send_json(w, serde_json::json!({ "chat": t }));
+            }
+            ToClient::WindowList { list, error } => {
+                let list: Vec<_> = list.iter().map(|w| serde_json::json!({ "id": w.id.to_string(), "title": w.title, "app": w.app, "w": w.w, "h": w.h })).collect();
+                let _ = send_json(w, serde_json::json!({ "windows": { "list": list, "error": error } }));
+            }
+            ToClient::Sharing { kind, text } => {
+                let _ = send_json(w, serde_json::json!({ "sharing": { "kind": kind, "text": text } }));
+            }
+            ToClient::Audio(packet) => {
+                if send(w, 0x2, &[&[6u8][..], &packet].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            ToClient::Voice(packet) => {
+                if send(w, 0x2, &[&[7u8][..], &packet].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            ToClient::CallState(state) => {
+                let _ = send_json(w, serde_json::json!({ "call": state }));
+            }
+            // Only one the page asked for: the page saves it as a file at once.
+            ToClient::Snapshot(_) if self.snaps_asked == 0 => {}
+            ToClient::Snapshot(png) => {
+                self.snaps_asked -= 1;
+                if send(w, 0x2, &[&[5u8][..], &png].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            ToClient::ClipImage(png) => {
+                if send(w, 0x2, &[&[8u8][..], &png].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            // The pointer's picture as a PNG with the pixel that points, for the page to use
+            // as its own pointer over the screen.
+            ToClient::PointerShape { w: pw, h: ph, hot_x, hot_y, rgba } => {
+                let mut png = Vec::new();
+                let ok = image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut png), &rgba, pw as u32, ph as u32, image::ExtendedColorType::Rgba8).is_ok();
+                let head = [9u8, hot_x as u8, (hot_x >> 8) as u8, hot_y as u8, (hot_y >> 8) as u8];
+                if ok && send(w, 0x2, &[&head[..], &png].concat()).is_err() {
+                    return Ok(Some(String::new()));
+                }
+            }
+            // Where the host has it, in the picture's pixels.
+            ToClient::PointerAt(at) => {
+                let (dw, dh) = (sess.desk.0.max(1) as f64, sess.desk.1.max(1) as f64);
+                let at = at.map(|(x, y)| [(x as f64 * self.fb.w as f64 / dw) as i32, (y as f64 * self.fb.h as f64 / dh) as i32]);
+                let _ = send_json(w, serde_json::json!({ "hostPointer": at }));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// The picture's changes to the page, while it shows and keeps up; false when the page is gone.
+    fn draw(&mut self, w: &Mutex<TcpStream>, ctl: &crate::session::Control) -> Result<bool, String> {
+        // An answer lost on the way never stops the picture.
+        self.drawing.retain(|d| d.1.elapsed() < Duration::from_secs(3));
+        if self.shown && self.fb.w > 0 && self.drawing.len() < 2 && (!self.damage.is_empty() || !self.moves.is_empty()) {
+            let areas = merge_areas(&self.damage, self.fb.w, self.fb.h);
+            // Lossless at the best preset; photographs as JPEG otherwise, sharper at the crisp one.
+            let lossless = ctl.auto.is_none() && ctl.preset == crate::proto::PRESETS[crate::proto::PRESETS.len() - 1].name;
+            let q = if ctl.preset == "crisp" { 88 } else { 78 };
+            self.seq = self.seq.wrapping_add(1);
+            let update = picture_update(self.seq, &self.fb, &self.moves, &areas, lossless, q)?;
+            (self.damage, self.moves) = (Vec::new(), Vec::new());
+            self.sent_bytes.0 += update.len() as u64;
+            if send(w, 0x2, &update).is_err() {
+                return Ok(false);
+            }
+            self.drawing.push((self.seq, Instant::now()));
+        }
+        Ok(true)
+    }
 }
 
 /// Why a connection failed, in the words of someone who only typed an ID and a password (in
