@@ -69,6 +69,45 @@ pub fn state_file() -> Option<PathBuf> {
     }
 }
 
+/// Remote access as the service tells anyone at this computer (`public_state`): all a window
+/// without the rights to read the settings, and the icon in the notification area, go by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Told {
+    pub enabled: bool,
+    pub id: String,
+    pub relay: String,
+    pub state: State,
+    /// Asked first, straight through the routers, found on this network, straight in from it,
+    /// asking without a password.
+    pub settings: [bool; 5],
+    pub viewers: Vec<Viewer>,
+}
+
+impl Told {
+    pub(super) fn from_json(v: &serde_json::Value) -> Option<Told> {
+        let on = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let state = match text("state").as_str() {
+            "off" | "" => State::Off,
+            "connecting" => State::Connecting,
+            "online" => State::Online,
+            s => match s.strip_prefix("in use by ").and_then(|n| n.parse().ok()) {
+                Some(n) => State::InUse(n),
+                None => State::Failed(s.to_string()),
+            },
+        };
+        let viewers = v.get("viewers").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(Viewer::from_json).collect()).unwrap_or_default();
+        let settings = [on("ask"), on("punch"), on("lan"), on("direct"), on("requests")];
+        Some(Told { enabled: on("enabled"), id: text("id"), relay: text("relay"), state, settings, viewers }).filter(|t| valid_id(&t.id))
+    }
+}
+
+/// What the service last told (`state_file`).
+pub fn told() -> Option<Told> {
+    let text = std::fs::read_to_string(state_file()?).ok()?;
+    Told::from_json(&serde_json::from_str(&text).ok()?)
+}
+
 /// Writes `public_state` to `state_file` when it is not what `said` holds.
 pub fn publish_state(said: &mut String) {
     let now = public_state().to_string();
@@ -134,8 +173,7 @@ pub fn viewers() -> Vec<Viewer> {
 
 /// The viewers the service serves, as it last said (`state_file`).
 pub fn service_viewers() -> Vec<Viewer> {
-    let v: Option<serde_json::Value> = state_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok());
-    v.and_then(|v| v.get("viewers").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(Viewer::from_json).collect())).unwrap_or_default()
+    told().map(|t| t.viewers).unwrap_or_default()
 }
 
 /// Who came in by the ID, from where, how and for how long, and who was turned away: one JSON

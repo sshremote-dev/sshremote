@@ -133,28 +133,44 @@ pub(super) fn entries(s: &Status) -> Vec<Entry> {
     m
 }
 
+/// A change of the settings or the service: here when this program has the rights (a window
+/// started as administrator), else by the command line through the prompt for them.
+#[cfg(feature = "remote")]
+pub(super) fn as_admin(args: &[&str], here: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+    // Elsewhere than Windows the settings and the service are the user's own.
+    if crate::admin::elevated() || !cfg!(windows) {
+        return here();
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let args: Vec<String> = ["--no-console", "remote-access"].into_iter().chain(args.iter().copied()).map(String::from).collect();
+    #[cfg(windows)]
+    let given = crate::admin::run_elevated(&exe.to_string_lossy(), &args, true)?;
+    #[cfg(not(windows))]
+    let given = crate::admin::relaunch(&args)?;
+    let _ = exe;
+    if given { Ok(()) } else { Err(t!("administrator rights were not given").into()) }
+}
+
+/// Whether the icon may start a window now: a double click is two clicks, and the second comes
+/// before the first one's window is there to be found.
+#[cfg(any(windows, all(target_os = "linux", feature = "remote")))]
+fn may_start() -> bool {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
+}
+
 /// Does what the menu's item `n` asks; says what went wrong, if anything did.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn act(n: usize, status: &Status) -> Result<(), String> {
     #[cfg(feature = "remote")]
     {
         use crate::access;
-        // A change of the settings or the service: here when this program has the rights (a
-        // window started as administrator), else by the command line through the prompt for them.
-        let as_admin = |args: &[&str], here: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
-            // Elsewhere than Windows the settings and the service are the user's own.
-            if crate::admin::elevated() || !cfg!(windows) {
-                return here();
-            }
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let args: Vec<String> = ["--no-console", "remote-access"].into_iter().chain(args.iter().copied()).map(String::from).collect();
-            #[cfg(windows)]
-            let given = crate::admin::run_elevated(&exe.to_string_lossy(), &args, true)?;
-            #[cfg(not(windows))]
-            let given = crate::admin::relaunch(&args)?;
-            let _ = exe;
-            if given { Ok(()) } else { Err(t!("administrator rights were not given").into()) }
-        };
         let change = |f: &dyn Fn(&mut access::Config)| -> Result<(), String> {
             let mut c = access::stored()?.ok_or(t!("remote access is not set up"))?;
             f(&mut c);
@@ -232,18 +248,12 @@ fn read_status() -> Status {
     crate::lang::set(&crate::hosts::setting_now("language").unwrap_or_default());
     let mut st = Status { alone: true, lang: crate::lang::current(), ..Default::default() };
     st.service = Some((crate::access::service_installed(), crate::access::service_runs()));
-    let v: Option<serde_json::Value> =
-        crate::access::state_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok());
-    if let Some(v) = &v {
-        let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        if !id.is_empty() {
-            st.access = Some((b("enabled"), id));
-            st.settings = Some([b("ask"), b("punch"), b("lan"), b("direct"), b("requests")]);
-        }
+    if let Some(t) = crate::access::told() {
+        st.access = Some((t.enabled, t.id));
+        st.settings = Some(t.settings);
         // Who is connected counts only while the service runs.
         if st.service.is_some_and(|s| s.1) {
-            st.connected = crate::access::service_viewers();
+            st.connected = t.viewers;
         }
     }
     #[cfg(not(windows))]
@@ -319,7 +329,9 @@ mod sni {
 
     /// The window: started (a second one is harmless; the first stays as it is).
     fn open_app() {
-        if let Ok(exe) = std::env::current_exe() {
+        if super::may_start()
+            && let Ok(exe) = std::env::current_exe()
+        {
             use std::process::Stdio;
             let _ = std::process::Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         }
@@ -654,9 +666,9 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO, MF_CHECKED,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO, IsIconic, MF_CHECKED,
         MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, TPM_NONOTIFY,
+        RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
@@ -826,7 +838,9 @@ mod win {
         if !w.is_null() {
             return show(w as isize);
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if super::may_start()
+            && let Ok(exe) = std::env::current_exe()
+        {
             let mut c = std::process::Command::new(exe);
             use std::os::windows::process::CommandExt;
             // DETACHED_PROCESS: the window lives on its own, with no console.
@@ -855,10 +869,17 @@ mod win {
 
     /// Shows the window again, in front.
     fn show(main: isize) {
+        let main = main as HWND;
         unsafe {
-            ShowWindow(main as HWND, SW_SHOW);
-            ShowWindow(main as HWND, SW_RESTORE);
-            SetForegroundWindow(main as HWND);
+            ShowWindow(main, SW_SHOW);
+            ShowWindow(main, SW_RESTORE);
+            // A window opened as administrator takes neither from the icon, which runs without
+            // the rights: Windows restores it itself, as Alt+Tab does (one not in front yet).
+            if IsIconic(main) != 0 {
+                SwitchToThisWindow(main, 1);
+            } else {
+                SetForegroundWindow(main);
+            }
         }
     }
 

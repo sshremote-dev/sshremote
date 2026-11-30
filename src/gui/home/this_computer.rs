@@ -11,6 +11,8 @@ impl App {
         let here = self.here.lock().unwrap_or_else(|e| e.into_inner()).clone();
         #[cfg(feature = "remote")]
         let access = if crate::modules::on("screen") { self.access_status(&ui.ctx().clone()) } else { None };
+        #[cfg(feature = "remote")]
+        let told = if crate::modules::on("screen") { self.access_told(&ui.ctx().clone()) } else { None };
         kit::card(ui, |ui| {
             // The team that manages it, or the person's, over it.
             #[cfg(feature = "remote")]
@@ -32,8 +34,8 @@ impl App {
             };
             ui.spacing_mut().item_spacing.y = 2.0;
             #[cfg(feature = "remote")]
-            if let Some((cfg, _)) = access.as_ref().filter(|(c, _)| c.enabled) {
-                address_row(ui, t!("ID"), &crate::computers::spaced(&cfg.id), &cfg.id, &t!("Click to copy the remote access ID: {}", cfg.id));
+            if let Some(id) = access.as_ref().filter(|(c, _)| c.enabled).map(|(c, _)| &c.id).or(told.as_ref().filter(|t| t.enabled).map(|t| &t.id)) {
+                address_row(ui, t!("ID"), &crate::computers::spaced(id), id, &t!("Click to copy the remote access ID: {}", id));
             }
             for ip in here.ips.iter().take(3) {
                 address_row(ui, "IP", &ip.to_string(), &ip.to_string(), &t!("Click to copy the address: {}", ip));
@@ -51,7 +53,10 @@ impl App {
         #[cfg(feature = "remote")]
         if crate::modules::on("screen") {
             ui.add_space(kit::GAP);
-            self.remote_access(ui, access);
+            match told {
+                Some(told) => self.remote_access_told(ui, told),
+                None => self.remote_access(ui, access),
+            }
         }
     }
 
@@ -74,6 +79,89 @@ impl App {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
             ctx.request_repaint();
         });
+    }
+
+    /// Remote access by ID as the service tells it, for a window without administrator rights:
+    /// on or off (Windows asks first), its state and who is connected. The password and the
+    /// settings open with the rights, the window again with its tabs.
+    #[cfg(feature = "remote")]
+    fn remote_access_told(&mut self, ui: &mut egui::Ui, told: crate::access::Told) {
+        let (mut switch, mut restart) = (false, false);
+        kit::card(ui, |ui| {
+            switch = access_heading(ui, told.enabled);
+            if !told.enabled {
+                ui.add(egui::Label::new(RichText::new(t!("Off. On, anyone with this computer's ID and password can see and use it, through the relay.")).weak().size(12.5)).wrap());
+            } else {
+                let (color, text) = told_state(&told, ui.visuals().weak_text_color());
+                state_line(ui, color, &text);
+                ui.add_space(6.0);
+                self.who_comes(ui, told.viewers.clone(), true);
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            let mut why = t!("only administrators can see them (they hold the password)").to_string();
+            if let Some(first) = why.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let open = kit::ghost(format!("{}  {}", ic::SHIELD_CHECK, t!("Password and settings\u{2026}")));
+            restart = ui.add(open).on_hover_text(t!("{}. The window opens again as administrator, with its tabs.", why)).clicked();
+        });
+        if switch {
+            let on = !told.enabled;
+            match super::super::tray::as_admin(&[if on { "on" } else { "off" }], &|| Ok(())) {
+                // Shown as asked until the service has taken it and told so.
+                Ok(()) => self.access.told = Some((std::time::Instant::now() + std::time::Duration::from_secs(4), Some(crate::access::Told { enabled: on, ..told }))),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if restart {
+            self.restart_elevated(ui.ctx());
+        }
+    }
+
+    /// Who is connected by the ID now, each with a way to end it, and who came lately. Served by
+    /// the service or by this window.
+    #[cfg(feature = "remote")]
+    fn who_comes(&mut self, ui: &mut egui::Ui, viewers: Vec<crate::access::Viewer>, by_service: bool) {
+        use crate::access;
+        kit::heading(ui, t!("Connected now"));
+        if viewers.is_empty() {
+            ui.label(RichText::new(t!("Nobody.")).weak().size(12.5));
+        }
+        for v in viewers {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ic::DESKTOP).size(14.0).color(good()));
+                ui.label(RichText::new(t!("A viewer, {}", crate::lang::tr_msg(&v.describe()))).size(13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(kit::danger(t!("End"), false).min_size(Vec2::new(0.0, 26.0))).on_hover_text(t!("End this connection now")).clicked() {
+                        if by_service {
+                            if let Err(e) = access::ask_to_end(v.n) {
+                                self.error = Some(e);
+                            }
+                        } else {
+                            access::disconnect(v.n);
+                        }
+                    }
+                });
+            });
+        }
+        // The service's list is read again while it is shown.
+        if by_service {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+        }
+        ui.add_space(6.0);
+        kit::heading(ui, t!("Lately"));
+        let lately = access::visits(6);
+        if lately.is_empty() {
+            ui.label(RichText::new(t!("Nobody has come by the ID yet.")).weak().size(12.5));
+        }
+        for v in lately {
+            let (mark, colour) = if v.let_in { (ic::DESKTOP, ui.visuals().weak_text_color()) } else { (ic::WARNING, warn()) };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(mark).size(13.0).color(colour));
+                ui.add(egui::Label::new(RichText::new(crate::lang::tr_msg(&v.describe())).size(12.0)).wrap());
+            });
+        }
     }
 
     /// Remote access by ID: on or off; on, its state, its password and who is connected.
@@ -111,21 +199,10 @@ impl App {
                 });
                 return None;
             };
-            ui.horizontal(|ui| {
-                // The switch first, at the right; the heading takes what is left, cut short in a
-                // language that says it at length.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut on = cfg.enabled;
-                    if super::super::access_ui::toggle(ui, &mut on).on_hover_text(if on { t!("Turn remote access off") } else { t!("Turn remote access on") }).clicked() {
-                        cfg.enabled = on;
-                        changed = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(t!("Remote access by ID")).strong()).truncate());
-                    });
-                });
-            });
+            if access_heading(ui, cfg.enabled) {
+                cfg.enabled = !cfg.enabled;
+                changed = true;
+            }
             if !cfg.enabled {
                 ui.add(
                     egui::Label::new(RichText::new(t!("Off. On, anyone with this computer's ID and password can see and use it, through the relay.")).weak().size(12.5))
@@ -133,14 +210,7 @@ impl App {
                 );
             } else {
                 let (color, text) = self.access_state(&cfg, svc, ui.visuals().weak_text_color());
-                ui.horizontal(|ui| {
-                    if text.ends_with('\u{2026}') {
-                        ui.add(egui::Spinner::new().size(12.0).color(color));
-                    } else {
-                        kit::dot(ui, color);
-                    }
-                    ui.add(egui::Label::new(RichText::new(crate::lang::tr_msg(&text)).color(color).size(12.5)).wrap());
-                });
+                state_line(ui, color, &text);
                 ui.add_space(6.0);
                 // The passwords viewers may give: the lasting one, the one-time one, or both, each
                 // shown on asking, copied, or made anew.
@@ -189,46 +259,8 @@ impl App {
                     });
                 }
                 ui.add_space(6.0);
-                kit::heading(ui, t!("Connected now"));
-                // Served by this window or by the service: each with how it came and a way to end it.
                 let viewers = if svc.runs { access::service_viewers() } else { access::viewers() };
-                if viewers.is_empty() {
-                    ui.label(RichText::new(t!("Nobody.")).weak().size(12.5));
-                }
-                for v in viewers {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ic::DESKTOP).size(14.0).color(good()));
-                        ui.label(RichText::new(t!("A viewer, {}", crate::lang::tr_msg(&v.describe()))).size(13.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(kit::danger(t!("End"), false).min_size(Vec2::new(0.0, 26.0))).on_hover_text(t!("End this connection now")).clicked() {
-                                if svc.runs {
-                                    if let Err(e) = access::ask_to_end(v.n) {
-                                        self.error = Some(e);
-                                    }
-                                } else {
-                                    access::disconnect(v.n);
-                                }
-                            }
-                        });
-                    });
-                }
-                // The service's list is read again while it is shown.
-                if svc.runs {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
-                }
-                ui.add_space(6.0);
-                kit::heading(ui, t!("Lately"));
-                let lately = access::visits(6);
-                if lately.is_empty() {
-                    ui.label(RichText::new(t!("Nobody has come by the ID yet.")).weak().size(12.5));
-                }
-                for v in lately {
-                    let (mark, colour) = if v.let_in { (ic::DESKTOP, ui.visuals().weak_text_color()) } else { (ic::WARNING, warn()) };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(mark).size(13.0).color(colour));
-                        ui.add(egui::Label::new(RichText::new(crate::lang::tr_msg(&v.describe())).size(12.0)).wrap());
-                    });
-                }
+                self.who_comes(ui, viewers, svc.runs);
             }
             ui.add_space(4.0);
             ui.separator();
@@ -739,6 +771,50 @@ impl App {
     }
 }
 
+/// "Remote access by ID" with its switch, which says when it was clicked: the switch first, at
+/// the right; the heading takes what is left, cut short in a language that says it at length.
+#[cfg(feature = "remote")]
+fn access_heading(ui: &mut egui::Ui, mut on: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tip = if on { t!("Turn remote access off") } else { t!("Turn remote access on") };
+            clicked = super::super::access_ui::toggle(ui, &mut on).on_hover_text(tip).clicked();
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(t!("Remote access by ID")).strong()).truncate());
+            });
+        });
+    });
+    clicked
+}
+
+/// How remote access is doing: a dot (a spinner while it is under way) and a line.
+#[cfg(feature = "remote")]
+fn state_line(ui: &mut egui::Ui, color: Color32, text: &str) {
+    ui.horizontal(|ui| {
+        if text.ends_with('\u{2026}') {
+            ui.add(egui::Spinner::new().size(12.0).color(color));
+        } else {
+            kit::dot(ui, color);
+        }
+        ui.add(egui::Label::new(RichText::new(crate::lang::tr_msg(text)).color(color).size(12.5)).wrap());
+    });
+}
+
+/// How the service's remote access is doing, as it tells it (`access_state` is the window's own).
+#[cfg(feature = "remote")]
+fn told_state(told: &crate::access::Told, weak: Color32) -> (Color32, String) {
+    use crate::access::State;
+    match &told.state {
+        State::InUse(n) => (good(), t!("A viewer is connected ({})", n)),
+        State::Online => (good(), t!("Ready: waiting at {}", told.relay)),
+        State::Connecting => (weak, t!("Connecting to the relay\u{2026}").into()),
+        State::Off => (weak, t!("Not at the relay yet: the service connects in a moment").into()),
+        State::Failed(e) => (bad(), crate::lang::tr_msg(e).into_owned()),
+    }
+}
+
 /// A small icon button, for a row of several close together.
 fn small_icon(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(glyph).size(14.0)).frame_when_inactive(false).min_size(Vec2::splat(26.0))).on_hover_text(tip)
@@ -814,5 +890,43 @@ fn locked_checkbox(ui: &mut egui::Ui, value: &mut bool, fixed: Option<bool>, lab
             false
         }
         None => ui.checkbox(value, label).changed(),
+    }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod tests {
+    use super::*;
+    use crate::gui::snapshot::Snap;
+
+    /// A window without the rights to read the settings still shows how remote access is doing
+    /// and who is in, as the service tells it, and where its password and settings are.
+    #[test]
+    fn a_standard_window_shows_what_the_service_tells() {
+        let ctx = egui::Context::default();
+        theme::style(&ctx);
+        let opt = crate::parse_client(&["--gui".into()]).unwrap();
+        let mut app = App::new(Form::from(&opt), None, "", None);
+        let told = |enabled| crate::access::Told {
+            enabled,
+            id: "123456789".into(),
+            relay: "relay.example.com".into(),
+            state: crate::access::State::Online,
+            settings: [false; 5],
+            viewers: vec![crate::access::Viewer { n: 1, since: crate::sys::now_secs(), straight: None }],
+        };
+        let mut seen = |told: crate::access::Told| {
+            let mut snap = Snap::default();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360.0, 620.0))), ..Default::default() };
+                snap.frame(&ctx, input, |ui| app.remote_access_told(ui, told.clone()));
+            }
+            move |text: &str| !snap.find(text).is_empty()
+        };
+        let on = seen(told(true));
+        for text in ["Remote access by ID", "Ready: waiting at relay.example.com", "End", "Password and settings\u{2026}"] {
+            assert!(on(text), "{text:?} is not shown");
+        }
+        let off = seen(told(false));
+        assert!(!off("Ready: waiting at relay.example.com") && off("Password and settings\u{2026}"));
     }
 }

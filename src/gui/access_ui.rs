@@ -41,6 +41,10 @@ pub(super) struct AccessUi {
     #[cfg(feature = "remote")]
     pub(super) fresh: Shared<Option<Option<crate::access::Config>>>,
     pub(super) service_looked: Option<std::time::Instant>,
+    /// What the service tells anyone here, for a window without the rights to read the settings,
+    /// and until when it stands.
+    #[cfg(feature = "remote")]
+    pub(super) told: Option<(std::time::Instant, Option<crate::access::Told>)>,
     /// Why the stored settings could not be read or kept, shown instead of an ID.
     #[cfg(feature = "remote")]
     pub(super) problem: Option<String>,
@@ -156,6 +160,24 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_secs(5));
         let svc = a.service.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
         Some((cfg, svc))
+    }
+
+    /// Remote access as the service tells it, where the settings cannot be read: on Windows they
+    /// hold the password and open to administrators only, and a window started without the
+    /// rights (from the icon in the notification area, say) still shows the ID and who is in.
+    #[cfg(feature = "remote")]
+    pub(super) fn access_told(&mut self, ctx: &egui::Context) -> Option<crate::access::Told> {
+        use std::time::{Duration, Instant};
+        let a = &mut self.access;
+        let runs = a.service.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|s| s.runs);
+        if a.cfg.is_some() || a.problem.is_none() || !cfg!(windows) || crate::admin::elevated() || !runs {
+            return None;
+        }
+        if a.told.as_ref().is_none_or(|(until, _)| Instant::now() >= *until) {
+            a.told = Some((Instant::now() + Duration::from_secs(1), crate::access::told()));
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+        a.told.as_ref().and_then(|t| t.1.clone())
     }
 
     /// Whether viewers can reach this computer now, as a colour and a line.

@@ -9,6 +9,27 @@ fn other_relays_hold_the_id_by_tokens_of_their_own() {
     assert!((16..=128).contains(&a.len()), "as long as a relay takes");
 }
 
+/// What the service tells everyone at this computer is read back as it was told, and nothing in
+/// it opens the computer.
+#[test]
+fn what_the_service_tells_is_read_back() {
+    let v = serde_json::json!({
+        "enabled": true, "id": "123456789", "relay": "relay.example.com", "ask": true, "punch": false, "lan": true, "direct": false, "requests": true,
+        "state": "in use by 2", "viewers": [{ "n": 7, "since": 1700000000u64, "straight": null }],
+    });
+    let t = Told::from_json(&v).expect("a state");
+    assert_eq!((t.enabled, t.id.as_str(), t.relay.as_str()), (true, "123456789", "relay.example.com"));
+    assert_eq!((t.state, t.settings), (State::InUse(2), [true, false, true, false, true]));
+    assert_eq!(t.viewers, [Viewer { n: 7, since: 1_700_000_000, straight: None }]);
+    let state = |s: &str| Told::from_json(&serde_json::json!({ "id": "123456789", "state": s })).expect("a state").state;
+    assert_eq!([state("off"), state("connecting"), state("online")], [State::Off, State::Connecting, State::Online]);
+    assert_eq!(state("the relay said no"), State::Failed("the relay said no".into()));
+    assert_eq!(Told::from_json(&serde_json::json!({ "state": "online" })), None, "nothing without an ID");
+    let public = public_state().to_string();
+    for secret in ["\"password\"", "\"one_time\"", "\"token\"", "\"totp\""] {
+        assert!(!public.contains(secret), "{secret} is told to everyone");
+    }
+}
 
 #[test]
 fn the_viewers_stream_is_followed_message_by_message() {
