@@ -1550,15 +1550,11 @@ impl Capture for Mac {
         let a = self.area.clone();
         if self.scope != Scope::Screen {
             // Only the shared windows take clicks and keys.
-            match &ev {
-                Input::Move { x, y } => self.hands.inside = self.lands_inside(a.point(*x, *y)),
-                Input::Button { pressed: true, .. } if !self.hands.inside => return Err(super::OUTSIDE.into()),
-                Input::MoveBy { .. } => return Err(super::WHOLE_SCREEN_MOUSE.into()),
-                Input::Scroll { .. } | Input::HScroll { .. } if !self.hands.inside => return Ok(()),
-                Input::Key { .. } | Input::KeyState { down: true, .. } if !self.keys_go_inside() => {
-                    return Err("keys go only to the shared window; click it first".into());
-                }
-                _ => {}
+            if let Input::Move { x, y } = &ev {
+                self.hands.inside = self.lands_inside(a.point(*x, *y));
+            }
+            if !super::shared_gate(&ev, self.hands.inside, || self.keys_go_inside(), "window")? {
+                return Ok(());
             }
         }
         self.hands.input(&a, ev)

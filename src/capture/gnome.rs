@@ -1174,16 +1174,12 @@ impl Capture for Gnome {
         }
         // Sharing a program or a window: clicks only on it, keys only while it has the focus.
         if let Some(a) = self.app.as_mut() {
-            match &ev {
-                Input::Move { x, y } => a.inside = a.shown.iter().any(|r| r.contains(*x as i32, *y as i32)),
-                Input::Button { pressed: true, .. } if !a.inside => return Err(super::OUTSIDE.into()),
-                Input::MoveBy { .. } => return Err(super::WHOLE_SCREEN_MOUSE.into()),
-                Input::Scroll { .. } | Input::HScroll { .. } if !a.inside => return Ok(()),
-                Input::Key { .. } | Input::KeyState { down: true, .. } if !a.focused => {
-                    let what = if matches!(a.of, Cut::Window(_)) { "window" } else { "program" };
-                    return Err(format!("keys go only to the shared {what}; click it first"));
-                }
-                _ => {}
+            if let Input::Move { x, y } = &ev {
+                a.inside = a.shown.iter().any(|r| r.contains(*x as i32, *y as i32));
+            }
+            let what = if matches!(a.of, Cut::Window(_)) { "window" } else { "program" };
+            if !super::shared_gate(&ev, a.inside, || a.focused, what)? {
+                return Ok(());
             }
         }
         match ev {

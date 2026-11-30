@@ -109,6 +109,19 @@ pub const OUTSIDE: &str = n!("That is outside the shared window. To reach other 
 /// the pointer where the viewer cannot see.
 pub const WHOLE_SCREEN_MOUSE: &str = n!("The mouse for games moves the pointer over the whole screen: share the whole screen for it (the Share button).");
 
+/// Input to a shared window or program alone: clicks only where it shows (`inside`, as the
+/// pointer last moved), keys only while it has the focus. Ok(false): passed over quietly (a wheel
+/// turned outside it).
+pub(crate) fn shared_gate(ev: &Input, inside: bool, mut focused: impl FnMut() -> bool, what: &str) -> Result<bool, String> {
+    match ev {
+        Input::Button { pressed: true, .. } if !inside => Err(OUTSIDE.into()),
+        Input::MoveBy { .. } => Err(WHOLE_SCREEN_MOUSE.into()),
+        Input::Scroll { .. } | Input::HScroll { .. } if !inside => Ok(false),
+        Input::Key { .. } | Input::KeyState { down: true, .. } if !focused() => Err(format!("keys go only to the shared {what}; click it first")),
+        _ => Ok(true),
+    }
+}
+
 /// Shown in the window chooser when GNOME Shell lacks the sshremote helper; the viewer offers to install it.
 pub const NEEDS_HELPER: &str =
     n!("Picking from a list on GNOME needs the sshremote helper, a small GNOME Shell extension.");

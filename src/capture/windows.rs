@@ -920,17 +920,11 @@ impl Capture for Gdi {
         let mut seq = Vec::new();
         if self.scope != Scope::Screen {
             // Only the shared windows take clicks and keys.
-            match &ev {
-                Input::Move { x, y } => {
-                    self.pointer_inside = self.shown.iter().any(|r| r.contains(*x as i32, *y as i32));
-                }
-                Input::Button { pressed: true, .. } if !self.pointer_inside => return Err(super::OUTSIDE.into()),
-                Input::MoveBy { .. } => return Err(super::WHOLE_SCREEN_MOUSE.into()),
-                Input::Scroll { .. } | Input::HScroll { .. } if !self.pointer_inside => return Ok(()),
-                Input::Key { .. } | Input::KeyState { down: true, .. } if !winlist::focus_inside(&self.scope) => {
-                    return Err("keys go only to the shared window; click it first".into());
-                }
-                _ => {}
+            if let Input::Move { x, y } = &ev {
+                self.pointer_inside = self.shown.iter().any(|r| r.contains(*x as i32, *y as i32));
+            }
+            if !super::shared_gate(&ev, self.pointer_inside, || winlist::focus_inside(&self.scope), "window")? {
+                return Ok(());
             }
         }
         match ev {
