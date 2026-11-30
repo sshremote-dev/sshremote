@@ -27,8 +27,6 @@ mod install;
 mod rules;
 mod settings;
 mod state;
-#[cfg(test)]
-mod tests;
 
 pub use commands::*;
 pub use guard::*;
@@ -1202,3 +1200,6 @@ fn serve_viewer(
     let _ = up.join();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
