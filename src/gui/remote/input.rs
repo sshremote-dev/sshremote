@@ -124,7 +124,7 @@ impl Remote {
     pub(in crate::gui) fn input(&mut self, ctx: &egui::Context, shown: Option<Rect>, ui_rects: &[Rect]) -> Result<(), String> {
         let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
         if !focused {
-            self.games_held = false;
+            self.games.held = false;
             return self.release_all();
         }
         // Pointer events over any of this window's own controls (toolbar, menus, panels) stay here.
@@ -156,37 +156,37 @@ impl Remote {
             }
             // The mouse for games: its movement goes as it is, never where the pointer is here;
             // Ctrl+Alt lets it go, and a click on the picture holds it again.
-            if self.games && !local {
+            if self.games.on && !local {
                 if matches!(e, Event::Key { pressed: true, .. } | Event::PointerButton { pressed: true, .. } | Event::MouseWheel { .. }) {
-                    self.let_go_armed = false;
+                    self.games.let_go_armed = false;
                 }
                 match &e {
-                    Event::MouseMoved(d) if self.grab_set => {
-                        self.moved_by += *d;
+                    Event::MouseMoved(d) if self.games.grab_set => {
+                        self.games.moved_by += *d;
                         continue;
                     }
-                    Event::PointerMoved(_) if self.grab_set => continue,
+                    Event::PointerMoved(_) if self.games.grab_set => continue,
                     // Ctrl+Alt pressed and let go with nothing between lets go of the mouse; with a
                     // key between (Ctrl+Alt+Delete, a game's own) the keys are the host's.
-                    Event::ModifiersChanged(m) if self.games_held => {
+                    Event::ModifiersChanged(m) if self.games.held => {
                         if m.ctrl && m.alt {
-                            self.let_go_armed = true;
-                        } else if std::mem::take(&mut self.let_go_armed) {
-                            self.games_held = false;
+                            self.games.let_go_armed = true;
+                        } else if std::mem::take(&mut self.games.let_go_armed) {
+                            self.games.held = false;
                             self.notify(t!("The mouse is yours again: click the picture to hold it for the game"));
                         }
                     }
-                    Event::PointerButton { pos, button, pressed: true, .. } if !self.games_held && shown.is_some_and(|r| r.contains(*pos)) && !over_toolbar(*pos) => {
-                        self.games_held = true;
-                        self.hold_click = Some(*button);
+                    Event::PointerButton { pos, button, pressed: true, .. } if !self.games.held && shown.is_some_and(|r| r.contains(*pos)) && !over_toolbar(*pos) => {
+                        self.games.held = true;
+                        self.games.hold_click = Some(*button);
                         self.notify(t!("The mouse is held for the game: Ctrl+Alt lets it go"));
                         continue;
                     }
-                    Event::PointerButton { button, pressed: false, .. } if self.hold_click == Some(*button) => {
-                        self.hold_click = None;
+                    Event::PointerButton { button, pressed: false, .. } if self.games.hold_click == Some(*button) => {
+                        self.games.hold_click = None;
                         continue;
                     }
-                    Event::PointerButton { pos: _, button, pressed, modifiers } if self.grab_set => {
+                    Event::PointerButton { pos: _, button, pressed, modifiers } if self.games.grab_set => {
                         self.sync_mods(*modifiers)?;
                         self.send(ToAgent::Button { button: self.host_button(*button), pressed: *pressed })?;
                         continue;
@@ -351,9 +351,9 @@ impl Remote {
             }
         }
         // The movement in whole pixels, the rest added to the next.
-        let (dx, dy) = (self.moved_by.x.trunc(), self.moved_by.y.trunc());
+        let (dx, dy) = (self.games.moved_by.x.trunc(), self.games.moved_by.y.trunc());
         if dx != 0.0 || dy != 0.0 {
-            self.moved_by -= Vec2::new(dx, dy);
+            self.games.moved_by -= Vec2::new(dx, dy);
             self.send(ToAgent::PointerBy { dx: dx.clamp(-32768.0, 32767.0) as i16, dy: dy.clamp(-32768.0, 32767.0) as i16 })?;
         }
         Ok(())
@@ -365,12 +365,12 @@ impl Remote {
     /// The window itself holds it (`pointer_grab`), for the pane in front only, so a pane that
     /// goes (its connection lost, closed, another tab shown) lets it go with it.
     pub(in crate::gui) fn hold_pointer(&mut self, ctx: &egui::Context, shown: Option<Rect>) -> Result<(), String> {
-        let hold = self.games && self.games_held && shown.is_some() && !ctx.any_popup_open() && !self.keys_elsewhere(ctx);
+        let hold = self.games.on && self.games.held && shown.is_some() && !ctx.any_popup_open() && !self.keys_elsewhere(ctx);
         if !hold {
-            self.games_held &= self.games;
-            self.moved_by = Vec2::ZERO;
+            self.games.held &= self.games.on;
+            self.games.moved_by = Vec2::ZERO;
         }
-        self.grab_set = hold;
+        self.games.grab_set = hold;
         if let Some(r) = shown.filter(|_| hold) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
             // Kept from the window's edges, where it would stop.
@@ -383,13 +383,13 @@ impl Remote {
 
     /// The pointer is held for the game.
     pub(in crate::gui) fn holds_pointer(&self) -> bool {
-        self.grab_set
+        self.games.grab_set
     }
 
     /// The mouse for games on and holding, as a click on the picture would leave it.
     #[cfg(test)]
     pub(in crate::gui) fn hold_for_game(&mut self) {
-        (self.games, self.games_held) = (true, true);
+        (self.games.on, self.games.held) = (true, true);
     }
 
     /// Text pasted into the host from an extension or the command palette: a screen gets it on

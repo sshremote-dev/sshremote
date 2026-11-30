@@ -10,27 +10,27 @@ impl Remote {
             self.terms.get_or_insert_with(|| crate::termwin::TermWindow::new(self.ssh_cmd.clone()));
             (self.term_split, self.term_focus) = (true, true);
         }
-        if chat && self.chat.is_none() {
-            self.chat = Some((std::mem::take(&mut self.chat_lines), String::new()));
-            self.unread = 0;
+        if chat && self.chat.open.is_none() {
+            self.chat.open = Some((std::mem::take(&mut self.chat.lines), String::new()));
+            self.chat.unread = 0;
         }
     }
 
     /// The area beside the chat panel, and the panel's own, with the splitter between to drag.
     pub(super) fn chat_split(&mut self, ui: &mut egui::Ui, area: Rect) -> (Rect, Option<Rect>) {
-        if self.chat.is_none() {
+        if self.chat.open.is_none() {
             return (area, None);
         }
         // At most six tenths of the pane, so the picture keeps the rest however narrow it is.
         let most = area.width() * 0.6;
-        let w = self.chat_w.clamp(260.0_f32.min(most), most.max(1.0));
+        let w = self.chat.width.clamp(260.0_f32.min(most), most.max(1.0));
         let panel = area.with_min_x(area.right() - w);
         let handle = Rect::from_min_max(Pos2::new(panel.left() - 3.0, area.top()), Pos2::new(panel.left() + 3.0, area.bottom()));
         let r = ui.interact(handle, ui.scope_id().with("chat-splitter"), egui::Sense::drag());
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
-        self.chat_w = w - r.drag_delta().x;
+        self.chat.width = w - r.drag_delta().x;
         (area.with_max_x(panel.left()), Some(panel))
     }
 
@@ -110,8 +110,8 @@ impl Remote {
     pub(in crate::gui) fn chat_panel(&mut self, ui: &mut egui::Ui, area: Rect) -> Result<Option<Rect>, String> {
         let host = self.host().to_string();
         let peer = self.peer.get();
-        let earlier = self.chat_earlier;
-        let Some((lines, input)) = self.chat.as_mut() else { return Ok(None) };
+        let earlier = self.chat.earlier;
+        let Some((lines, input)) = self.chat.open.as_mut() else { return Ok(None) };
         let mut sent = None;
         let (mut close, mut clear) = (false, false);
         let fill = ui.visuals().panel_fill;
@@ -144,17 +144,17 @@ impl Remote {
         if clear {
             crate::chat::clear_history(&host);
             lines.clear();
-            self.chat_earlier = 0;
+            self.chat.earlier = 0;
         }
         if let Some(text) = sent {
-            if let Some((lines, _)) = self.chat.as_mut() {
+            if let Some((lines, _)) = self.chat.open.as_mut() {
                 lines.push((false, text.clone(), crate::chat::now()));
             }
             crate::chat::append_history(&host, false, &text);
             self.send(ToAgent::Chat(text))?;
         }
-        if close && let Some((lines, _)) = self.chat.take() {
-            self.chat_lines = lines;
+        if close && let Some((lines, _)) = self.chat.open.take() {
+            self.chat.lines = lines;
         }
         Ok(Some(area))
     }

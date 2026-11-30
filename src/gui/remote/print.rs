@@ -16,16 +16,16 @@ impl Remote {
     /// A print job the host has: asked about once the pane is shown.
     pub(super) fn print_job(&mut self, id: u32, size: u64, name: String, path: String) {
         // A few wait to be asked about; the host's others are let go there.
-        if self.print_asks.len() >= 8 {
+        if self.prints.asks.len() >= 8 {
             let _ = self.send(ToAgent::Printed(id));
             return;
         }
-        self.print_asks.push((id, size, name, path));
+        self.prints.asks.push((id, size, name, path));
     }
 
     /// The question for the first job waiting.
     pub(in crate::gui) fn print_prompt(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let Some((id, size, name, _)) = self.print_asks.first().cloned() else { return Ok(()) };
+        let Some((id, size, name, _)) = self.prints.asks.first().cloned() else { return Ok(()) };
         let host = self.host().to_string();
         let mut answer = None;
         let (modal, fit) = crate::gui::modal(ctx, "sshremote-print-job", Vec2::new(440.0, 150.0));
@@ -51,7 +51,7 @@ impl Remote {
             answer = Some(None);
         }
         let Some(answer) = answer else { return Ok(()) };
-        let (_, _, name, path) = self.print_asks.remove(0);
+        let (_, _, name, path) = self.prints.asks.remove(0);
         match answer {
             None => self.send(ToAgent::Printed(id)),
             Some(print) => {
@@ -60,7 +60,7 @@ impl Remote {
                 let dir = crate::files::clipboard_dir(&format!("print-{}-{id}", std::process::id()));
                 let file = dir.join(crate::files::local_name(&path));
                 self.fetch_dirs.insert(tag, dir);
-                self.print_fetching.insert(tag, Fetching { job: id, name, print, file });
+                self.prints.fetching.insert(tag, Fetching { job: id, name, print, file });
                 self.send(ToAgent::Fetch { tag, path })
             }
         }
@@ -69,7 +69,7 @@ impl Remote {
     /// A fetch ended: if it was a print job's, it is printed or kept, and the host lets it go.
     /// Whether it was one.
     pub(super) fn print_fetched(&mut self, tag: u32) -> Result<bool, String> {
-        let Some(f) = self.print_fetching.remove(&tag) else { return Ok(false) };
+        let Some(f) = self.prints.fetching.remove(&tag) else { return Ok(false) };
         self.fetch_dirs.remove(&tag);
         self.send(ToAgent::Printed(f.job))?;
         if !f.file.is_file() {
@@ -77,7 +77,7 @@ impl Remote {
             return Ok(true);
         }
         if f.print {
-            let done = self.print_done.0.clone();
+            let done = self.prints.done.0.clone();
             let host = self.host().to_string();
             std::thread::spawn(move || {
                 let text = match crate::print::print_here(&f.file, &f.name) {
@@ -110,7 +110,7 @@ impl Remote {
 
     /// What the printing threads came back with.
     pub(super) fn print_results(&mut self) {
-        while let Ok(text) = self.print_done.1.try_recv() {
+        while let Ok(text) = self.prints.done.1.try_recv() {
             self.notify(&text);
         }
     }

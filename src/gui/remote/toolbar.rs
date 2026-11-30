@@ -695,7 +695,7 @@ impl Remote {
             }
         });
         }
-        let chat_glyph = if self.unread > 0 { format!("{} {}", ic::CHAT, self.unread) } else { ic::CHAT.into() };
+        let chat_glyph = if self.chat.unread > 0 { format!("{} {}", ic::CHAT, self.chat.unread) } else { ic::CHAT.into() };
         let chat_tip = t!("Chat with the person at the SSH host's screen");
         let shot_tip = t!("Screenshot: save the SSH host's screen as a PNG in Pictures");
         let (pause_glyph, pause_tip) = if self.paused {
@@ -704,7 +704,7 @@ impl Remote {
             (ic::PAUSE, t!("Pause the picture to save traffic; fetch single frames when needed"))
         };
         // Chat is with the person at the screen: shown with the screen only.
-        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, chat_tip, self.chat.is_some()).clicked();
+        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, chat_tip, self.chat.open.is_some()).clicked();
         let shot = screen && icon(ui, ic::CAMERA, shot_tip, false).clicked();
         // Recording: the button shows how long it has gone on.
         if screen {
@@ -735,7 +735,7 @@ impl Remote {
         // A voice call with the person at that computer: started, called off while it rings, hung up.
         if screen && crate::modules::on("sound") {
             use crate::chat::{CALL_RINGING, CALL_TALKING};
-            let (glyph, tip, on) = match self.call {
+            let (glyph, tip, on) = match self.call.state {
                 CALL_TALKING => (ic::PHONE_HANG_UP, t!("Hang up"), true),
                 CALL_RINGING => (ic::PHONE, t!("Calling\u{2026} (click to call off)"), true),
                 _ => (ic::PHONE, t!("Call the person at that computer: talk through the microphones"), false),
@@ -756,10 +756,10 @@ impl Remote {
                     ui.checkbox(&mut self.view_only, t!("View only")).on_hover_text(t!("Watch without sending keys, clicks or the wheel"));
                 }
                 ui.checkbox(&mut self.share_clipboard, t!("Share clipboard")).on_hover_text(t!("Copied text goes both ways"));
-                if !self.mirror && !self.web && ui.checkbox(&mut self.games, t!("Mouse for games")).on_hover_text(t!("The pointer is held in this window and its movement goes to the host, for games that turn with the mouse. Click the picture to hold it; Ctrl+Alt lets it go")).changed() {
+                if !self.mirror && !self.web && ui.checkbox(&mut self.games.on, t!("Mouse for games")).on_hover_text(t!("The pointer is held in this window and its movement goes to the host, for games that turn with the mouse. Click the picture to hold it; Ctrl+Alt lets it go")).changed() {
                     // Held at once, from the menu: Ctrl+Alt or this again lets it go.
-                    self.games_held = self.games;
-                    if self.games {
+                    self.games.held = self.games.on;
+                    if self.games.on {
                         self.notify(t!("The mouse is held for the game: Ctrl+Alt lets it go"));
                     }
                 }

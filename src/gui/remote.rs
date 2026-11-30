@@ -139,17 +139,8 @@ pub(super) struct Remote {
     uploads: std::collections::VecDeque<Upload>,
     next_upload: u32,
     sound: Option<crate::audio::Player>,
-    /// Open chat panel: messages (from the remote side?, text) and the line being typed.
-    chat: Option<(Vec<crate::chat::Line>, String)>,
-    /// Messages kept while the panel is closed, and how many are unread.
-    chat_lines: Vec<crate::chat::Line>,
-    /// The second the host's last messages came in, and how many in it.
-    chat_flood: (std::time::Instant, u32),
-    unread: usize,
-    /// How many of the messages are from earlier sessions with this host.
-    chat_earlier: usize,
-    /// The chat panel's width beside the picture.
-    chat_w: f32,
+    /// The chat with the person at the screen.
+    chat: ChatPanel,
     /// The terminal as a panel under the picture, its height, and whether it has the keyboard.
     term_split: bool,
     term_h: f32,
@@ -212,10 +203,8 @@ pub(super) struct Remote {
     /// pictures of the screen not yet come. Files and pictures nobody here asked for are not kept.
     pub(super) asked: std::collections::HashMap<u32, String>,
     pub(super) snaps_asked: u32,
-    /// A voice call (`chat::CALL_*`), and while talking the microphone here and a player for theirs.
-    pub(super) call: u8,
-    call_mic: Option<crate::audio::Capture>,
-    call_player: Option<crate::audio::Player>,
+    /// A voice call.
+    pub(super) call: Call,
     /// The screen being recorded to a video file.
     pub(super) recording: Option<crate::record::Recording>,
     /// Wheel movement not yet a whole step at the host (trackpads send many small ones).
@@ -255,27 +244,60 @@ pub(super) struct Remote {
     /// What each fetch of files copied there may still bring, in bytes, as the host said.
     pub(super) clip_budget: std::collections::HashMap<u32, u64>,
     next_tag: u32,
-    /// The host's print jobs waiting to be asked about (id, size, name, its path there), those
-    /// being fetched (by tag), and what printing them here came to.
-    print_asks: Vec<(u32, u64, String, String)>,
-    print_fetching: std::collections::HashMap<u32, print::Fetching>,
-    print_done: (mpsc::Sender<String>, mpsc::Receiver<String>),
+    /// The host's print jobs.
+    prints: Prints,
     /// Going on with the transfers a broken connection cut off.
     resume: transfer::Resume,
     /// The computer's address, asked to trust this one (`ToAgent::TrustMe`).
     trust_for: Option<String>,
-    /// The mouse for games: on (`games`), holding the pointer now (`games_held`, until Ctrl+Alt), as
-    /// the window was last told (`grab_set`), and movement not yet a whole pixel; the button whose
-    /// click took hold (its release stays here too), and Ctrl+Alt held with no other key yet.
-    pub(super) games: bool,
-    games_held: bool,
+    /// The mouse for games.
+    pub(super) games: GamesMouse,
+    /// Uploads and downloads finished since the last notice about them.
+    sent: Settled,
+    got: Settled,
+}
+
+/// The chat with the person at the screen.
+struct ChatPanel {
+    /// The open panel: messages (from the remote side?, text) and the line being typed.
+    open: Option<(Vec<crate::chat::Line>, String)>,
+    /// Messages kept while the panel is closed, and how many are unread.
+    lines: Vec<crate::chat::Line>,
+    unread: usize,
+    /// The second the host's last messages came in, and how many in it.
+    flood: (std::time::Instant, u32),
+    /// How many of the messages are from earlier sessions with this host.
+    earlier: usize,
+    /// The panel's width beside the picture.
+    width: f32,
+}
+
+/// A voice call: its state (`chat::CALL_*`), and while talking the microphone here and a
+/// player for theirs.
+pub(super) struct Call {
+    pub(super) state: u8,
+    mic: Option<crate::audio::Capture>,
+    player: Option<crate::audio::Player>,
+}
+
+/// The host's print jobs waiting to be asked about (id, size, name, its path there), those being
+/// fetched (by tag), and what printing them here came to.
+struct Prints {
+    asks: Vec<(u32, u64, String, String)>,
+    fetching: std::collections::HashMap<u32, print::Fetching>,
+    done: (mpsc::Sender<String>, mpsc::Receiver<String>),
+}
+
+/// The mouse for games: on, holding the pointer now (until Ctrl+Alt), as the window was last told
+/// (`grab_set`), and movement not yet a whole pixel; the button whose click took hold (its release
+/// stays here too), and Ctrl+Alt held with no other key yet.
+pub(super) struct GamesMouse {
+    pub(super) on: bool,
+    held: bool,
     grab_set: bool,
     moved_by: Vec2,
     hold_click: Option<egui::PointerButton>,
     let_go_armed: bool,
-    /// Uploads and downloads finished since the last notice about them.
-    sent: Settled,
-    got: Settled,
 }
 
 /// A file being sent to the remote host.
@@ -448,12 +470,14 @@ impl Remote {
             uploads: std::collections::VecDeque::new(),
             next_upload: 1,
             sound: None,
-            chat: None,
-            chat_earlier: chat_lines.len(),
-            chat_lines,
-            chat_flood: (std::time::Instant::now(), 0),
-            unread: 0,
-            chat_w: 340.0,
+            chat: ChatPanel {
+                open: None,
+                earlier: chat_lines.len(),
+                lines: chat_lines,
+                flood: (std::time::Instant::now(), 0),
+                unread: 0,
+                width: 340.0,
+            },
             term_split: false,
             term_h: 260.0,
             term_focus: false,
@@ -487,9 +511,7 @@ impl Remote {
             clip_in: None,
             asked: Default::default(),
             snaps_asked: 0,
-            call: crate::chat::CALL_ENDED,
-            call_mic: None,
-            call_player: None,
+            call: Call { state: crate::chat::CALL_ENDED, mic: None, player: None },
             recording: None,
             wheel: Vec2::ZERO,
             inbox: crate::files::Inbox::default(),
@@ -498,17 +520,10 @@ impl Remote {
             fetch_dirs: Default::default(),
             clip_budget: Default::default(),
             next_tag: 1,
-            print_asks: Vec::new(),
-            print_fetching: Default::default(),
-            print_done: mpsc::channel(),
+            prints: Prints { asks: Vec::new(), fetching: Default::default(), done: mpsc::channel() },
             resume: Default::default(),
             trust_for: None,
-            games: false,
-            games_held: false,
-            grab_set: false,
-            moved_by: Vec2::ZERO,
-            hold_click: None,
-            let_go_armed: false,
+            games: GamesMouse { on: false, held: false, grab_set: false, moved_by: Vec2::ZERO, hold_click: None, let_go_armed: false },
             sent: Settled::default(),
             got: Settled::default(),
             ssh_cmd,
@@ -706,7 +721,7 @@ impl Remote {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         // This side's voice, as it comes.
-        let voice: Vec<Vec<u8>> = self.call_mic.as_ref().map(|m| m.packets.try_iter().collect()).unwrap_or_default();
+        let voice: Vec<Vec<u8>> = self.call.mic.as_ref().map(|m| m.packets.try_iter().collect()).unwrap_or_default();
         for p in voice {
             self.send(ToAgent::Voice(p))?;
         }
@@ -990,7 +1005,7 @@ impl Remote {
                     ctx.request_repaint();
                 }
                 Ok(Ev::Net(ToClient::Voice(p))) => {
-                    if let Some(pl) = self.call_player.as_mut() {
+                    if let Some(pl) = self.call.player.as_mut() {
                         pl.push(&p);
                     }
                 }
@@ -1040,29 +1055,29 @@ impl Remote {
                 Ok(Ev::Net(ToClient::Chat(t))) => {
                     // A person types a few a second at most: past that (a host's flood) they are
                     // let go unshown and unkept.
-                    if self.chat_flood.0.elapsed() >= std::time::Duration::from_secs(1) {
-                        self.chat_flood = (std::time::Instant::now(), 0);
+                    if self.chat.flood.0.elapsed() >= std::time::Duration::from_secs(1) {
+                        self.chat.flood = (std::time::Instant::now(), 0);
                     }
-                    self.chat_flood.1 += 1;
-                    if self.chat_flood.1 > 30 {
+                    self.chat.flood.1 += 1;
+                    if self.chat.flood.1 > 30 {
                         continue;
                     }
                     // A message is cut where a chat stops being one.
                     let t = crate::chat::trimmed(&t);
                     crate::chat::append_history(self.host(), true, &t);
-                    let lines = match self.chat.as_mut() {
+                    let lines = match self.chat.open.as_mut() {
                         Some((lines, _)) => lines,
                         None => {
                             self.notify(&t!("Message: {}", t));
-                            self.unread += 1;
-                            &mut self.chat_lines
+                            self.chat.unread += 1;
+                            &mut self.chat.lines
                         }
                     };
                     lines.push((true, t, crate::chat::now()));
                     // As many as the history keeps, the earliest going first.
                     let over = lines.len().saturating_sub(crate::chat::HISTORY_KEEP);
                     lines.drain(..over);
-                    self.chat_earlier = self.chat_earlier.saturating_sub(over);
+                    self.chat.earlier = self.chat.earlier.saturating_sub(over);
                 }
                 Ok(Ev::Net(ToClient::Monitors { list, current })) => {
                     let screens = |l: &[crate::proto::MonitorInfo]| l.iter().filter(|m| !m.camera()).count();
@@ -1175,7 +1190,7 @@ impl Remote {
                     self.downloads.retain(|d| d.0 != id);
                     self.resume.came_to(tag, &name, true);
                     // A file for the clipboard or a print job is not one to tell of as downloaded.
-                    let for_clipboard = self.clip_in.as_ref().is_some_and(|(left, _)| left.contains(&tag)) || self.print_fetching.contains_key(&tag);
+                    let for_clipboard = self.clip_in.as_ref().is_some_and(|(left, _)| left.contains(&tag)) || self.prints.fetching.contains_key(&tag);
                     match self.inbox.end(id, ok, &text) {
                         Some(crate::files::Note::Done { ok: true, .. }) if for_clipboard => {}
                         Some(crate::files::Note::Done { ok: true, .. }) => {
@@ -1658,9 +1673,9 @@ impl Remote {
             Action::Repaint => return self.menu('r'),
             Action::GameMouse if self.mirror || self.web => {}
             Action::GameMouse => {
-                self.games = !self.games;
-                self.games_held = self.games;
-                self.notify(if self.games { t!("The mouse is held for the game: Ctrl+Alt lets it go") } else { t!("The mouse is yours again") });
+                self.games.on = !self.games.on;
+                self.games.held = self.games.on;
+                self.notify(if self.games.on { t!("The mouse is held for the game: Ctrl+Alt lets it go") } else { t!("The mouse is yours again") });
             }
             Action::Lock => return self.send(ToAgent::Host { act: crate::hostctl::LOCK, on: true }),
         }
@@ -1669,11 +1684,11 @@ impl Remote {
 
     /// The chat with the person there shown, or put away (its lines kept).
     pub(super) fn toggle_chat(&mut self) {
-        match self.chat.take() {
-            Some((lines, _)) => self.chat_lines = lines,
+        match self.chat.open.take() {
+            Some((lines, _)) => self.chat.lines = lines,
             None => {
-                self.chat = Some((std::mem::take(&mut self.chat_lines), String::new()));
-                self.unread = 0;
+                self.chat.open = Some((std::mem::take(&mut self.chat.lines), String::new()));
+                self.chat.unread = 0;
             }
         }
     }
@@ -1681,8 +1696,8 @@ impl Remote {
     /// A call to the person there started, called off while it rings, or hung up.
     pub(super) fn toggle_call(&mut self) -> Result<(), String> {
         use crate::chat::{CALL_ENDED, CALL_RINGING, CALL_TALKING};
-        if self.call == CALL_ENDED || self.call > CALL_TALKING {
-            self.call = CALL_RINGING;
+        if self.call.state == CALL_ENDED || self.call.state > CALL_TALKING {
+            self.call.state = CALL_RINGING;
             self.send(ToAgent::Call(true))
         } else {
             self.call_now(CALL_ENDED);
@@ -1767,12 +1782,12 @@ impl Remote {
             grab_keys: self.grab_keys,
             sound: self.sound.is_some(),
             quality,
-            chat: self.chat.is_some(),
-            chat_w: self.chat_w,
+            chat: self.chat.open.is_some(),
+            chat_w: self.chat.width,
             term_h: self.term_h,
             monitor: self.chosen_monitor,
             paused: self.user_paused,
-            games: self.games,
+            games: self.games.on,
         }
     }
 
@@ -1781,9 +1796,9 @@ impl Remote {
     pub(super) fn restore(&mut self, p: Prefs) -> Result<(), String> {
         (self.view_only, self.fit, self.fill_full) = (p.view_only, p.fit, p.fill_full);
         (self.share_clipboard, self.grab_keys) = (p.share_clipboard, p.grab_keys);
-        (self.chat_w, self.term_h) = (p.chat_w, p.term_h);
+        (self.chat.width, self.term_h) = (p.chat_w, p.term_h);
         // On again, held at the next click on the picture.
-        self.games = p.games;
+        self.games.on = p.games;
         match p.quality {
             Quality::Auto => {
                 if self.ctl.auto.is_none() {
@@ -1833,25 +1848,25 @@ impl Remote {
     /// join), declined or ended (they let go).
     pub(super) fn call_now(&mut self, state: u8) {
         use crate::chat::{CALL_DECLINED, CALL_ENDED, CALL_RINGING, CALL_TALKING};
-        let was = self.call;
+        let was = self.call.state;
         // Only a call made from here is answered there: a host never opens the microphone here
         // by itself, nor twice.
         if state == CALL_TALKING && was != CALL_RINGING || ![CALL_ENDED, CALL_TALKING, CALL_DECLINED].contains(&state) {
             return;
         }
-        self.call = state;
+        self.call.state = state;
         if state == CALL_TALKING {
             match crate::audio::microphone() {
-                Ok(m) => self.call_mic = Some(m),
+                Ok(m) => self.call.mic = Some(m),
                 Err(e) => self.notify(&t!("The microphone here: {}; you can still hear them", crate::lang::tr_msg(&e))),
             }
             match crate::audio::Player::new() {
-                Ok(p) => self.call_player = Some(p),
+                Ok(p) => self.call.player = Some(p),
                 Err(e) => self.notify(&t!("The speakers here: {}", crate::lang::tr_msg(&e))),
             }
             self.notify(t!("In a call with the person at that computer"));
         } else if state == CALL_DECLINED || state == CALL_ENDED {
-            (self.call_mic, self.call_player) = (None, None);
+            (self.call.mic, self.call.player) = (None, None);
             if state == CALL_DECLINED {
                 self.notify(t!("They did not answer the call"));
             } else if was == CALL_TALKING {

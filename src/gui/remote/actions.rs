@@ -403,11 +403,11 @@ fn toolbar_actions() {
     h.tool(ic::TERMINAL).unwrap();
 
     h.tool(ic::CHAT).unwrap();
-    assert!(h.r.chat.is_some(), "chat opens");
+    assert!(h.r.chat.open.is_some(), "chat opens");
     let pic = h.r.last_shown.unwrap();
     assert!(pic.right() <= h.size.x - 260.0, "the picture makes room for the chat: {pic:?}");
     h.tool(ic::CHAT).unwrap();
-    assert!(h.r.chat.is_none(), "chat closes");
+    assert!(h.r.chat.open.is_none(), "chat closes");
 
     h.tool(ic::GEAR).unwrap();
     h.click("View only").unwrap();
@@ -723,35 +723,35 @@ fn the_mouse_for_games_moves_the_host_pointer_by_its_movement() {
     };
     h.frame(vec![Event::PointerMoved(pic.center())]).unwrap();
     let start = h.r.host_pointer.expect("placed");
-    h.r.games = true;
-    h.r.games_held = true;
+    h.r.games.on = true;
+    h.r.games.held = true;
     h.frame(Vec::new()).unwrap();
-    assert!(h.r.grab_set, "held");
+    assert!(h.r.games.grab_set, "held");
     // Moves here are no place there any more; the movement is.
     h.frame(vec![Event::PointerMoved(pic.min + Vec2::splat(5.0)), Event::MouseMoved(Vec2::new(30.4, -20.0)), Event::MouseMoved(Vec2::new(0.7, 0.0))]).unwrap();
     let want = (start.0 + 31, start.1 - 20);
     wait(&mut h, "moved by 31, -20", &|r| r.host_pointer == Some(want));
-    assert!((h.r.moved_by.x - 0.1).abs() < 0.01, "the rest kept");
+    assert!((h.r.games.moved_by.x - 0.1).abs() < 0.01, "the rest kept");
     // Ctrl+Alt with a key between is the host's (Ctrl+Alt+Delete, a game's own keys).
     let both = egui::Modifiers { ctrl: true, alt: true, ..Default::default() };
     let delete = |pressed| Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: both };
     h.frame(vec![Event::ModifiersChanged(both), delete(true), delete(false), Event::ModifiersChanged(egui::Modifiers::NONE)]).unwrap();
-    assert!(h.r.games_held && h.r.grab_set, "still held");
+    assert!(h.r.games.held && h.r.games.grab_set, "still held");
     // Ctrl+Alt alone, let go, lets it go; a click on the picture holds it again, and neither
     // its press nor its release goes further.
     h.frame(vec![Event::ModifiersChanged(both)]).unwrap();
-    assert!(h.r.games_held, "not before it is let go");
+    assert!(h.r.games.held, "not before it is let go");
     h.frame(vec![Event::ModifiersChanged(egui::Modifiers::NONE)]).unwrap();
-    assert!(!h.r.games_held && !h.r.grab_set, "let go");
+    assert!(!h.r.games.held && !h.r.games.grab_set, "let go");
     let press = |pressed| Event::PointerButton { pos: pic.center(), button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.frame(vec![Event::PointerMoved(pic.center()), press(true)]).unwrap();
-    assert!(h.r.games_held && h.r.hold_click == Some(PointerButton::Primary), "held again by the click");
+    assert!(h.r.games.held && h.r.games.hold_click == Some(PointerButton::Primary), "held again by the click");
     h.frame(vec![press(false)]).unwrap();
-    assert!(h.r.grab_set && h.r.hold_click.is_none());
+    assert!(h.r.games.grab_set && h.r.games.hold_click.is_none());
     // Turned off: the window lets it go.
-    h.r.games = false;
+    h.r.games.on = false;
     h.frame(Vec::new()).unwrap();
-    assert!(!h.r.grab_set && !h.r.games_held);
+    assert!(!h.r.games.grab_set && !h.r.games.held);
 }
 
 /// With two monitors there, the picture goes to the one the pointer moves onto by itself, never
