@@ -50,15 +50,14 @@ impl SignIn {
         if let Target::Direct { addr, password } = target {
             let address = crate::access::address(&addr.id, &addr.relay);
             // A computer with two-step sign-in took the password: only the code is missing (or wrong).
-            let wants_code = why.contains("code");
-            let why = if wants_code {
-                t!("The password was right; this computer wants the code of its authenticator app too.").to_string()
-            } else if why.contains("wrong password") {
-                t!("That password was not accepted.").to_string()
-            } else if why == crate::net::NO_REQUESTS {
-                t!("That computer lets nobody in without its password.").to_string()
-            } else {
-                why
+            use crate::net::Refusal;
+            let refusal = Refusal::of(&why);
+            let wants_code = refusal.is_some_and(Refusal::wants_code);
+            let why = match refusal {
+                _ if wants_code => t!("The password was right; this computer wants the code of its authenticator app too.").to_string(),
+                Some(Refusal::WrongPassword) => t!("That password was not accepted.").to_string(),
+                Some(Refusal::NoRequests) if why == crate::net::NO_REQUESTS => t!("That computer lets nobody in without its password.").to_string(),
+                _ => why,
             };
             let known = password.split(crate::net::CODE_SEP).next().unwrap_or("").to_string();
             let password = if wants_code && !known.is_empty() { known } else if wants_code { crate::vault::get(&address).unwrap_or_default() } else { String::new() };

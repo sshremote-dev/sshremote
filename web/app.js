@@ -950,7 +950,7 @@ class Client {
     tick();
     this.retryTimer = setInterval(tick, 1000);
   }
-  leave(error, password) {
+  leave(error, password, code) {
     const t = this.t;
     this.close();
     current = null;
@@ -972,7 +972,6 @@ class Client {
       return;
     }
     // A computer with two-step sign-in took the password and wants the app's code.
-    const code = /authenticator|wrong code/.test(error || "");
     $("code").hidden = !code;
     (code ? $("code") : error ? $("pw") : $("addr")).focus();
   }
@@ -1023,7 +1022,7 @@ class Client {
       // Signed out: the gateway forgot this browser.
       if (v.signin) signOut();
       this.ended = true;
-      this.leave(v.error);
+      this.leave(v.error, false, !!v.code);
       return;
     }
     if (v.ready) {

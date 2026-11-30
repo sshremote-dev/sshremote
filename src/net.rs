@@ -920,6 +920,62 @@ fn commitment(msg: &[u8]) -> [u8; COMMIT] {
 /// What a viewer that asked is told when the computer closes before the exchange.
 const NO_REQUESTS_OR_OLD: &str = "that computer lets nobody in without its password (or runs an older SSH Remote): ask for it";
 
+/// Why a computer reached by its ID, or its relay, turned a viewer away. A failed connection
+/// crosses processes and the web gateway as its words, so they are read back here, in one place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// No password given, and the computer takes no requests (`NO_REQUESTS`).
+    NoRequests,
+    /// Not from where the viewer is (`NOT_FROM_HERE_WORDS`).
+    NotFromHere,
+    /// The person there is answering another request (`REQUEST_BUSY`).
+    RequestBusy,
+    /// The password was right; the authenticator app's code is wanted too (`CODE_WANTED`,
+    /// `NOT_TRUSTED`).
+    CodeWanted,
+    WrongCode,
+    WrongPassword,
+    /// The relay has no computer by that ID now.
+    Offline,
+    /// The relay found the computer, which did not answer.
+    NoAnswer,
+    /// The relay holds this address off for a minute.
+    TooMany,
+}
+
+impl Refusal {
+    pub fn of(e: &str) -> Option<Refusal> {
+        let l = e.to_lowercase();
+        let has = |w: &str| l.contains(w);
+        Some(if has("without its password") {
+            Refusal::NoRequests
+        } else if has("only from some addresses") {
+            Refusal::NotFromHere
+        } else if has("answering someone else") {
+            Refusal::RequestBusy
+        } else if has("authenticator") {
+            Refusal::CodeWanted
+        } else if has("wrong code") {
+            Refusal::WrongCode
+        } else if has("wrong password") {
+            Refusal::WrongPassword
+        } else if has("relay: offline") || has("no agent with that id") {
+            Refusal::Offline
+        } else if has("relay: the computer did not answer") {
+            Refusal::NoAnswer
+        } else if has("too many attempts") {
+            Refusal::TooMany
+        } else {
+            return None;
+        })
+    }
+
+    /// The password was taken, and the code was what is missing or wrong.
+    pub fn wants_code(self) -> bool {
+        matches!(self, Refusal::CodeWanted | Refusal::WrongCode)
+    }
+}
+
 /// What one-time passwords are made of: no letters or digits that read alike.
 const ONE_TIME_SET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 
@@ -1626,6 +1682,35 @@ mod tests {
                 got += n;
             }
         })
+    }
+
+    /// Every way a viewer is turned away is read back from its words, and nothing else is.
+    #[test]
+    fn refusals_are_read_back_from_their_words() {
+        use Refusal::*;
+        let team = team_only().to_string();
+        for (words, r) in [
+            (NO_REQUESTS, Some(NoRequests)),
+            (NO_REQUESTS_OR_OLD, Some(NoRequests)),
+            (NOT_FROM_HERE_WORDS, Some(NotFromHere)),
+            (REQUEST_BUSY, Some(RequestBusy)),
+            (CODE_WANTED, Some(CodeWanted)),
+            (NOT_TRUSTED, Some(CodeWanted)),
+            ("wrong code (the password was right)", Some(WrongCode)),
+            ("wrong code", Some(WrongCode)),
+            ("wrong password", Some(WrongPassword)),
+            ("wrong password or tampered stream", Some(WrongPassword)),
+            ("relay: offline", Some(Offline)),
+            ("relay: no agent with that id", Some(Offline)),
+            ("relay: the computer did not answer", Some(NoAnswer)),
+            ("relay: too many attempts; wait a minute", Some(TooMany)),
+            ("the computer did not answer the password in time", None),
+            (team.as_str(), None),
+            ("Connection refused (os error 111)", None),
+        ] {
+            assert_eq!(Refusal::of(words), r, "{words}");
+        }
+        assert!(CodeWanted.wants_code() && WrongCode.wants_code() && !WrongPassword.wants_code());
     }
 
     /// Two sides that both look for a straight path move to it while the stream runs both

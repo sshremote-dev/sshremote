@@ -1195,10 +1195,12 @@ fn serve_page(
                 Agent::Up(s, rx)
             }
             Err(e) => {
-                let refused = e.to_lowercase().contains("wrong password") || e.to_lowercase().contains("wrong code");
+                let refusal = crate::net::Refusal::of(&e);
+                let refused = matches!(refusal, Some(crate::net::Refusal::WrongPassword | crate::net::Refusal::WrongCode));
                 let how = if refused { Opened::WrongPassword } else { Opened::No };
                 opened(&how);
-                send_json(&w, serde_json::json!({ "error": plain(&e) }))?;
+                // The page asks for the authenticator app's code then.
+                send_json(&w, serde_json::json!({ "error": plain(&e), "code": refusal.is_some_and(crate::net::Refusal::wants_code) }))?;
                 return Ok(how);
             }
         }
@@ -1727,25 +1729,20 @@ fn serve_page(
 /// Why a connection failed, in the words of someone who only typed an ID and a password (in
 /// English, marked: the page shows them in its visitor's language).
 fn plain(e: &str) -> String {
+    use crate::net::Refusal;
     let l = e.to_lowercase();
-    if l.contains("offline") || l.contains("no agent with that id") {
-        n!("That computer is not online: its remote access is off, or it has no network.").into()
-    } else if l.contains("without its password") {
-        n!("That computer lets nobody in without its password: type it.").into()
-    } else if l.contains("only from some addresses") {
-        n!("That computer takes viewers only from some addresses, and this gateway's is not one of them.").into()
-    } else if l.contains("answering someone else") {
-        n!("Someone else is asking that computer just now; try again in a few seconds.").into()
-    } else if l.contains("authenticator") {
-        n!("The password was right; that computer wants the code of its authenticator app too.").into()
-    } else if l.contains("wrong code") {
-        n!("Wrong code from the authenticator app (the password was right).").into()
-    } else if l.contains("wrong password") || l.contains("permission") {
-        n!("Wrong password for that computer.").into()
-    } else if l.contains("busy") || l.contains("try again") {
-        n!("That computer is busy; try again in a moment.").into()
-    } else {
-        e.to_string()
+    match Refusal::of(e) {
+        Some(Refusal::Offline) => n!("That computer is not online: its remote access is off, or it has no network.").into(),
+        Some(Refusal::NoRequests) => n!("That computer lets nobody in without its password: type it.").into(),
+        Some(Refusal::NotFromHere) => n!("That computer takes viewers only from some addresses, and this gateway's is not one of them.").into(),
+        Some(Refusal::RequestBusy) => n!("Someone else is asking that computer just now; try again in a few seconds.").into(),
+        Some(Refusal::CodeWanted) => n!("The password was right; that computer wants the code of its authenticator app too.").into(),
+        Some(Refusal::WrongCode) => n!("Wrong code from the authenticator app (the password was right).").into(),
+        Some(Refusal::WrongPassword) => n!("Wrong password for that computer.").into(),
+        _ if l.contains("offline") => n!("That computer is not online: its remote access is off, or it has no network.").into(),
+        _ if l.contains("permission") => n!("Wrong password for that computer.").into(),
+        _ if l.contains("busy") || l.contains("try again") => n!("That computer is busy; try again in a moment.").into(),
+        _ => e.to_string(),
     }
 }
 

@@ -727,12 +727,8 @@ fn preset_text(p: &crate::proto::Preset) -> String {
 fn friendly(e: &str) -> (String, &'static str) {
     let first = crate::lang::tr_msg(e.lines().find(|l| !l.trim().is_empty()).unwrap_or(e).trim()).into_owned();
     let l = e.to_lowercase();
-    let hint = if l.contains("without its password") {
-        t!("Ask the person at that computer for its password, or for them to let you ask (Remote access settings, Who comes in).")
-    } else if l.contains("only from some addresses") {
-        t!("Its remote access settings list the addresses viewers may come from (Who comes in): ask the person there to add yours.")
-    } else if l.contains("answering someone else") {
-        t!("Someone else is asking that computer just now. Try again in a few seconds.")
+    let hint = if let Some(h) = refusal_hint(e) {
+        h
     } else if l.contains("straight path") {
         t!("The straight connection through the routers stopped working (a network that cuts UDP, say); it connects through the relay instead.")
     } else if l.contains("permission denied") {
@@ -747,16 +743,6 @@ fn friendly(e: &str) -> (String, &'static str) {
         t!("sshremote is not installed on the host. Copy it to ~/.local/bin/sshremote (Windows: anywhere on PATH).")
     } else if l.contains("host key verification failed") {
         t!("The host's key changed since the last visit. If that is expected, remove its line from ~/.ssh/known_hosts.")
-    } else if l.contains("authenticator") || l.contains("wrong code") {
-        t!("That computer has two-step sign-in: give the code its authenticator app shows now, with the password.")
-    } else if l.contains("wrong password") {
-        t!("The password does not match the one set on that computer (Remote access by ID, on the left of its window).")
-    } else if l.contains("no agent with that id") || l.contains("relay: offline") {
-        t!("That ID is not at the relay now: the computer is off, offline, or has remote access turned off.")
-    } else if l.contains("relay: the computer did not answer") {
-        t!("The computer is at the relay but did not answer. Try again in a moment.")
-    } else if l.contains("too many attempts") {
-        t!("Too many tries from here in a minute. Wait a minute, then try again.")
     } else if l.contains(":7071") {
         t!("The relay could not be reached. Check the network; a firewall may block port 7071.")
     } else if l.contains("no frame") || l.contains("no interactive desktop") || l.contains("logged") {
@@ -767,6 +753,27 @@ fn friendly(e: &str) -> (String, &'static str) {
         ""
     };
     (first, hint)
+}
+
+/// What to try when a computer reached by its ID, or its relay, turned the viewer away.
+#[cfg(feature = "remote")]
+fn refusal_hint(e: &str) -> Option<&'static str> {
+    use crate::net::Refusal;
+    Some(match Refusal::of(e)? {
+        Refusal::NoRequests => t!("Ask the person at that computer for its password, or for them to let you ask (Remote access settings, Who comes in)."),
+        Refusal::NotFromHere => t!("Its remote access settings list the addresses viewers may come from (Who comes in): ask the person there to add yours."),
+        Refusal::RequestBusy => t!("Someone else is asking that computer just now. Try again in a few seconds."),
+        Refusal::CodeWanted | Refusal::WrongCode => t!("That computer has two-step sign-in: give the code its authenticator app shows now, with the password."),
+        Refusal::WrongPassword => t!("The password does not match the one set on that computer (Remote access by ID, on the left of its window)."),
+        Refusal::Offline => t!("That ID is not at the relay now: the computer is off, offline, or has remote access turned off."),
+        Refusal::NoAnswer => t!("The computer is at the relay but did not answer. Try again in a moment."),
+        Refusal::TooMany => t!("Too many tries from here in a minute. Wait a minute, then try again."),
+    })
+}
+
+#[cfg(not(feature = "remote"))]
+fn refusal_hint(_: &str) -> Option<&'static str> {
+    None
 }
 
 /// What a connection opens with.
