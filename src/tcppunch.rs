@@ -40,7 +40,7 @@ impl Punch {
     /// A port of its own, as `relay` sees it (IPv4); None where the relay cannot say (an older
     /// one, or reached through a web server) and nothing on this network is worth trying either.
     pub fn open(relay: &str) -> Option<Punch> {
-        let (host, port) = crate::access::relay_addr(relay);
+        let (host, port) = crate::relaylink::relay_addr(relay);
         let server = (host.as_str(), port).to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)?;
         let s = bound(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)).ok()?;
         let local = s.local_addr().ok()?.as_socket()?;
@@ -48,7 +48,7 @@ impl Punch {
         let mut line: TcpStream = s.into();
         line.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         writeln!(line, "seen").ok()?;
-        let seen = crate::access::line(&mut line).ok()?;
+        let seen = crate::relaylink::line(&mut line).ok()?;
         let mut mine = Vec::new();
         if let Ok(a) = seen.parse::<SocketAddr>()
             && crate::udp::usable(a.ip())

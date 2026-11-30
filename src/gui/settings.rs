@@ -413,7 +413,7 @@ impl App {
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let relay = crate::access::relay();
-                        let r = crate::access::dial(&relay).map(|_| t!("Reached the relay {} through it", relay)).map_err(|e| crate::lang::tr_msg(&e.to_string()).into_owned());
+                        let r = crate::relaylink::dial(&relay).map(|_| t!("Reached the relay {} through it", relay)).map_err(|e| crate::lang::tr_msg(&e.to_string()).into_owned());
                         *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                         ctx.request_repaint();
                     });

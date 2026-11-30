@@ -1,0 +1,605 @@
+//! The settings of remote access: the ID, its password and who may come in, kept in a file of
+//! their own; and the relay used when none is set.
+
+use super::*;
+
+/// The relay used when none is set.
+pub const DEFAULT_RELAY: &str = crate::computers::RELAY;
+
+/// What remote access by ID keeps: its ID, the secret that holds the ID at the relay, the
+/// password viewers give, the relay, and whether it is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub id: String,
+    pub token: String,
+    pub password: String,
+    pub relay: String,
+    /// Other relays this computer is reachable at too, each with a line of its own under the
+    /// same ID (where another computer has the ID, that relay says so and is left out).
+    pub relays: Vec<String>,
+    /// Their lasting keys as first seen (`RELAY HEX`, comma separated), as `relay_key` is the
+    /// first relay's.
+    pub relay_keys: String,
+    pub enabled: bool,
+    /// Whether the person at the screen is asked before a viewer comes in.
+    pub ask: bool,
+    /// What a viewer may do (`grant`), until the person at the screen changes it.
+    pub allow: u8,
+    /// Whether computers on this network may find this one by asking (`lan`).
+    pub lan: bool,
+    /// Whether viewers on this network may come straight in (`net::DIRECT_PORT`), not through the relay.
+    pub direct: bool,
+    /// Whether a viewer that came through the relay may move to a straight path through the
+    /// routers, once in (`udp`): the two then learn each other's addresses.
+    pub punch: bool,
+    /// Two-step sign-in: the authenticator app's secret (base32); empty: the password is enough.
+    pub totp: String,
+    /// Which passwords viewers may give: the lasting one, a one-time one, or either (`Passwords`).
+    pub passwords: Passwords,
+    /// The one-time password now: shown here, and new a minute after each connection with it ends.
+    pub one_time: String,
+    /// Whether someone without a password may ask to come in: the person at the screen then
+    /// decides, comparing the code both screens show.
+    pub requests: bool,
+    /// Where viewers may come from: addresses and ranges ("203.0.113.7 192.168.1.0/24");
+    /// empty: anywhere. Through the relay, it says where it sees each viewer from.
+    pub from: String,
+    /// A relay of one's own and its lasting key ("RELAY HEX"), as first seen: the line to it is
+    /// sealed with that key from then on (`relaylink`; the public relay's is known).
+    pub relay_key: String,
+    /// Whether viewers may look at this computer's cameras (listed after its monitors); off
+    /// unless chosen, and the person at the screen is told each time.
+    pub cameras: bool,
+    /// Minutes without input from a viewer after which its session ends; 0: never.
+    pub idle: u32,
+    /// Devices let in without the two-step code (each for `TRUST_DAYS` from when it was trusted).
+    pub trusted: Vec<Trusted>,
+    /// The proxy the relay is reached through (`proxy::Proxy`'s URL); empty: straight. Kept
+    /// here for a service that runs without the person's own settings.
+    pub proxy: String,
+    /// Whether sessions by ID are recorded here, as their viewers see the screen
+    /// (`recordings_dir`); off unless chosen, and each viewer is told.
+    pub record: bool,
+    /// Which viewers' IDs come in ("123456789, 98765*"; `tidy_ids`); empty: any. Each shows its
+    /// ID with its device's key, and the first device an ID came from is the only one it may
+    /// come from after (`id_keys`).
+    pub ids: String,
+    /// The device each listed ID first came from: the ID, its key (hex), and when.
+    pub id_keys: Vec<(String, String, u64)>,
+    /// Remote access run as a service puts newer releases in place by itself, between sessions
+    /// (`update::unattended`): nobody sits at such a computer to click "Update".
+    pub auto_update: bool,
+    /// Which way the clipboard and files go for viewers by ID (`agent::WAY_*`): both ways, from
+    /// this computer only, or to it only.
+    pub clip_way: u8,
+    pub files_way: u8,
+    /// The desktop's picture taken away during sessions by ID (less to send).
+    pub plain_wallpaper: bool,
+    /// A Linux computer with no desktop running starts one of its own for a viewer who asks for
+    /// the screen (`capture::headless`).
+    pub headless: bool,
+    /// The ID was chosen by the person (`remote-access id NUMBER`): one the relay says is
+    /// another computer's is kept, and said, rather than swapped for a new one.
+    pub own_id: bool,
+    /// The team this computer is in (`team::client::Joined` as JSON), or null: kept with the rest,
+    /// so that only who may change remote access can join a team, and the service reads it.
+    pub team: serde_json::Value,
+}
+
+/// Where sessions by ID are recorded: on Windows where the service runs them (as SYSTEM), a
+/// folder of its own that only administrators open; else "SSH Remote sessions" in Videos (or
+/// Downloads).
+pub fn recordings_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if crate::console_user::running_as_system() || service_installed() {
+        return state_file().and_then(|f| f.parent().map(|d| d.join("Session recordings")));
+    }
+    let downloads = crate::files::downloads();
+    let base = downloads.parent().map(|h| h.join("Videos")).filter(|p| p.is_dir()).unwrap_or(downloads);
+    Some(base.join("SSH Remote sessions"))
+}
+
+/// The same, made if need be, for none but its owner (Windows' service: SYSTEM and the
+/// administrators) to open; one that others could open is not recorded in.
+pub fn recordings_made() -> Result<PathBuf, String> {
+    let dir = recordings_dir().ok_or("no folder for recordings")?;
+    #[cfg(windows)]
+    if crate::console_user::running_as_system() {
+        if !shared_folder_ready() {
+            return Err("the service's folder is not safe to use".into());
+        }
+        if !dir.exists() {
+            win_create(&dir, true, "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+        }
+        if !win_folder_is_safe(&dir) {
+            return Err(format!("{} is not the service's own folder", dir.display()));
+        }
+        return Ok(dir);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// A device a viewer came in from with the two-step code and asked to be trusted on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trusted {
+    /// The checksum of the token it was given (the token itself stays with the device).
+    pub hash: String,
+    /// When it was trusted, and when it last came in by its token (0: not yet, so it may never
+    /// have got it).
+    pub at: u64,
+    pub used: u64,
+    /// Where it came from then.
+    pub from: String,
+}
+
+/// How long a trusted device comes in without the two-step code.
+pub const TRUST_DAYS: u64 = 90;
+/// Devices trusted at most; for a new one, the oldest that never came back goes, else the oldest.
+pub(super) const TRUST_MOST: usize = 32;
+/// How long a device trusted waits to come back by its token before it is taken for one that
+/// never got it.
+pub(super) const TRUST_PENDING: u64 = 86_400;
+
+impl Trusted {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "hash": self.hash, "at": self.at, "used": self.used, "from": self.from })
+    }
+
+    fn from_json(v: &serde_json::Value) -> Option<Trusted> {
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        Some(Trusted { hash: v.get("hash")?.as_str()?.to_string(), at: n("at"), used: n("used"), from: v.get("from").and_then(|x| x.as_str()).unwrap_or("").to_string() })
+    }
+
+    /// Still trusted: not past `TRUST_DAYS`, nor a day past being trusted without coming back.
+    pub fn current(&self) -> bool {
+        let age = crate::sys::now_secs().saturating_sub(self.at);
+        age < TRUST_DAYS * 86_400 && (self.used != 0 || age < TRUST_PENDING)
+    }
+}
+
+/// A token's checksum with the two-step secret: a new secret trusts no device of the old one.
+fn token_hash(secret: &str, token: &str) -> String {
+    use sha2::Digest;
+    crate::sys::hex(&sha2::Sha256::digest(format!("{secret}\n{}", token.trim()).as_bytes()))
+}
+
+impl Config {
+    /// The devices still trusted.
+    pub fn trusted_now(&self) -> impl Iterator<Item = &Trusted> {
+        self.trusted.iter().filter(|t| t.current())
+    }
+
+    /// Whether `token` is a trusted device's.
+    pub(super) fn trusts(&self, token: &str) -> bool {
+        let h = token_hash(&self.totp, token);
+        !self.totp.is_empty() && !token.trim().is_empty() && self.trusted_now().any(|t| t.hash == h)
+    }
+}
+
+/// Changes the stored settings as they are now, one change at a time in this process (the
+/// sessions' threads each write some), keeping them when `change` says so.
+pub(super) fn edit(change: impl FnOnce(&mut Config) -> bool) {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    // Settings that cannot be read now are never written over with new ones.
+    let Ok(Some(mut c)) = stored() else { return };
+    if change(&mut c) {
+        let _ = keep(&c);
+    }
+}
+
+/// Held while this process reads the settings to change them and writes them back.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Trusts the device given `token` from now on (it came in with the two-step code).
+pub(super) fn trust_device(token: &str, from: &str) {
+    edit(|c| {
+        if c.totp.is_empty() {
+            return false;
+        }
+        c.trusted.retain(Trusted::current);
+        while c.trusted.len() >= TRUST_MOST {
+            let i = c.trusted.iter().position(|t| t.used == 0).unwrap_or(0);
+            c.trusted.remove(i);
+        }
+        c.trusted.push(Trusted { hash: token_hash(&c.totp, token), at: crate::sys::now_secs(), used: 0, from: from.to_string() });
+        true
+    });
+}
+
+/// Notes that the device with `token` came in now.
+pub(super) fn trusted_came(token: &str) {
+    edit(|c| {
+        let h = token_hash(&c.totp, token);
+        c.trusted.iter_mut().find(|t| t.hash == h).map(|t| t.used = crate::sys::now_secs()).is_some()
+    });
+}
+
+/// Which passwords remote access takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Passwords {
+    /// Only the lasting password (the one before one-time passwords, and still the default for it).
+    Lasting,
+    /// Only the one-time password: nobody comes back later with what they were told once.
+    OneTime,
+    /// Either.
+    Both,
+}
+
+impl Passwords {
+    pub const ALL: [Passwords; 3] = [Passwords::Lasting, Passwords::OneTime, Passwords::Both];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Passwords::Lasting => "lasting",
+            Passwords::OneTime => "one-time",
+            Passwords::Both => "both",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Passwords::Lasting => n!("Lasting"),
+            Passwords::OneTime => n!("One-time"),
+            Passwords::Both => n!("Both"),
+        }
+    }
+
+    pub(super) fn from_word(w: &str) -> Option<Passwords> {
+        Passwords::ALL.into_iter().find(|p| p.word() == w)
+    }
+
+    pub fn lasting(self) -> bool {
+        self != Passwords::OneTime
+    }
+
+    pub fn one_time(self) -> bool {
+        self != Passwords::Lasting
+    }
+}
+
+impl Config {
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "id": self.id, "token": self.token, "password": self.password, "relay": self.relay, "enabled": self.enabled, "ask": self.ask, "allow": self.allow, "lan": self.lan, "direct": self.direct, "punch": self.punch, "totp": self.totp, "passwords": self.passwords.word(), "one_time": self.one_time, "requests": self.requests, "from": self.from, "relay_key": self.relay_key, "relays": self.relays, "relay_keys": self.relay_keys, "cameras": self.cameras, "idle": self.idle, "trusted": self.trusted.iter().map(Trusted::json).collect::<Vec<_>>(), "proxy": self.proxy, "record": self.record, "ids": self.ids, "id_keys": self.id_keys.iter().map(|(i, k, at)| serde_json::json!({ "id": i, "key": k, "at": at })).collect::<Vec<_>>(), "auto_update": self.auto_update, "clip_way": self.clip_way, "files_way": self.files_way, "plain_wallpaper": self.plain_wallpaper, "headless": self.headless, "own_id": self.own_id, "team": self.team })
+    }
+
+    /// The rights and whether to ask, as the agent takes them (`--grant`).
+    pub fn grant(&self) -> u8 {
+        (self.allow & crate::grant::ALL) | if self.ask { crate::grant::ASK } else { 0 }
+    }
+
+    pub(super) fn from_json(v: &serde_json::Value) -> Option<Config> {
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        Some(Config {
+            id: s("id")?,
+            token: s("token")?,
+            password: s("password")?,
+            relay: s("relay").filter(|r| !r.trim().is_empty()).map(|r| crate::computers::relay_name(&r)).unwrap_or_else(default_relay),
+            enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            ask: v.get("ask").and_then(|x| x.as_bool()).unwrap_or(false),
+            allow: v.get("allow").and_then(|x| x.as_u64()).map_or(crate::grant::ALL, |a| a as u8 & crate::grant::ALL),
+            lan: v.get("lan").and_then(|x| x.as_bool()).unwrap_or(true),
+            // Off unless chosen, as a port open to the network is.
+            direct: v.get("direct").and_then(|x| x.as_bool()).unwrap_or(false),
+            // On, as with other remote desktops: it moves only sealed traffic, after the password.
+            punch: v.get("punch").and_then(|x| x.as_bool()).unwrap_or(true),
+            totp: s("totp").unwrap_or_default(),
+            // Settings from before one-time passwords keep taking the lasting one alone.
+            passwords: s("passwords").and_then(|w| Passwords::from_word(&w)).unwrap_or(Passwords::Lasting),
+            one_time: s("one_time").filter(|p| crate::net::looks_one_time(p)).unwrap_or_else(crate::net::new_one_time),
+            // Off unless chosen: anyone with the ID could ask.
+            requests: v.get("requests").and_then(|x| x.as_bool()).unwrap_or(false),
+            from: s("from").unwrap_or_default(),
+            relay_key: s("relay_key").unwrap_or_default(),
+            relays: v.get("relays").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|r| r.as_str()).map(crate::computers::relay_name).filter(|r| !r.is_empty()).take(8).collect()).unwrap_or_default(),
+            relay_keys: s("relay_keys").unwrap_or_default(),
+            cameras: v.get("cameras").and_then(|x| x.as_bool()).unwrap_or(false),
+            idle: v.get("idle").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            trusted: v.get("trusted").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(Trusted::from_json).collect()).unwrap_or_default(),
+            proxy: s("proxy").unwrap_or_default(),
+            // Off unless chosen.
+            record: v.get("record").and_then(|x| x.as_bool()).unwrap_or(false),
+            ids: s("ids").unwrap_or_default(),
+            id_keys: v
+                .get("id_keys")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|k| Some((k.get("id")?.as_str()?.to_string(), k.get("key")?.as_str()?.to_string(), k.get("at").and_then(|x| x.as_u64()).unwrap_or(0))))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            team: v.get("team").filter(|t| t.is_object()).cloned().unwrap_or_default(),
+            // On unless turned off: a computer nobody sits at would stay on an old release.
+            auto_update: v.get("auto_update").and_then(|x| x.as_bool()).unwrap_or(true),
+            clip_way: v.get("clip_way").and_then(|x| x.as_u64()).filter(|w| *w <= 2).unwrap_or(0) as u8,
+            files_way: v.get("files_way").and_then(|x| x.as_u64()).filter(|w| *w <= 2).unwrap_or(0) as u8,
+            plain_wallpaper: v.get("plain_wallpaper").and_then(|x| x.as_bool()).unwrap_or(false),
+            headless: v.get("headless").and_then(|x| x.as_bool()).unwrap_or(true),
+            own_id: v.get("own_id").and_then(|x| x.as_bool()).unwrap_or(false),
+        })
+    }
+}
+
+pub(super) fn default_relay() -> String {
+    DEFAULT_RELAY.into()
+}
+
+pub fn new_id() -> String {
+    // Nine digits, not starting with 0, to read out and type.
+    let b = random(9);
+    let mut s: String = b.iter().map(|x| char::from(b'0' + x % 10)).collect();
+    if s.starts_with('0') {
+        s.replace_range(0..1, "1");
+    }
+    s
+}
+
+/// Eight letters and digits without the ones that are read wrong (0 O 1 l I).
+pub fn new_password() -> String {
+    const SET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    random(8).iter().map(|x| SET[*x as usize % SET.len()] as char).collect()
+}
+
+/// Where the settings are on Unix: the user's settings folder, readable by the user only.
+#[cfg(any(not(windows), test))]
+pub fn file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_DIR.with(|d| d.borrow().clone()) {
+        return Some(d.join("remote-access.json"));
+    }
+    crate::hosts::config_dir().map(|d| d.join("remote-access.json"))
+}
+
+#[cfg(test)]
+thread_local!(pub static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) });
+
+/// On Windows the settings are a value under HKLM\SOFTWARE\sshremote: only administrators can
+/// write there, so a standard user cannot plant settings the service (SYSTEM) would trust.
+#[cfg(all(windows, not(test)))]
+mod machine {
+    use crate::sys::wide;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegGetValueW};
+
+    const KEY: &str = r"SOFTWARE\sshremote";
+    const VALUE: &str = "RemoteAccess";
+
+    /// The stored text; `Ok(None)` when there is none yet.
+    pub fn read() -> Result<Option<String>, String> {
+        let (key, value) = (wide(KEY), wide(VALUE));
+        let mut len: u32 = 0;
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) };
+        if r == 2 {
+            return Ok(None);
+        }
+        if r == 5 {
+            return Err(n!("only administrators can see them (they hold the password)").into());
+        }
+        if r != 0 {
+            return Err(crate::lang::fill(n!("the remote access settings could not be read (error {})"), &[&r]));
+        }
+        let mut buf = vec![0u16; len as usize / 2 + 1];
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as _, &mut len) };
+        if r != 0 {
+            return Err(crate::lang::fill(n!("the remote access settings could not be read (error {})"), &[&r]));
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Ok(Some(String::from_utf16_lossy(&buf[..n])))
+    }
+
+    /// Writes the settings under a key only Administrators and SYSTEM may open: it holds the
+    /// password, which no standard user should read.
+    pub fn write(text: &str) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+        use windows_sys::Win32::System::Registry::{HKEY, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegSetKeySecurity, RegSetValueExW};
+        let (key, value, data) = (wide(KEY), wide(VALUE), wide(text));
+        let sddl = wide("D:P(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)");
+        let mut sd = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(n!("the settings' permissions could not be made").into());
+        }
+        let mut h: HKEY = std::ptr::null_mut();
+        let r = unsafe {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, std::ptr::null(), &mut h, std::ptr::null_mut())
+        };
+        let result = if r != 0 {
+            Err(r)
+        } else {
+            // Also for a key an earlier version made with the permissions HKLM\SOFTWARE hands down.
+            let r = unsafe { RegSetKeySecurity(h, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd) };
+            let r = if r == 0 { unsafe { RegSetValueExW(h, value.as_ptr(), 0, REG_SZ, data.as_ptr() as _, (data.len() * 2) as u32) } } else { r };
+            unsafe { RegCloseKey(h) };
+            if r == 0 { Ok(()) } else { Err(r) }
+        };
+        unsafe { LocalFree(sd as _) };
+        result.map_err(|e| match e {
+            5 => n!("Changing remote access needs administrator rights").to_string(),
+            e => crate::lang::fill(n!("the remote access settings could not be saved (error {})"), &[&e]),
+        })
+    }
+}
+
+/// The stored settings: `Ok(None)` when there are none yet, `Err` when they cannot be read.
+pub fn stored() -> Result<Option<Config>, String> {
+    #[cfg(all(windows, not(test)))]
+    let text = machine::read()?;
+    #[cfg(any(not(windows), test))]
+    let text = match file() {
+        Some(f) if f.exists() => Some(std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?),
+        _ => None,
+    };
+    let Some(text) = text else { return Ok(None) };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| crate::lang::fill(n!("the remote access settings are damaged: {}"), &[&e]))?;
+    Config::from_json(&v).filter(|c| valid_id(&c.id)).map(Some).ok_or_else(|| n!("the remote access settings are damaged").into())
+}
+
+/// When [`recent`] last read the settings, from where, and what it found.
+static RECENT: Mutex<Option<(std::time::Instant, Option<PathBuf>, Option<Config>)>> = Mutex::new(None);
+
+/// [`recent`] with the team's policy over it: what remote access acts on (the window shows and
+/// keeps the computer's own settings).
+pub fn effective() -> Option<Config> {
+    recent().map(with_policy)
+}
+
+/// [`stored`] for the loops that wait on it: read again at most once a second, however often
+/// they ask (a burst of calls or of network questions included).
+pub fn recent() -> Option<Config> {
+    // Windows keeps them in one place for the whole machine.
+    #[cfg(all(windows, not(test)))]
+    let path: Option<PathBuf> = None;
+    #[cfg(any(not(windows), test))]
+    let path = file();
+    let mut last = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, from, c)) = &*last
+        && at.elapsed() < Duration::from_secs(1)
+        && *from == path
+    {
+        return c.clone();
+    }
+    let c = stored().ok().flatten();
+    *last = Some((std::time::Instant::now(), path, c.clone()));
+    c
+}
+
+/// New settings, not yet kept.
+pub fn fresh() -> Config {
+    Config {
+        id: new_id(),
+        token: hex(&random(16)),
+        password: new_password(),
+        relay: default_relay(),
+        enabled: false,
+        ask: false,
+        allow: crate::grant::ALL,
+        lan: true,
+        direct: false,
+        punch: true,
+        totp: String::new(),
+        // As other remote desktops start: a one-time password beside the lasting one.
+        passwords: Passwords::Both,
+        one_time: crate::net::new_one_time(),
+        requests: false,
+        from: String::new(),
+        relay_key: String::new(),
+        relays: Vec::new(),
+        relay_keys: String::new(),
+        cameras: false,
+        idle: 0,
+        trusted: Vec::new(),
+        proxy: String::new(),
+        record: false,
+        ids: String::new(),
+        id_keys: Vec::new(),
+        auto_update: true,
+        clip_way: 0,
+        files_way: 0,
+        plain_wallpaper: false,
+        headless: true,
+        own_id: false,
+        team: serde_json::Value::Null,
+    }
+}
+
+/// The stored settings, or new ones (off) when there are none or they cannot be read.
+pub fn load() -> Config {
+    stored().ok().flatten().unwrap_or_else(fresh)
+}
+
+/// The relay this computer uses, to reach others by ID through it too.
+pub fn relay() -> String {
+    stored().ok().flatten().map_or_else(default_relay, |c| c.relay)
+}
+
+/// macOS: what the login window's copy of remote access (run as root there, with the settings of
+/// the person who set it up) writes is handed to that person, who could not read or change it
+/// otherwise.
+pub(crate) fn hand_back(p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        // The file itself, opened as itself: a link put in its place is not followed.
+        if let Some(owner) = crate::hosts::config_dir().and_then(|d| std::fs::metadata(d).ok())
+            && owner.uid() != 0
+            && let Ok(f) = crate::sys::open_own(p, false)
+        {
+            let _ = std::os::unix::fs::fchown(&f, Some(owner.uid()), Some(owner.gid()));
+        }
+    }
+    let _ = p;
+}
+
+pub fn save(c: &Config) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    keep(c)
+}
+
+fn keep(c: &Config) -> Result<(), String> {
+    // The team is changed by `set_team` alone: a window's older copy of the settings keeps it.
+    let mut c = c.clone();
+    if let Ok(Some(now)) = stored() {
+        c.team = now.team;
+    }
+    write_config(&c)
+}
+
+/// Joins this computer's settings to a team (`team::client`), or out of one with null.
+pub fn set_team(team: serde_json::Value) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = stored()?.unwrap_or_else(fresh);
+    c.team = team;
+    write_config(&c)
+}
+
+fn write_config(c: &Config) -> Result<(), String> {
+    if c.password.trim().chars().count() < 8 {
+        return Err(n!("The password needs at least 8 characters").into());
+    }
+    let text = serde_json::to_string_pretty(&c.to_json()).map_err(|e| e.to_string())?;
+    let done = write_settings(&text);
+    // The loops that wait on the settings see these at once.
+    *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    done
+}
+
+fn write_settings(text: &str) -> Result<(), String> {
+    #[cfg(all(windows, not(test)))]
+    return machine::write(text);
+    #[cfg(any(not(windows), test))]
+    {
+        let f = file().ok_or(n!("no settings folder"))?;
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        // Readable by its user only: it holds the password.
+        crate::sys::write_whole(&f, text.as_bytes(), true, true).map_err(|e| format!("{}: {e}", f.display()))?;
+        hand_back(&f);
+        Ok(())
+    }
+}
+
+/// An ID a person chose: as `valid_id`, and not starting with 0 (as the relay keeps it). The relay
+/// says whether another computer has it already.
+pub fn own_id_ok(id: &str) -> bool {
+    valid_id(id) && !id.starts_with('0')
+}
+
+pub fn valid_id(id: &str) -> bool {
+    (6..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A viewer's address for an ID: `sshremote://ID@relay`.
+pub fn address(id: &str, relay: &str) -> String {
+    format!("sshremote://{}@{}", id.trim().replace(' ', ""), crate::computers::relay_name(relay))
+}

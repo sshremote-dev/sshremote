@@ -1410,7 +1410,7 @@ fn online_now(ctx: &egui::Context, address: &str) -> Option<bool> {
                     crate::computers::all().into_iter().filter_map(|c| Some((c.address.clone(), crate::net::Address::parse(&c.address)?))).take(50).collect();
                 let mut seen = std::collections::HashMap::new();
                 for (address, a) in ids {
-                    if let Ok(on) = crate::access::online(&a.id, &a.relay) {
+                    if let Ok(on) = crate::relaylink::online(&a.id, &a.relay) {
                         seen.insert(address, on);
                     }
                 }

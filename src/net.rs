@@ -25,7 +25,7 @@ const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Address {
     pub id: String,
-    /// As remote access keeps it: `host` or `host:port`, dialled by [`crate::access::dial`].
+    /// As remote access keeps it: `host` or `host:port`, dialled by [`crate::relaylink::dial`].
     pub relay: String,
     /// Whom it is reached for, when not this program's own person (a web gateway's visitor).
     pub for_whom: Option<std::net::IpAddr>,
@@ -35,7 +35,7 @@ impl Address {
     pub fn parse(s: &str) -> Option<Address> {
         let rest = s.strip_prefix("sshremote://")?.trim_end_matches('/');
         let (id, relay) = rest.split_once('@').unwrap_or((rest, crate::access::DEFAULT_RELAY));
-        let (host, _) = crate::access::relay_addr(relay);
+        let (host, _) = crate::relaylink::relay_addr(relay);
         (crate::access::valid_id(id) && !host.is_empty()).then(|| Address { id: id.into(), relay: crate::computers::relay_name(relay), for_whom: None })
     }
 }
@@ -1453,7 +1453,7 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         let Some(to) = d.to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
         let Ok(mut s) = TcpStream::connect_timeout(&to, Duration::from_millis(700)) else { continue };
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        if writeln!(s, "direct {}", addr.id).is_err() || !crate::access::line(&mut s).is_ok_and(|l| l == "ok") {
+        if writeln!(s, "direct {}", addr.id).is_err() || !crate::relaylink::line(&mut s).is_ok_and(|l| l == "ok") {
             continue;
         }
         let _ = s.set_read_timeout(Some(VERDICT_LIMIT + Duration::from_secs(15)));
@@ -1483,7 +1483,7 @@ pub struct Way {
 /// is turned away before a password is looked at.
 pub fn accept_direct(s: &mut TcpStream, id: &str) -> bool {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let asked = crate::access::line(s).ok();
+    let asked = crate::relaylink::line(s).ok();
     let ok = asked.as_deref().and_then(|l| l.strip_prefix("direct ")) == Some(id);
     ok && writeln!(s, "ok").is_ok()
 }
@@ -1516,7 +1516,7 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
 /// once and briefly (one that does not answer holds up none of the rest): a computer cannot make
 /// its viewers call on relays of its choosing every time.
 fn seen_at(addr: &Address, others: &[String]) -> Address {
-    if others.is_empty() || addr.for_whom.is_some() || crate::access::online(&addr.id, &addr.relay).unwrap_or(false) {
+    if others.is_empty() || addr.for_whom.is_some() || crate::relaylink::online(&addr.id, &addr.relay).unwrap_or(false) {
         return addr.clone();
     }
     let all: Vec<String> = others.iter().filter(|r| **r != addr.relay).take(7).cloned().collect();
@@ -1524,7 +1524,7 @@ fn seen_at(addr: &Address, others: &[String]) -> Address {
     for (i, r) in all.iter().enumerate() {
         let (tx, id, r) = (tx.clone(), addr.id.clone(), r.clone());
         std::thread::spawn(move || {
-            let _ = tx.send((i, crate::access::online(&id, &r).unwrap_or(false)));
+            let _ = tx.send((i, crate::relaylink::online(&id, &r).unwrap_or(false)));
         });
     }
     drop(tx);
@@ -1566,14 +1566,14 @@ pub fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWr
     // Dialled as remote access does: port 80 when the relay's own port is shut. For someone
     // else, a relay on this computer is told whom, so their calls are counted as theirs.
     let mut s = match addr.for_whom {
-        Some(whom) => crate::access::dial_for(&addr.relay, whom),
-        None => crate::access::dial(&addr.relay),
+        Some(whom) => crate::relaylink::dial_for(&addr.relay, whom),
+        None => crate::relaylink::dial(&addr.relay),
     }
     .map_err(|e| e.to_string())?;
     // A relay that never answers does not hold the viewer.
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     writeln!(s, "viewer {}", addr.id).map_err(|e| e.to_string())?;
-    match crate::access::line(&mut s).map_err(|e| e.to_string())?.as_str() {
+    match crate::relaylink::line(&mut s).map_err(|e| e.to_string())?.as_str() {
         "ok" => {}
         other => return Err(format!("relay: {other}")),
     }
@@ -1614,7 +1614,7 @@ pub fn sealed_pair_with(punch: bool, udp: bool) -> ((SealedReader, SealedWriter)
         std::thread::spawn(move || {
             for mut s in seen.incoming().flatten() {
                 std::thread::spawn(move || {
-                    if crate::access::line(&mut s).is_ok_and(|l| l == "seen") {
+                    if crate::relaylink::line(&mut s).is_ok_and(|l| l == "seen") {
                         let _ = writeln!(s, "unknown");
                         let mut b = [0u8; 16];
                         while matches!(s.read(&mut b), Ok(1..)) {}
@@ -2066,7 +2066,7 @@ mod tests {
             thread::spawn(move || {
                 while let Ok((mut s, _)) = l.accept() {
                     count.fetch_add(1, Ordering::SeqCst);
-                    if crate::access::line(&mut s).is_ok_and(|l| l == "viewer 482913075") && writeln!(s, "ok").is_ok() {
+                    if crate::relaylink::line(&mut s).is_ok_and(|l| l == "viewer 482913075") && writeln!(s, "ok").is_ok() {
                         thread::spawn(move || handshake_agent(s, pw, &now));
                     }
                 }

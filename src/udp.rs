@@ -819,7 +819,7 @@ impl Path {
     /// addresses (which no router changes) included.
     pub fn candidates(&mut self, relay: &str) -> Vec<SocketAddr> {
         let port = |s: &UdpSocket| s.local_addr().map_or(0, |a| a.port());
-        let (host, rport) = crate::access::relay_addr(relay);
+        let (host, rport) = crate::relaylink::relay_addr(relay);
         let servers: Vec<SocketAddr> = (host.as_str(), rport).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
         let server = servers.iter().find(|a| a.is_ipv4()).copied();
         self.local_relay = server.is_some_and(|s| s.ip().is_loopback());

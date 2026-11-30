@@ -1,4 +1,5 @@
-//! A computer's line to the relay, sealed (`access::run`): the computer says `secure E` (a fresh X25519 key),
+//! Reaching a relay (its own port, or HTTP on port 80), and a computer's line to it, sealed
+//! (`access::run`): the computer says `secure E` (a fresh X25519 key),
 //! the relay answers `secure E' S` (its own fresh key and its lasting one), and from then on each
 //! side's words go in frames of ChaCha20-Poly1305 under keys drawn (HKDF-SHA256) from both
 //! exchanges. Only the holder of S can read the computer's token or write the lines a computer
@@ -13,6 +14,8 @@ use sha2::Sha256;
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::Mutex;
+use std::time::Duration;
 
 /// The longest frame's words.
 pub const MOST: usize = 16 << 10;
@@ -160,7 +163,7 @@ impl Link {
         getrandom::getrandom(&mut secret).map_err(|e| io::Error::other(e.to_string()))?;
         let mine = keypair(secret);
         writeln!(s, "secure {}", hex(&mine.1))?;
-        let answer = match crate::access::line(&mut s) {
+        let answer = match line(&mut s) {
             Ok(a) => a,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(e),
             Err(_) => return Ok(Outcome::Older),
@@ -237,6 +240,132 @@ impl Write for Link {
     }
 }
 
+/// `relay.example` or `relay.example:7071` as host and port.
+pub fn relay_addr(relay: &str) -> (String, u16) {
+    match relay.trim().rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap_or(crate::net::RELAY_PORT)),
+        _ => (relay.trim().to_string(), crate::net::RELAY_PORT),
+    }
+}
+
+/// The relay, reached for someone else (a web gateway's visitor at `whom`): a relay on this
+/// computer takes their address from a web server here, so their calls count as theirs, not as
+/// all the gateway's visitors' together. Elsewhere it is dialled as for this person.
+pub fn dial_for(relay: &str, whom: std::net::IpAddr) -> io::Result<TcpStream> {
+    let (host, port) = relay_addr(relay);
+    let here = host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+    if !here {
+        return dial(relay);
+    }
+    let mut s = TcpStream::connect_timeout(&(host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()), port).into(), Duration::from_secs(4))?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write!(s, "GET /relay HTTP/1.1\r\nHost: {host}\r\nUpgrade: sshremote-relay\r\nConnection: Upgrade\r\nX-Real-IP: {}\r\n\r\n", whom.to_canonical())?;
+    let status = line(&mut s)?;
+    headers_end(&mut s)?;
+    if !status.contains(" 101") {
+        return Err(io::Error::other(format!("the relay did not take the visitor's address: {status}")));
+    }
+    s.set_read_timeout(None)?;
+    Ok(s)
+}
+
+/// Reads an HTTP answer's headers to the empty line that ends them: within 20 seconds and 16 KB
+/// (someone on the path could send them for ever, a byte at a time).
+fn headers_end(s: &mut impl Read) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let (mut b, mut in_line, mut total) = ([0u8; 1], 0usize, 0usize);
+    loop {
+        if start.elapsed() > Duration::from_secs(20) || total > 16 << 10 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "an answer whose headers do not end"));
+        }
+        if s.read(&mut b)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        total += 1;
+        match b[0] {
+            b'\n' if in_line == 0 => return Ok(()),
+            b'\n' => in_line = 0,
+            b'\r' => {}
+            _ => in_line += 1,
+        }
+    }
+}
+
+pub(crate) fn line(s: &mut impl Read) -> io::Result<String> {
+    // Byte by byte: what follows the line belongs to the handshake.
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    while out.len() < 256 {
+        if s.read(&mut b)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+        out.push(b[0]);
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The way that last reached each relay: its own port, or HTTP on port 80.
+static WAY: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// A connection to a relay. A port given is used as it is; without one, the relay's own port
+/// (7071) is tried first and then port 80 with an HTTP upgrade, which networks that let only
+/// web traffic out (and relays behind a web server) still pass.
+pub fn dial(relay: &str) -> io::Result<TcpStream> {
+    let explicit = relay.trim().rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
+    let (host, port) = relay_addr(relay);
+    // Through the proxy, when one is set.
+    let direct = |port: u16| crate::proxy::connect(&host, port, Duration::from_secs(4));
+    if explicit {
+        return direct(port);
+    }
+    let known = WAY.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == host).map(|(_, http)| *http);
+    let http = |host: &str| -> io::Result<TcpStream> {
+        let mut s = direct(80)?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        write!(s, "GET /relay HTTP/1.1\r\nHost: {host}\r\nUpgrade: sshremote-relay\r\nConnection: Upgrade\r\n\r\n")?;
+        let status = line(&mut s)?;
+        // The headers end with an empty line.
+        headers_end(&mut s)?;
+        if !status.contains(" 101") {
+            return Err(io::Error::other(crate::lang::fill(n!("{}:80 did not pass the relay through: {}"), &[&host, &status])));
+        }
+        s.set_read_timeout(None)?;
+        Ok(s)
+    };
+    let remember = |via_http: bool| {
+        let mut w = WAY.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|(h, _)| *h != host);
+        w.push((host.clone(), via_http));
+    };
+    let order = if known == Some(true) { [true, false] } else { [false, true] };
+    let mut err = io::Error::other("unreachable");
+    for via_http in order {
+        match if via_http { http(&host) } else { direct(port) } {
+            Ok(s) => {
+                remember(via_http);
+                return Ok(s);
+            }
+            Err(e) => err = e,
+        }
+    }
+    Err(io::Error::new(err.kind(), crate::lang::fill(n!("the relay {} (port {}, and 80): {}"), &[&host, &port, &err])))
+}
+
+/// Whether an ID is waiting at a relay now.
+pub fn online(id: &str, relay: &str) -> Result<bool, String> {
+    let mut s = dial(relay).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    writeln!(s, "status {id}").map_err(|e| e.to_string())?;
+    match line(&mut s).map_err(|e| e.to_string())?.as_str() {
+        "online" => Ok(true),
+        "offline" => Ok(false),
+        other => Err(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +402,35 @@ mod tests {
         assert!(relay.inn.open(&mut raw).is_err());
         // A point of small order is refused.
         assert!(answer(&[0; 32], &lasting, [5; 32]).is_none());
+    }
+
+    /// A web gateway's visitor is named to a relay on this computer, through the upgrade it
+    /// takes from a web server here, and the line goes on after it.
+    #[test]
+    fn a_visitor_is_named_to_a_relay_here() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = l.local_addr().unwrap().to_string();
+        let t = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut r, &mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                head.push(line.trim().to_string());
+            }
+            (&s).write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: sshremote-relay\r\n\r\n").unwrap();
+            let mut next = String::new();
+            std::io::BufRead::read_line(&mut r, &mut next).unwrap();
+            (head, next)
+        });
+        let mut s = dial_for(&relay, "2001:db8::7".parse().unwrap()).unwrap();
+        writeln!(s, "viewer 123456789").unwrap();
+        let (head, next) = t.join().unwrap();
+        assert!(head[0].starts_with("GET ") && head.iter().any(|h| h == "X-Real-IP: 2001:db8::7"), "{head:?}");
+        assert_eq!(next.trim(), "viewer 123456789");
     }
 }

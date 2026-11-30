@@ -135,7 +135,7 @@ impl App {
             a.looked = Some(std::time::Instant::now());
             let (id, relay) = (cfg.id.clone(), cfg.relay.clone());
             in_background(&a.online, &ONLINE_BUSY, ctx, move || {
-                let r = access::online(&id, &relay);
+                let r = crate::relaylink::online(&id, &relay);
                 (id, relay, r)
             });
             if !cfg.relays.is_empty() {
@@ -145,7 +145,7 @@ impl App {
                     let asked: Vec<_> = relays.into_iter().map(|r| {
                         let id = id.clone();
                         std::thread::spawn(move || {
-                            let on = access::online(&id, &r);
+                            let on = crate::relaylink::online(&id, &r);
                             (r, on)
                         })
                     }).collect();
