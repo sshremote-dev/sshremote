@@ -1005,22 +1005,19 @@ fn make_dir(dir: &Path) -> Result<(), String> {
     // computer's team key among them) opens to SYSTEM, the administrators and its owner alone.
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW};
+        use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
         use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION};
-        let sddl = crate::sys::wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)");
         let path = crate::sys::wide(&dir.to_string_lossy());
-        let mut sd = std::ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        let Ok(sd) = crate::sys::Descriptor::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)") else {
             return Err(format!("{}: the permissions could not be made", dir.display()));
-        }
+        };
         let (mut present, mut dacl, mut defaulted) = (0, std::ptr::null_mut::<ACL>(), 0);
-        let r = if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } == 0 {
+        let r = if unsafe { GetSecurityDescriptorDacl(sd.raw(), &mut present, &mut dacl, &mut defaulted) } == 0 {
             1
         } else {
             unsafe { SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) }
         };
-        unsafe { LocalFree(sd as _) };
+        drop(sd);
         if r != 0 {
             return Err(format!("{}: its permissions could not be set (error {r})", dir.display()));
         }

@@ -380,16 +380,11 @@ pub(super) fn shared_folder_ready() -> bool {
 /// Makes a folder (or an empty file) with this security descriptor; fails if anything is there.
 #[cfg(windows)]
 pub(super) fn win_create(path: &std::path::Path, folder: bool, sddl: &str) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
-    let (sddl, p) = (crate::sys::wide(sddl), crate::sys::wide(&path.to_string_lossy()));
-    let mut sd = std::ptr::null_mut();
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
-        return Err("the permissions could not be made".into());
-    }
-    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let p = crate::sys::wide(&path.to_string_lossy());
+    let sd = crate::sys::Descriptor::new(sddl).map_err(|_| "the permissions could not be made")?;
+    let sa = sd.attributes();
     let ok = unsafe {
         if folder {
             CreateDirectoryW(p.as_ptr(), &sa) != 0
@@ -399,7 +394,7 @@ pub(super) fn win_create(path: &std::path::Path, folder: bool, sddl: &str) -> Re
         }
     };
     let err = io::Error::last_os_error();
-    unsafe { LocalFree(sd as _) };
+    drop(sd);
     if ok { Ok(()) } else { Err(format!("{}: {err}", path.display())) }
 }
 

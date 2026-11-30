@@ -395,16 +395,10 @@ mod machine {
     /// Writes the settings under a key only Administrators and SYSTEM may open: it holds the
     /// password, which no standard user should read.
     pub fn write(text: &str) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
         use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
         use windows_sys::Win32::System::Registry::{HKEY, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegSetKeySecurity, RegSetValueExW};
         let (key, value, data) = (wide(KEY), wide(VALUE), wide(text));
-        let sddl = wide("D:P(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)");
-        let mut sd = std::ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
-            return Err(n!("the settings' permissions could not be made").into());
-        }
+        let sd = crate::sys::Descriptor::new("D:P(A;OICI;KA;;;BA)(A;OICI;KA;;;SY)").map_err(|_| n!("the settings' permissions could not be made"))?;
         let mut h: HKEY = std::ptr::null_mut();
         let r = unsafe {
             RegCreateKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, std::ptr::null(), &mut h, std::ptr::null_mut())
@@ -413,12 +407,12 @@ mod machine {
             Err(r)
         } else {
             // Also for a key an earlier version made with the permissions HKLM\SOFTWARE hands down.
-            let r = unsafe { RegSetKeySecurity(h, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd) };
+            let r = unsafe { RegSetKeySecurity(h, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd.raw()) };
             let r = if r == 0 { unsafe { RegSetValueExW(h, value.as_ptr(), 0, REG_SZ, data.as_ptr() as _, (data.len() * 2) as u32) } } else { r };
             unsafe { RegCloseKey(h) };
             if r == 0 { Ok(()) } else { Err(r) }
         };
-        unsafe { LocalFree(sd as _) };
+        drop(sd);
         result.map_err(|e| match e {
             5 => n!("Changing remote access needs administrator rights").to_string(),
             e => crate::lang::fill(n!("the remote access settings could not be saved (error {})"), &[&e]),

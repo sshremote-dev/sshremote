@@ -14,11 +14,8 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary,
     TokenSessionId,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -357,19 +354,8 @@ pub fn dispatch() -> Result<(), String> {
 /// Answers requests one connection at a time: "spawn PIPE_BASE CAPTURE" or "sas".
 fn serve() {
     // Administrators and SYSTEM only: the service can show and control the console as SYSTEM.
-    let sddl = wide("D:P(A;;GA;;;BA)(A;;GA;;;SY)");
-    let mut sd = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
-    } == 0
-    {
-        return;
-    }
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
+    let Ok(sd) = crate::sys::Descriptor::new("D:P(A;;GA;;;BA)(A;;GA;;;SY)") else { return };
+    let sa = sd.attributes();
     let name = wide(PIPE);
     // One instance, made first and kept: the name is never free between requests for another
     // program to take. One already there (someone else's) is waited out rather than shared.

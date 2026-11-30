@@ -12,17 +12,15 @@ use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND};
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// SDDL granting the pipe only to this user and SYSTEM. The default DACL would
 /// leave a non-elevated helper of an elevated session read-only access.
-fn user_only_sddl() -> Result<Vec<u16>, String> {
+fn user_only_sddl() -> Result<String, String> {
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -43,32 +41,16 @@ fn user_only_sddl() -> Result<Vec<u16>, String> {
         let n = (0..).take_while(|&i| *text.add(i) != 0).count();
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
         LocalFree(text as _);
-        Ok(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)").encode_utf16().chain([0]).collect())
+        Ok(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
     }
 }
 
-fn pipe(name: &str, access: u32, sddl: &[u16]) -> Result<File, String> {
+fn pipe(name: &str, access: u32, sddl: &str) -> Result<File, String> {
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    let mut sd = std::ptr::null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(format!("security descriptor: {}", io::Error::last_os_error()));
-    }
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
+    let sd = crate::sys::Descriptor::new(sddl).map_err(|e| format!("security descriptor: {e}"))?;
     // The first of its name (one made before by someone else is never joined).
-    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), access | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, &sa) };
-    unsafe { LocalFree(sd as _) };
+    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), access | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, &sd.attributes()) };
+    drop(sd);
     if h == INVALID_HANDLE_VALUE {
         return Err(format!("could not create {name}: {}", io::Error::last_os_error()));
     }

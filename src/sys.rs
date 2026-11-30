@@ -280,6 +280,43 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// A security descriptor made from its SDDL text, freed as it goes.
+#[cfg(windows)]
+pub struct Descriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Descriptor {
+    pub fn new(sddl: &str) -> std::io::Result<Descriptor> {
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        let text = wide(sddl);
+        let mut sd = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Descriptor(sd))
+    }
+
+    pub fn raw(&self) -> windows_sys::Win32::Security::PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    /// Attributes that give a new object this descriptor (used while it lives).
+    pub fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0 as _) };
+    }
+}
+
 #[cfg(any(windows, test))]
 /// One argument quoted the way the C runtime splits a command line: backslashes before a quote,
 /// and at the end before the closing quote, are doubled.
