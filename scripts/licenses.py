@@ -213,7 +213,7 @@ def main():
                 continue
             groups.setdefault(read(path), []).append(f"{name}: {rel}")
     # What the repository carries itself.
-    for rel, what in [("assets/fonts/LICENSE-phosphor.txt", "Phosphor icons (assets/fonts)"),
+    for rel, what in [("assets/fonts/LICENSE-phosphor.txt", "Phosphor icons (assets/fonts, web/app.js)"),
                       ("web/LICENSE-xterm.txt", "xterm.js and its fit addon (web)"),
                       ("assets/windows/LICENSE-usbmmidd.txt", "Amyuni's virtual display driver usbmmidd v2 (assets/windows, Windows screens added for a session)")]:
         groups.setdefault(read(os.path.join(ROOT, rel)), []).append(what)

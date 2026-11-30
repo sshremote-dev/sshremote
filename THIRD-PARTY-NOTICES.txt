@@ -5737,7 +5737,7 @@ You should have received a copy of the license along with this
 work.  If not, see <http://creativecommons.org/licenses/by-sa/4.0/>.
 
 ====================================================================================================
-Used by: Phosphor icons (assets/fonts)
+Used by: Phosphor icons (assets/fonts, web/app.js)
 ====================================================================================================
 
 Phosphor icon fonts (Phosphor.ttf, Phosphor-Fill.ttf), from Phosphor Icons (https://phosphoricons.com)

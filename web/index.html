@@ -40,7 +40,7 @@
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
   button, input, select, textarea { font: inherit; color: inherit; }
-  svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  svg.i { width: 17px; height: 17px; flex: none; fill: currentColor; }
   input[type=text], input[type=password], input:not([type]), textarea {
     background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 9px 11px; outline: none; min-width: 0;
   }
@@ -125,28 +125,53 @@
 
   /* ---- A connection ---- */
   #client { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); }
-  #bar { flex: none; height: 44px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  /* As the app's title bar: what it is and how far at the left, its controls against the right
+     edge, so that no figure that changes moves a button. */
+  #bar { flex: none; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); overflow: hidden; }
   #client.folded #bar { display: none; }
-  /* The name keeps its place; the state gives way, cut short, when the tools need the room. */
-  #who { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; overflow: hidden; padding: 0 6px; }
-  #who .dot { flex: none; }
-  #who b { flex: 0 0 auto; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
-  #limits { color: var(--warn); flex: none; }
-  #who span { flex: 0 1 auto; min-width: 0; color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #who { display: flex; align-items: center; gap: 8px; min-width: 104px; flex: 1 1 0; overflow: hidden; padding: 0 6px; }
+  #name { flex: 0 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #state { flex: 0 1 auto; min-width: 0; color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #state:empty { display: none; }
+  /* The round trip, in a place as wide as its widest words whatever it says now. */
+  #ms, #tabms { flex: none; display: inline-grid; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #ms::after, #tabms::after { content: attr(data-widest); height: 0; overflow: hidden; visibility: hidden; }
+  #ms { font-size: 12px; }
+  #tabms { font-size: 10px; text-align: center; }
+  #ms:empty, #tabms:empty { display: none; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: none; }
-  .dot.up { background: var(--good); } .dot.down { background: var(--bad); }
-  .seg { display: inline-flex; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: 2px; margin: 0 8px; }
-  .seg .btn { padding: 4px 12px; border-radius: 6px; }
-  .seg .btn.on { background: var(--raised); border-color: transparent; color: var(--fg); }
+  .dot.up { background: var(--good); } .dot.slow { background: var(--warn); } .dot.down, .dot.poor { background: var(--bad); }
+  #tools, #stools { display: flex; align-items: center; gap: 2px; flex: none; }
+  #bar .btn.icon { position: relative; width: 30px; height: 30px; padding: 0; color: var(--fg); }
+  #bar .btn.icon svg.i { width: 18px; height: 18px; }
+  #bar .btn.icon:disabled { color: var(--dim); }
+  #bar .btn.num { width: 24px; font-size: 13px; }
+  #bar .btn.rec { background: var(--bad-bg); border-color: var(--bad-line); color: var(--bad); }
+  #bar .btn.chip { height: 26px; padding: 0 8px; font-size: 12px; background: var(--sel); border-color: var(--sel-line); color: var(--fg); margin-right: 2px; }
+  #bar .btn.chip svg.i { width: 14px; height: 14px; }
+  #bar .count { position: absolute; top: -1px; right: -1px; }
+  #mode { height: 30px; padding: 0 8px; color: var(--fg); font-size: 13px; }
+  #mode svg.i:last-child { width: 12px; height: 12px; }
+  #limits { color: var(--warn); }
+  #bar .btn#limits { color: var(--warn); }
   .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; flex: none; }
   .grow { flex: 1; }
-  #tab { position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 20; display: none; align-items: center; gap: 6px;
+  #pin { display: none; }
+  /* Full screen: a small tab at the top edge, and the bar dropped over the picture in its place. */
+  #tab { position: fixed; top: 0; left: 50%; z-index: 20; display: none; align-items: center; gap: 6px; touch-action: none;
          padding: 1px 8px 2px; font-size: 11px; background: var(--panel); border: 1px solid var(--line); border-top: 0;
-         border-radius: 0 0 6px 6px; color: var(--fg); cursor: pointer; box-shadow: 0 4px 14px #0007; }
+         border-radius: 0 0 6px 6px; color: var(--fg); cursor: pointer; box-shadow: 0 4px 14px #0007; white-space: nowrap; }
   #tab:hover { border-color: var(--accent); }
   #tab .dot { width: 6px; height: 6px; }
   #tab svg.i { width: 11px; height: 11px; color: var(--dim); }
-  #client.folded #tab { display: inline-flex; }
+  #tabname { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+  #client.folded #tab, #client.dock.shown:not(.open) #tab { display: inline-flex; }
+  #client.dock #bar { position: fixed; top: 0; z-index: 20; display: none; width: max-content; max-width: calc(100vw - 8px); height: 38px;
+                      border: 1px solid var(--line); border-top: 0; border-radius: 0 0 var(--r) var(--r); box-shadow: 0 4px 16px #0007; }
+  #client.dock.open #bar { display: flex; }
+  #client.dock #who { flex: 0 1 auto; max-width: 240px; }
+  #client.dock #pin { display: inline-flex; }
+  #client:not(.dock) #pin.on { background: transparent; }
   #views { position: relative; flex: 1; min-height: 0; }
   .view { position: absolute; inset: 0; display: none; }
   .view.on { display: block; }
@@ -248,11 +273,10 @@
   .toast.bad { border-left-color: var(--warn); }
   .toast .btn { padding: 3px 8px; }
   @media (max-width: 760px) {
-    /* Icons only, the name as its dot, and the bar scrolls sideways if it must: nothing falls off. */
-    #who span, #who b, .seg .btn span, #bar .tx, #stools .btn span, .ftools .btn span { display: none; }
-    #bar { overflow-x: auto; scrollbar-width: none; }
-    #bar > * { flex-shrink: 0; }
-    .seg { margin: 0 4px; }
+    /* Icons only, and the name as its dot and round trip: nothing falls off. */
+    #name, #state, #mode span, .ftools .btn span { display: none; }
+    #who { min-width: 74px; }
+    #bar { padding: 0 4px; gap: 2px; }
     /* The folder's path on a line of its own. */
     .ftools { flex-wrap: wrap; }
     #path { order: 10; flex-basis: 100%; }
@@ -331,22 +355,20 @@
 
 <div id="client" hidden>
   <div id="bar">
-    <div id="who"><i class="dot" id="dot"></i><b id="name"></b><span id="state"></span></div>
-    <button class="btn icon" id="limits" hidden></button>
-    <div class="seg" role="tablist">
-      <button class="btn" data-view="term" title="Its terminal" data-t-title="Its terminal"><span data-t="Terminal">Terminal</span></button>
-      <button class="btn" data-view="screen" title="Its screen" data-t-title="Its screen"><span data-t="Screen">Screen</span></button>
-      <button class="btn" data-view="files" title="Its files" data-t-title="Its files"><span data-t="Files">Files</span></button>
+    <div id="who"><i class="dot" id="dot"></i><b id="name"></b><span id="ms"></span><span id="state"></span></div>
+    <div id="tools">
+      <button class="btn icon" id="limits" type="button" hidden></button>
+      <button class="btn" id="mode" type="button" title="What this pane shows of its connection; switching does not connect again" data-t-title="What this pane shows of its connection; switching does not connect again"></button>
+      <div id="stools"></div>
+      <button class="btn icon" id="bye" type="button" title="Close the connection" data-t-title="Close the connection"></button>
+      <span class="sep"></span>
+      <button class="btn icon" id="full" type="button" title="Full screen" data-t-title="Full screen"></button>
+      <button class="btn icon" id="pin" type="button"></button>
+      <button class="btn icon" id="fold" type="button" title="Fold the toolbar into a small tab" data-t-title="Fold the toolbar into a small tab"></button>
     </div>
-    <div id="stools" class="row" hidden></div>
-    <div class="grow"></div>
-    <button class="btn icon" id="full" title="Full screen" data-t-title="Full screen"></button>
-    <button class="btn icon" id="fold" title="Fold the toolbar into a small tab" data-t-title="Fold the toolbar into a small tab"></button>
-    <span class="sep"></span>
-    <button class="btn danger" id="bye" title="Close the connection" data-t-title="Close the connection"><span class="tx" data-t="Close">Close</span></button>
   </div>
   <div id="banner" hidden><span id="bannertext"></span><span class="grow"></span><button class="btn primary" id="again">Reconnect</button><button class="btn solid" id="home2" data-t="Close">Close</button></div>
-  <button id="tab" title="Show the toolbar" data-t-title="Show the toolbar"><i class="dot" id="tabdot"></i><span id="tabname"></span></button>
+  <button id="tab" title="Show the toolbar" data-t-title="Show the toolbar"><i class="dot" id="tabdot"></i><span id="tabname"></span><span id="tabms"></span></button>
   <div id="views">
     <div id="vterm" class="view"></div>
     <div id="vscreen" class="view"><canvas id="canvas" tabindex="-1"></canvas><textarea id="kbd" aria-label="Keyboard for the host" data-t-aria-label="Keyboard for the host" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea><div class="wait" id="swait"></div></div>

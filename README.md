@@ -370,7 +370,10 @@ clipboard (text, pictures and files: Ctrl+V on the screen pastes what is copied 
 picture copied there comes onto this clipboard), chat, sound and voice calls (WebCodecs), sharing one window or
 program, the computer menu (lock, restart, its keyboard kept out, its screen hidden), pause,
 lossless screenshots, recording, files dropped on the screen, the terminal below the screen, every
-screen of a host in a window of its own, two-step codes, and reconnecting by itself. Reached at
+screen of a host in a window of its own, two-step codes, and reconnecting by itself. Its toolbar is
+the app's, in the same order: the name and the round trip at the left, the view and the controls
+against the right edge (what does not fit goes into one menu), and in full screen a small tab at
+the top edge that drops the bar over the picture and can be pinned or dragged along. Reached at
 127.0.0.1 it answers only to this computer's own names (`localhost`, `127.0.0.1`, `[::1]`), so a
 page of another site whose name was turned to point there (DNS rebinding) gets nothing; a proxy
 on the same computer checks the name itself and sets `X-Real-IP` to the browser's address (nginx:
@@ -563,7 +566,8 @@ connected, so ending the connection and changing what they may do are always at 
 
 On Windows the settings live under `HKLM\SOFTWARE\sshremote`, which only administrators and
 SYSTEM can open, so setting it up or seeing the password needs administrator rights (the window
-asks for them then). The relay is its own small program, [sshremote-relay](https://github.com/sshremote-dev/sshremote-relay); the one this project runs is `relay.sshremote.dev` (before 0.10 it went by
+asks for them then; without them it still shows the ID, how remote access is doing and who is
+connected, as the service tells it). The relay is its own small program, [sshremote-relay](https://github.com/sshremote-dev/sshremote-relay); the one this project runs is `relay.sshremote.dev` (before 0.10 it went by
 `sshremote.dev`, which still reaches it and is read as the same relay), reached on TCP and UDP
 7071, or on port 80 through a web server when 7071 is shut.
 
