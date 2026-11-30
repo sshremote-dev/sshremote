@@ -162,7 +162,7 @@ impl Workspace {
         let mut shapes = Vec::new();
         // Each tab has its slot; the one being dragged along the bar floats under the pointer,
         // drawn over the others.
-        let floating = self.dragging.filter(|_| self.drag_out.is_none());
+        let floating = self.drag.tab.filter(|_| self.drag.out.is_none());
         let pointer_x = ui.input(|i| i.pointer.latest_pos()).map(|p| p.x);
         let float_painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tab-float"))).with_clip_rect(view);
         let mut draw: Vec<usize> = (first..first + shown).filter(|&t| Some(t) != floating).collect();
@@ -177,7 +177,7 @@ impl Workspace {
             let slide = egui::Id::unique(("tab-x", key));
             let rect = match (float, pointer_x) {
                 (true, Some(px)) => {
-                    let left = (px - self.grab_dx).clamp(view.left(), view.right() - fit);
+                    let left = (px - self.drag.grab_dx).clamp(view.left(), view.right() - fit);
                     ui.ctx().animate_value_with_time(slide, left, 0.0);
                     slot.translate(Vec2::new(left - slot.left(), 0.0))
                 }
@@ -199,7 +199,7 @@ impl Workspace {
             let r = ui.interact(slot, egui::Id::unique(("tab", t)), egui::Sense::click_and_drag());
             let x_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(20.0));
             let xr = ui.interact(x_rect, egui::Id::unique(("tab-close", t)), egui::Sense::click());
-            let hot = (r.hovered() || xr.hovered()) && self.dragging.is_none();
+            let hot = (r.hovered() || xr.hovered()) && self.drag.tab.is_none();
             if hot {
                 hovered = Some(t);
             }
@@ -241,10 +241,10 @@ impl Workspace {
                 self.select_tab(t);
             }
             if r.drag_started() {
-                self.dragging = Some(t);
-                self.drag_last = None;
+                self.drag.tab = Some(t);
+                self.drag.last = None;
                 self.select_tab(t);
-                self.grab_dx = r.interact_pointer_pos().map_or(fit / 2.0, |p| p.x - slot.left());
+                self.drag.grab_dx = r.interact_pointer_pos().map_or(fit / 2.0, |p| p.x - slot.left());
             }
             let mut tip = name;
             if let Some(ms) = rtt {
@@ -265,12 +265,12 @@ impl Workspace {
             }
         }
         for (r, tip) in shapes {
-            if self.dragging.is_none() {
+            if self.drag.tab.is_none() {
                 r.on_hover_text(tip);
             }
         }
         // A tab dragged over from another window: where it would go in.
-        if let Some(at) = self.drop_hint {
+        if let Some(at) = self.drag.hint {
             let x = if at < first {
                 view.left()
             } else if at < first + shown {
@@ -289,8 +289,8 @@ impl Workspace {
         // Where the tabs are on the screen, in pixels, for drops from windows on other monitors.
         let ctx = ui.ctx().clone();
         let on_screen = |r: Rect| Rect::from_min_max(screen_point(&ctx, r.min), screen_point(&ctx, r.max));
-        self.strip_screen = on_screen(view);
-        self.tabs_screen = rects.iter().map(|r| if r.is_finite() && r.is_positive() { on_screen(*r) } else { Rect::NOTHING }).collect();
+        self.drag.strip = on_screen(view);
+        self.drag.tabs = rects.iter().map(|r| if r.is_finite() && r.is_positive() { on_screen(*r) } else { Rect::NOTHING }).collect();
         if over {
             if !cramped && ui.add(tool_button(ic::CARET_RIGHT, false)).on_hover_text(t!("Scroll the tabs")).clicked() {
                 self.tab_first += 1;
@@ -339,16 +339,16 @@ impl Workspace {
     /// A tab being dragged: along the bar it changes places with the others; away from the bar
     /// the app shows where it would go, and takes it there when let go.
     pub(super) fn drag_tab(&mut self, ui: &egui::Ui, rects: &[Rect]) {
-        let Some(d) = self.dragging else { return };
+        let Some(d) = self.drag.tab else { return };
         let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released() || !i.pointer.any_down()));
         // Let go outside the window, the pointer may be gone in the same frame: where it was last.
         if let Some(p) = pos {
-            self.drag_last = Some(p);
+            self.drag.last = Some(p);
         }
-        let Some(p) = pos.or(self.drag_last) else {
+        let Some(p) = pos.or(self.drag.last) else {
             if released {
-                self.dragging = None;
-                self.drag_out = None;
+                self.drag.tab = None;
+                self.drag.out = None;
             }
             return;
         };
@@ -356,21 +356,21 @@ impl Workspace {
         let away = p.y > super::chrome::HEIGHT + 40.0 || p.y < -20.0 || p.x < -20.0 || p.x > size.x + 20.0;
         let at = screen_point(ui.ctx(), p);
         if released {
-            self.dragging = None;
-            self.drag_out = None;
+            self.drag.tab = None;
+            self.drag.out = None;
             if away && d < self.tabs.len() {
-                self.dropped = Some((d, at));
+                self.drag.dropped = Some((d, at));
             }
             return;
         }
-        self.drag_out = away.then_some(at);
+        self.drag.out = away.then_some(at);
         if away {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             return;
         }
         // It changes places once the middle of the floating tab passes into another's slot.
         let width = rects.get(d).map_or(0.0, |r| r.width());
-        let middle = p.x - self.grab_dx + width / 2.0;
+        let middle = p.x - self.drag.grab_dx + width / 2.0;
         if let Some(to) = rects.iter().position(|r| middle >= r.left() && middle < r.right())
             && to != d
             && d < self.tabs.len()
@@ -378,7 +378,7 @@ impl Workspace {
             let tab = self.tabs.remove(d);
             self.tabs.insert(to, tab);
             self.current = to;
-            self.dragging = Some(to);
+            self.drag.tab = Some(to);
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }

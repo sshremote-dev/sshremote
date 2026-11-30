@@ -323,45 +323,19 @@ pub(super) struct Workspace {
     told: Vec<u64>,
     /// The width the active pane's controls took last frame, to know when they must fold.
     controls_w: f32,
-    /// The tab being dragged (to a new place, or out into a window of its own).
-    dragging: Option<usize>,
-    /// Where the dragged tab was grabbed, from its left edge, so it follows the pointer from there.
-    grab_dx: f32,
-    /// Where the pointer was last while dragging a tab.
-    drag_last: Option<Pos2>,
+    /// Tabs dragged from this window and into it.
+    pub(super) drag: TabDrag,
     /// The pane and mode the controls were last measured for (they are measured again when
     /// another pane or mode may fit where these did not).
     measured_for: Option<(u64, PaneMode)>,
-    /// The dragged tab is away from this bar: where the pointer is on the screen.
-    pub(super) drag_out: Option<Pos2>,
-    /// The host's other screens asked for, for the app to open in windows of their own; and the
-    /// screen this window shows, to put it on the matching monitor here.
-    pub(super) spread: Vec<Spread>,
-    pub(super) spread_from: Option<usize>,
-    /// Where the host's screens lie beside each other (its cameras apart), for the spread asked.
-    pub(super) spread_layout: Vec<Option<(i32, i32)>>,
-    /// The pane the spread asked came from.
-    pub(super) spread_source: Option<SpreadSource>,
-    /// Full screen on all monitors: the windows showing one host's screens together share this.
-    pub(super) group: Option<u64>,
-    /// This window was opened for such a group, and closes when it ends.
-    pub(super) group_member: bool,
-    /// Full screen ended here while in a group: the app ends it in the group's other windows.
-    pub(super) group_left: bool,
-    /// The group ended elsewhere: this window leaves full screen too, or closes if opened for it.
-    pub(super) leave_group: bool,
+    /// The host's other screens asked for, in windows of their own.
+    pub(super) spreading: Spreading,
+    /// Full screen on all monitors, shared by the windows showing one host's screens.
+    pub(super) full_group: FullGroup,
     /// Panes showing one host's screens side by side in a tab: full screen keeps them together.
     beside: Vec<u64>,
     /// Frames to wait before full screen (the window is being moved to its monitor first).
     full_later: Option<u32>,
-    /// A tab let go away from this bar, and where on the screen: the app moves it into the
-    /// window whose tabs it was dropped on, or into a window of its own.
-    pub(super) dropped: Option<(usize, Pos2)>,
-    /// The tab strip and each tab on the screen last frame, for tabs dropped from other windows.
-    pub(super) strip_screen: Rect,
-    pub(super) tabs_screen: Vec<Rect>,
-    /// Where a tab dragged over from another window would go in: the app sets it each frame.
-    pub(super) drop_hint: Option<usize>,
     /// The mode drop-down's width last frame, and whether it shows its icon only.
     mode_w: f32,
     mode_compact: bool,
@@ -392,6 +366,48 @@ pub(super) struct Workspace {
     scrolled_for: Option<(usize, usize)>,
 }
 
+/// Tabs dragged from this window and into it.
+pub(super) struct TabDrag {
+    /// The tab being dragged (to a new place, or out into a window of its own).
+    tab: Option<usize>,
+    /// Where the dragged tab was grabbed, from its left edge, so it follows the pointer from there.
+    grab_dx: f32,
+    /// Where the pointer was last while dragging a tab.
+    last: Option<Pos2>,
+    /// The dragged tab is away from this bar: where the pointer is on the screen.
+    pub(super) out: Option<Pos2>,
+    /// A tab let go away from this bar, and where on the screen: the app moves it into the
+    /// window whose tabs it was dropped on, or into a window of its own.
+    pub(super) dropped: Option<(usize, Pos2)>,
+    /// The tab strip and each tab on the screen last frame, for tabs dropped from other windows.
+    pub(super) strip: Rect,
+    pub(super) tabs: Vec<Rect>,
+    /// Where a tab dragged over from another window would go in: the app sets it each frame.
+    pub(super) hint: Option<usize>,
+}
+
+/// The host's other screens asked for, for the app to open in windows of their own; and the
+/// screen this window shows, to put it on the matching monitor here.
+pub(super) struct Spreading {
+    pub(super) asked: Vec<Spread>,
+    pub(super) from: Option<usize>,
+    /// Where the host's screens lie beside each other (its cameras apart), for the spread asked.
+    pub(super) layout: Vec<Option<(i32, i32)>>,
+    /// The pane the spread asked came from.
+    pub(super) source: Option<SpreadSource>,
+}
+
+/// Full screen on all monitors: the windows showing one host's screens together share it.
+pub(super) struct FullGroup {
+    pub(super) id: Option<u64>,
+    /// This window was opened for such a group, and closes when it ends.
+    pub(super) member: bool,
+    /// Full screen ended here while in a group: the app ends it in the group's other windows.
+    pub(super) left: bool,
+    /// The group ended elsewhere: this window leaves full screen too, or closes if opened for it.
+    pub(super) leave: bool,
+}
+
 /// A tab's width: as wide as fits, between these; past the narrowest the tabs scroll.
 const TAB_MAX: f32 = 220.0;
 const TAB_MIN: f32 = 120.0;
@@ -420,25 +436,12 @@ impl Workspace {
             palette: None,
             told: Vec::new(),
             controls_w: 260.0,
-            dragging: None,
-            grab_dx: 0.0,
-            drag_last: None,
+            drag: TabDrag { tab: None, grab_dx: 0.0, last: None, out: None, dropped: None, strip: Rect::NOTHING, tabs: Vec::new(), hint: None },
             measured_for: None,
-            drag_out: None,
-            spread: Vec::new(),
-            spread_from: None,
-            spread_layout: Vec::new(),
-            spread_source: None,
-            group: None,
-            group_member: false,
-            group_left: false,
-            leave_group: false,
+            spreading: Spreading { asked: Vec::new(), from: None, layout: Vec::new(), source: None },
+            full_group: FullGroup { id: None, member: false, left: false, leave: false },
             beside: Vec::new(),
             full_later: None,
-            dropped: None,
-            strip_screen: Rect::NOTHING,
-            tabs_screen: Vec::new(),
-            drop_hint: None,
             mode_w: 150.0,
             mode_compact: false,
             title: String::new(),
@@ -483,9 +486,9 @@ impl Workspace {
     /// The group of windows in full screen on all monitors ended: out of full screen, or closed
     /// if this window was opened for it.
     fn end_group(&mut self, ctx: &egui::Context) {
-        self.group = None;
+        self.full_group.id = None;
         self.full.monitor = None;
-        if std::mem::take(&mut self.group_member) {
+        if std::mem::take(&mut self.full_group.member) {
             self.close_all();
         } else if self.full.on {
             self.set_full(ctx, false);
@@ -557,7 +560,7 @@ impl Workspace {
     #[cfg_attr(not(feature = "remote"), allow(unreachable_code, unused_variables))]
     fn spread_instead(&mut self) -> bool {
         // Its screens already side by side here (chosen so) stay so, on one monitor.
-        if self.group.is_some() || !super::dock::all_monitors() || self.order(self.current).iter().all(|id| self.beside.contains(id)) {
+        if self.full_group.id.is_some() || !super::dock::all_monitors() || self.order(self.current).iter().all(|id| self.beside.contains(id)) {
             return false;
         }
         let Some(i) = self.active_id().and_then(|a| self.index(a)) else { return false };
@@ -805,7 +808,7 @@ impl Workspace {
         }
         if let Some(ti) = emptied {
             self.tabs.remove(ti);
-            (self.dragging, self.dropped, self.drag_out) = (None, None, None);
+            (self.drag.tab, self.drag.dropped, self.drag.out) = (None, None, None);
             if ti < self.current {
                 self.current -= 1;
             }
@@ -852,7 +855,7 @@ impl Workspace {
     }
 
     pub(super) fn dragging_tab(&self) -> Option<usize> {
-        self.dragging
+        self.drag.tab
     }
 
     pub(super) fn tabs_len(&self) -> usize {
@@ -1364,8 +1367,8 @@ impl Workspace {
         if !self.full.set(ctx, on) {
             return;
         }
-        if !on && self.group.is_some() {
-            self.group_left = true;
+        if !on && self.full_group.id.is_some() {
+            self.full_group.left = true;
         }
         if on {
             self.dock.greet(ctx.input(|i| i.time));
@@ -1471,13 +1474,13 @@ impl Workspace {
                 && std::mem::take(&mut r.screens.spread_asked)
             {
                 let (n, shown) = r.monitors();
-                self.spread_layout = r.screen_places();
-                self.spread_source = Some(SpreadSource { pane: p.id, target: p.target.clone(), label: p.label.clone(), ssh_cmd: p.ssh_cmd.clone(), places: r.screen_places(), sizes: r.screen_sizes() });
+                self.spreading.layout = r.screen_places();
+                self.spreading.source = Some(SpreadSource { pane: p.id, target: p.target.clone(), label: p.label.clone(), ssh_cmd: p.ssh_cmd.clone(), places: r.screen_places(), sizes: r.screen_sizes() });
                 for m in (0..n).filter(|m| *m != shown) {
                     let launch = Launch::Agent { target: p.target.clone(), label: t!("{} \u{00b7} screen {}", p.label, m + 1), ssh_cmd: p.ssh_cmd.clone(), mode: PaneMode::Screen };
-                    self.spread.push(Spread { launch, prefs: r.prefs_on(m as u8), screen: m });
+                    self.spreading.asked.push(Spread { launch, prefs: r.prefs_on(m as u8), screen: m });
                 }
-                self.spread_from = Some(shown);
+                self.spreading.from = Some(shown);
             }
         }
     }
@@ -1485,7 +1488,7 @@ impl Workspace {
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, grabbed: Vec<(u32, bool)>) -> Out {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
-        if std::mem::take(&mut self.leave_group) {
+        if std::mem::take(&mut self.full_group.leave) {
             self.end_group(&ctx);
         }
         if self.tabs.is_empty() {
@@ -1507,8 +1510,8 @@ impl Workspace {
         let mut remote_action: Option<(u64, remote::Deferred)> = None;
         if self.full.follow_system(&ctx) {
             self.left_full();
-            if self.group.is_some() {
-                self.group_left = true;
+            if self.full_group.id.is_some() {
+                self.full_group.left = true;
             }
         }
         // A tab come to the front (or a program opened) in full screen that it would hide.

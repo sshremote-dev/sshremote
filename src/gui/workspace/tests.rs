@@ -684,10 +684,10 @@ fn tab_pictures() {
     }
     h.snap.save(&h.ctx, h.size, &dir.join("tab_drag_float.png"));
     h.frame(vec![press(a + Vec2::new(132.0, 0.0), false)]);
-    h.w.drop_hint = Some(2);
+    h.w.drag.hint = Some(2);
     h.frame(Vec::new());
     h.snap.save(&h.ctx, h.size, &dir.join("tab_drop_hint.png"));
-    h.w.drop_hint = None;
+    h.w.drag.hint = None;
     let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)), ..Default::default() };
     let w = &mut h.w;
     h.snap.frame(&h.ctx, input, |ui| {
@@ -738,10 +738,10 @@ fn tabs_drag_to_reorder_and_tear_off() {
     for k in 1..=8 {
         h.frame(vec![Event::PointerMoved(a + Vec2::new(0.0, 40.0 * k as f32))]);
     }
-    assert_eq!(h.w.drag_out, Some(a + Vec2::new(0.0, 320.0)), "out while held");
+    assert_eq!(h.w.drag.out, Some(a + Vec2::new(0.0, 320.0)), "out while held");
     h.frame(vec![press(a + Vec2::new(0.0, 320.0), false)]);
-    assert_eq!(h.w.dropped, Some((1, a + Vec2::new(0.0, 320.0))), "let go away from the bar");
-    assert_eq!(h.w.drag_out, None);
+    assert_eq!(h.w.drag.dropped, Some((1, a + Vec2::new(0.0, 320.0))), "let go away from the bar");
+    assert_eq!(h.w.drag.out, None);
     assert_eq!(names(&h.w), ["second", "first"], "the app takes it from here");
     h.w.close_all();
 }
@@ -1016,7 +1016,7 @@ fn a_drag_let_go_outside_ends() {
     let out = a + Vec2::new(0.0, 360.0);
     h.frame(vec![press(out, false), Event::PointerGone]);
     assert_eq!(h.w.dragging_tab(), None, "the drag ended");
-    assert!(h.w.dropped.is_some(), "and the tab was let go away from the bar");
+    assert!(h.w.drag.dropped.is_some(), "and the tab was let go away from the bar");
     h.w.close_all();
 }
 
@@ -1510,9 +1510,9 @@ fn all_screens_open_each_in_a_window_of_its_own() {
         h.frame(Vec::new());
     }
     h.item("All its screens, a window each");
-    assert_eq!(h.w.spread.len(), 1, "one other screen");
-    assert_eq!((h.w.spread[0].screen, h.w.spread_from), (1, Some(0)));
-    let s = h.w.spread.pop().unwrap();
+    assert_eq!(h.w.spreading.asked.len(), 1, "one other screen");
+    assert_eq!((h.w.spreading.asked[0].screen, h.w.spreading.from), (1, Some(0)));
+    let s = h.w.spreading.asked.pop().unwrap();
     let mut other = Harness::new();
     other.w.add_with(s.launch, s.prefs, PaneStart::default());
     other.until("connected", |w| live(w, 0));
@@ -1582,26 +1582,26 @@ fn full_screen_uses_all_my_monitors_for_a_host_with_several_screens() {
     let ctx = h.ctx.clone();
     h.w.set_full(&ctx, true);
     assert!(!h.w.full.on, "not full screen on one monitor");
-    assert_eq!((h.w.spread.len(), h.w.spread_from), (0, None), "asked of the pane, gathered next frame");
+    assert_eq!((h.w.spreading.asked.len(), h.w.spreading.from), (0, None), "asked of the pane, gathered next frame");
     h.frame(Vec::new());
-    assert_eq!((h.w.spread.len(), h.w.spread_from), (1, Some(0)));
-    assert_eq!(h.w.spread_layout, [Some((0, 0)), Some((1280, 0))], "two 1280-wide screens side by side");
+    assert_eq!((h.w.spreading.asked.len(), h.w.spreading.from), (1, Some(0)));
+    assert_eq!(h.w.spreading.layout, [Some((0, 0)), Some((1280, 0))], "two 1280-wide screens side by side");
     // The host's left screen goes on the monitor at the left here (its number 1).
     let locals = crate::sys::monitors();
-    let pairs = crate::gui::dock::pair(&h.w.spread_layout, &locals);
+    let pairs = crate::gui::dock::pair(&h.w.spreading.layout, &locals);
     assert_eq!(pairs.iter().map(|p| p.map(|l| locals[l].index)).collect::<Vec<_>>(), [Some(1), Some(0)]);
     // What the app does: the window joins a group and goes full screen on its monitor.
-    h.w.spread.clear();
-    h.w.group = Some(7);
+    h.w.spreading.asked.clear();
+    h.w.full_group.id = Some(7);
     h.w.full_on(&ctx, 1);
     h.until("full screen", |w| w.full.on);
     assert_eq!(h.w.full.monitor, Some(1));
     // Out of full screen here: the app is told, to end it in the group's other windows.
     h.w.set_full(&ctx, false);
-    assert!(h.w.group_left && !h.w.full.on);
+    assert!(h.w.full_group.left && !h.w.full.on);
     // A window opened for the group closes when it ends.
-    h.w.group_member = true;
-    h.w.leave_group = true;
+    h.w.full_group.member = true;
+    h.w.full_group.leave = true;
     h.until("closed", |w| w.panes.is_empty());
     crate::sys::TEST_MONITORS.with(|t| *t.borrow_mut() = None);
 }
@@ -1622,13 +1622,13 @@ fn screens_beyond_the_monitors_here_share_the_last_one_side_by_side() {
     let ctx = h.ctx.clone();
     h.w.set_full(&ctx, true);
     h.frame(Vec::new());
-    assert_eq!((h.w.spread.len(), h.w.spread_from), (2, Some(0)), "its two other screens to place");
+    assert_eq!((h.w.spreading.asked.len(), h.w.spreading.from), (2, Some(0)), "its two other screens to place");
     let locals = crate::sys::monitors();
-    let to: Vec<Option<usize>> = crate::gui::dock::assign(&h.w.spread_layout, &locals).into_iter().map(|l| l.map(|l| locals[l].index)).collect();
+    let to: Vec<Option<usize>> = crate::gui::dock::assign(&h.w.spreading.layout, &locals).into_iter().map(|l| l.map(|l| locals[l].index)).collect();
     assert_eq!(to, [Some(1), Some(0), Some(0)], "the left one on the left monitor, the other two on the right");
     // What the app does with the two bound for the right monitor: one window, side by side.
-    let source = h.w.spread_source.clone().expect("where the spread came from");
-    let mut spread: Vec<Spread> = std::mem::take(&mut h.w.spread);
+    let source = h.w.spreading.source.clone().expect("where the spread came from");
+    let mut spread: Vec<Spread> = std::mem::take(&mut h.w.spreading.asked);
     let first = spread.remove(0);
     let mut other = Harness::new();
     other.w.add_with(first.launch, first.prefs, PaneStart::default());

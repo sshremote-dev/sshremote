@@ -1337,29 +1337,29 @@ impl App {
     /// monitors"; leaving full screen in one of them ends it in all. With one, they open side by side.
     #[cfg_attr(not(feature = "remote"), allow(unreachable_code, unused_variables))]
     fn spread_screens(&mut self, ctx: &egui::Context, w: &mut workspace::Workspace) {
-        if w.spread.is_empty() {
+        if w.spreading.asked.is_empty() {
             return;
         }
         let locals = crate::sys::monitors();
         let full = locals.len() > 1;
-        let places = dock::assign(&w.spread_layout, &locals);
+        let places = dock::assign(&w.spreading.layout, &locals);
         let target = |screen: usize| places.get(screen).copied().flatten().map(|l| locals[l]).filter(|_| full);
         self.windows_made += 1;
         let group = self.windows_made;
         // The screens bound for one monitor: one window there, side by side in it.
         let mut windows: Vec<(Option<crate::sys::Local>, Vec<workspace::Spread>)> = Vec::new();
-        for s in w.spread.drain(..) {
+        for s in w.spreading.asked.drain(..) {
             let to = target(s.screen);
             match windows.iter_mut().find(|(m, _)| to.is_some() && m.map(|m| m.index) == to.map(|t| t.index)) {
                 Some((_, list)) => list.push(s),
                 None => windows.push((to, vec![s])),
             }
         }
-        let source = w.spread_source.take();
-        if let Some(shown) = w.spread_from.take()
+        let source = w.spreading.source.take();
+        if let Some(shown) = w.spreading.from.take()
             && let Some(m) = target(shown)
         {
-            w.group = Some(group);
+            w.full_group.id = Some(group);
             w.full_on(ctx, m.index);
             if let Some(k) = windows.iter().position(|(t, _)| t.is_some_and(|t| t.index == m.index))
                 && let Some(source) = &source
@@ -1379,7 +1379,7 @@ impl App {
                 screen.beside_spread(source, s.screen, list);
             }
             if let Some(m) = to {
-                (screen.group, screen.group_member) = (Some(group), true);
+                (screen.full_group.id, screen.full_group.member) = (Some(group), true);
                 screen.full_on(ctx, m.index);
             }
             self.windows_made += 1;
@@ -1392,13 +1392,13 @@ impl App {
     fn end_groups(&mut self) {
         let mut ended = Vec::new();
         let mut note = |w: &mut workspace::Workspace| {
-            if std::mem::take(&mut w.group_left)
-                && let Some(g) = w.group.take()
+            if std::mem::take(&mut w.full_group.left)
+                && let Some(g) = w.full_group.id.take()
             {
                 ended.push(g);
-                if w.group_member {
-                    w.leave_group = true;
-                    w.group = Some(g);
+                if w.full_group.member {
+                    w.full_group.leave = true;
+                    w.full_group.id = Some(g);
                 }
             }
         };
@@ -1412,13 +1412,13 @@ impl App {
             return;
         }
         if let Screen::Work(w) = &mut self.screen
-            && w.group.is_some_and(|g| ended.contains(&g))
+            && w.full_group.id.is_some_and(|g| ended.contains(&g))
         {
-            w.leave_group = true;
+            w.full_group.leave = true;
         }
         for (_, w, _) in &mut self.windows {
-            if w.group.is_some_and(|g| ended.contains(&g)) {
-                w.leave_group = true;
+            if w.full_group.id.is_some_and(|g| ended.contains(&g)) {
+                w.full_group.leave = true;
             }
         }
     }
@@ -1453,23 +1453,23 @@ impl App {
         {
             let mut all = self.workspaces();
             for (_, w) in all.iter_mut() {
-                w.drop_hint = None;
+                w.drag.hint = None;
             }
-            let Some(s) = all.iter().position(|(_, w)| w.drag_out.is_some() || w.dropped.is_some()) else { return };
-            let dropped = all[s].1.dropped.take();
-            let Some(point) = dropped.map(|d| d.1).or(all[s].1.drag_out) else { return };
-            let over = all.iter().enumerate().position(|(i, (_, w))| i != s && w.strip_screen.expand2(Vec2::new(8.0, 10.0)).contains(point));
+            let Some(s) = all.iter().position(|(_, w)| w.drag.out.is_some() || w.drag.dropped.is_some()) else { return };
+            let dropped = all[s].1.drag.dropped.take();
+            let Some(point) = dropped.map(|d| d.1).or(all[s].1.drag.out) else { return };
+            let over = all.iter().enumerate().position(|(i, (_, w))| i != s && w.drag.strip.expand2(Vec2::new(8.0, 10.0)).contains(point));
             let at = |w: &workspace::Workspace| {
-                let shown: Vec<(usize, &Rect)> = w.tabs_screen.iter().enumerate().filter(|(_, r)| r.is_positive()).collect();
+                let shown: Vec<(usize, &Rect)> = w.drag.tabs.iter().enumerate().filter(|(_, r)| r.is_positive()).collect();
                 match shown.iter().find(|(_, r)| r.center().x > point.x) {
                     Some((i, _)) => *i,
-                    None => shown.last().map_or(w.tabs_screen.len(), |(i, _)| i + 1),
+                    None => shown.last().map_or(w.drag.tabs.len(), |(i, _)| i + 1),
                 }
             };
             match (dropped, over) {
                 (None, Some(o)) => {
                     let hint = at(all[o].1);
-                    all[o].1.drop_hint = Some(hint);
+                    all[o].1.drag.hint = Some(hint);
                 }
                 (None, None) => {
                     let t = all[s].1.dragging_tab().unwrap_or(0);
@@ -1775,22 +1775,22 @@ mod tests {
                 app.other_windows(ui.ctx(), Vec::new(), &mut Vec::new());
             });
         }
-        let strip = app.windows[0].1.strip_screen;
+        let strip = app.windows[0].1.drag.strip;
         assert!(strip.is_positive(), "the other window's tabs are known");
-        main(&mut app).drag_out = Some(strip.left_center() + Vec2::new(4.0, 0.0));
+        main(&mut app).drag.out = Some(strip.left_center() + Vec2::new(4.0, 0.0));
         app.tab_drags(&ctx);
-        assert_eq!(app.windows[0].1.drop_hint, Some(0), "shown going in before its tab");
-        main(&mut app).drag_out = None;
-        main(&mut app).dropped = Some((0, strip.left_center() + Vec2::new(4.0, 0.0)));
+        assert_eq!(app.windows[0].1.drag.hint, Some(0), "shown going in before its tab");
+        main(&mut app).drag.out = None;
+        main(&mut app).drag.dropped = Some((0, strip.left_center() + Vec2::new(4.0, 0.0)));
         app.tab_drags(&ctx);
         assert_eq!(main(&mut app).tabs_len(), 2);
         assert_eq!(app.windows[0].1.tabs_len(), 2, "it went in");
         assert_eq!(app.windows[0].1.tab_label(0).1, "one");
-        main(&mut app).dropped = Some((0, Pos2::new(900.0, 700.0)));
+        main(&mut app).drag.dropped = Some((0, Pos2::new(900.0, 700.0)));
         app.tab_drags(&ctx);
         assert_eq!(main(&mut app).tabs_len(), 1);
         assert_eq!(app.windows.len(), 2, "a window of its own");
-        main(&mut app).dropped = Some((0, Pos2::new(900.0, 700.0)));
+        main(&mut app).drag.dropped = Some((0, Pos2::new(900.0, 700.0)));
         app.tab_drags(&ctx);
         assert_eq!(main(&mut app).tabs_len(), 1, "the last tab stays");
         main(&mut app).close_all();
