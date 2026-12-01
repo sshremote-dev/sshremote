@@ -552,9 +552,9 @@ impl Gnome {
         self.helper().ok().and_then(|p| zbus::block_on(p.call::<_, _, bool>("Commit", &(text,))).ok()).unwrap_or(false)
     }
 
-    /// Waits until key events sent `GAP` ago or more and text committed so are both through:
-    /// Mutter passes keys on through its input thread, and text the helper commits straight, so
-    /// one sent right after the other could arrive first.
+    /// Waits until key events sent `GAP` ago or more and text typed as text are both through:
+    /// Mutter passes keys on through its input thread and the input method, and text goes
+    /// straight, so one sent right after the other could arrive first.
     fn settle(&mut self, now_text: bool) {
         const GAP: std::time::Duration = std::time::Duration::from_millis(25);
         if let Some((text, at)) = self.last_typed
@@ -1205,11 +1205,14 @@ impl Capture for Gnome {
     }
 
     fn commit_text(&mut self, text: &str) -> bool {
-        if self.portal.is_some() {
+        // Text goes where keys do, and only then.
+        if self.portal.as_ref().is_some_and(|p| !p.keyboard) || self.app.as_ref().is_some_and(|a| !a.focused) {
             return false;
         }
         self.settle(true);
-        self.helper_commit(text)
+        let done = self.helper_commit(text);
+        self.last_typed = Some((true, std::time::Instant::now()));
+        done
     }
 
     fn input(&mut self, ev: Input) -> Result<(), String> {

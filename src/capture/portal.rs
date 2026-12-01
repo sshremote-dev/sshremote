@@ -44,6 +44,8 @@ pub struct Portal {
     pub restore: Option<String>,
     /// The pointer comes beside the frames, as their metadata, rather than in them.
     pub apart: bool,
+    /// Typing was allowed with the sharing (GNOME's dialog asks).
+    pub keyboard: bool,
 }
 
 fn err(what: &str) -> impl Fn(zbus::Error) -> String + '_ {
@@ -226,6 +228,7 @@ async fn start_on(types: u32, restore: Option<&str>, input: bool, apart: bool) -
     let t4 = t(4);
     let r = request(&conn, iface, "Start", &t4, &(&sp, "", options(&t4))).await?;
     let restore = r.get("restore_token").and_then(|v| String::try_from(v.clone()).ok());
+    let keyboard = r.get("devices").and_then(|v| u32::try_from(v).ok()).is_some_and(|d| d & 1 != 0);
     let streams: Vec<(u32, HashMap<String, OwnedVariant>)> = r
         .get("streams")
         .and_then(|v| v.try_clone().ok())
@@ -266,7 +269,7 @@ async fn start_on(types: u32, restore: Option<&str>, input: bool, apart: bool) -
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
-    Ok(Portal { conn, session, node, screens, monitor, fd, rd, restore, apart })
+    Ok(Portal { conn, session, node, screens, monitor, fd, rd, restore, apart, keyboard })
 }
 
 impl Portal {
