@@ -47,7 +47,7 @@ Version: $VERSION
 Architecture: $DEBARCH
 Maintainer: SSH Remote <registry@sshremote.dev>
 Installed-Size: $(du -sk "$ROOT/usr" | cut -f1)
-Depends: libc6 (>= 2.39), libstdc++6, libgcc-s1, libglib2.0-0t64 | libglib2.0-0, libasound2t64 | libasound2, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0
+Depends: libc6 (>= 2.35), libstdc++6, libgcc-s1, libglib2.0-0t64 | libglib2.0-0, libasound2t64 | libasound2, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0
 Recommends: curl, xdg-utils, openssh-client
 Section: net
 Priority: optional

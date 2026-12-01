@@ -44,7 +44,7 @@
       "arch": "x86_64",
       "label": "Linux",
       "detail": "x86_64 · X11 and Wayland",
-      "build": { "by": "ci", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu", "setup": "linux" },
+      "build": { "by": "ci", "runner": "ubuntu-24.04", "image": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb", "target": "x86_64-unknown-linux-gnu", "setup": "linux" },
       "check": "ubuntu-24.04"
     },
     {
@@ -53,7 +53,7 @@
       "arch": "aarch64",
       "label": "Linux on Arm",
       "detail": "Arm64 · X11 and Wayland",
-      "build": { "by": "ci", "runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu", "setup": "linux" },
+      "build": { "by": "ci", "runner": "ubuntu-24.04-arm", "image": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb", "target": "aarch64-unknown-linux-gnu", "setup": "linux" },
       "check": "ubuntu-24.04-arm"
     },
     {

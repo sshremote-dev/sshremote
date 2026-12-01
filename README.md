@@ -80,7 +80,7 @@ command that installs them (apt, dnf, zypper or pacman), and where the program c
 (glibc before 2.35, such as Debian 11 and RHEL 9, or none, as on Alpine), it says so and changes
 nothing.
 Or download a file from [GitHub Releases](https://github.com/sshremote-dev/sshremote/releases/latest):
-the Linux program also comes as a `.deb` (Debian 13, Ubuntu 24.04 and later) and an `.rpm`
+the Linux program also comes as a `.deb` (Debian 12, Ubuntu 22.04 and later) and an `.rpm`
 (Fedora, RHEL 10, openSUSE), x86_64 and Arm64, and the Windows program as an `.msi` for all users
 of a computer, in Program Files, which also installs silently for many computers at once (Group
 Policy, Intune):

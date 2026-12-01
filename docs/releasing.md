@@ -44,6 +44,7 @@ Add an entry to `release/platforms.json`:
 | `label`, `detail` | What the download section shows |
 | `build.by` | `ci` (GitHub Actions) or `mac` (built by `scripts/macos.sh` on `$MAC_HOST`) |
 | `build.runner`, `build.target`, `build.setup` | The GitHub runner, the Rust target, and which libraries to install first (`linux`, `mingw`, `msvc`) |
+| `build.image` | The container it is built in, if not on the runner itself: for Linux the oldest system the program runs on (Ubuntu 22.04, glibc 2.35), so it asks for no newer one |
 | `check` | The runner it runs on before it ships; a file built elsewhere runs there in a job of its own |
 
 That is all: the workflow's matrix, the draft, the site's download list, `download/latest.json`,
