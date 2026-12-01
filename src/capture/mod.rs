@@ -47,6 +47,8 @@ pub(crate) mod macprivacy;
 pub(crate) use mac::outside_the_login_window;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::sound as mac_sound;
+#[cfg(target_os = "linux")]
+mod pace;
 pub mod region;
 mod shrink;
 pub use shrink::Shrink;

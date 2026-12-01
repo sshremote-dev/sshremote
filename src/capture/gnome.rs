@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use super::gstpipe::{Pipe, pipeline, to_image};
+use super::pace::{Key, Pace};
 use super::session_env::ensure_env;
 use super::region::{self, R};
 use super::{Capture, Image, Input, Monitor, NEEDS_HELPER, Pixels, Share, WindowInfo};
@@ -24,6 +25,7 @@ macro_rules! notify {
 }
 
 const RD: &str = "org.gnome.Mutter.RemoteDesktop";
+const SHELL: &str = "org.gnome.Shell";
 /// The sshremote helper extension, which lists windows (GNOME Shell keeps its own list to its portal).
 const HELPER: &str = "io.github.thinkbigx.SshRemote.Windows";
 const HELPER_PATH: &str = "/io/github/thinkbigx/SshRemote/Windows";
@@ -106,6 +108,7 @@ pub struct Gnome {
     no_helper: std::sync::atomic::AtomicBool,
     /// What was typed last, text (true) or keys, and when (`settle`).
     last_typed: Option<(bool, std::time::Instant)>,
+    pace: Pace,
     /// What the stream read calls as something comes (`Capture::set_waker`).
     wake: super::Waker,
 }
@@ -144,6 +147,7 @@ struct Begun {
     list: Vec<(String, Monitor, (i32, i32, f64))>,
     current: usize,
     added: zbus::proxy::SignalStream<'static>,
+    pace: Pace,
 }
 
 /// Starts a Mutter session recording monitor `index` (or the primary one), or a window, with the
@@ -189,7 +193,9 @@ async fn begin(index: Option<usize>, src: Src, own: bool) -> Result<Begun, Strin
     // nothing (a key no key makes, a move by nothing).
     let _ = session.call_noreply("NotifyKeyboardKeysym", &(0u32, true)).await;
     let _ = session.call_noreply("NotifyPointerMotionRelative", &(0f64, 0f64)).await;
-    Ok(Begun { conn, session, stream_path, list, current, added })
+    let version = async { Proxy::new(&conn, SHELL, "/org/gnome/Shell", SHELL).await?.get_property::<String>("ShellVersion").await };
+    let pace = Pace::new(&version.await.unwrap_or_default());
+    Ok(Begun { conn, session, stream_path, list, current, added, pace })
 }
 
 /// A monitor GNOME adds while a stream of it is read (Mutter's RecordVirtual, as GNOME Remote
@@ -325,7 +331,7 @@ impl Gnome {
     fn record(index: Option<usize>, src: Src, own: bool, reader_failed: &mut bool) -> Result<Gnome, String> {
         ensure_env();
         gst::init().map_err(|e| format!("GStreamer init: {e}"))?;
-        let Begun { conn, session, stream_path, list, current, mut added } = zbus::block_on(begin(index, src, own))?;
+        let Begun { conn, session, stream_path, list, current, mut added, pace } = zbus::block_on(begin(index, src, own))?;
         const NO_FRAME: &str = "no frame from the GNOME stream within 5 s (is a desktop session logged in and unlocked?)";
         let started = (|| {
             let msg = zbus::block_on(async {
@@ -389,6 +395,7 @@ impl Gnome {
             helper: std::sync::OnceLock::new(),
             no_helper: std::sync::atomic::AtomicBool::new(false),
             last_typed: None,
+            pace,
             wake: Default::default(),
         })
     }
@@ -463,6 +470,43 @@ impl Gnome {
             ev => ev,
         };
         p.input(ev, (self.desk.0 + self.origin.0.max(0) as usize, self.desk.1 + self.origin.1.max(0) as usize))
+    }
+
+    /// A key down or up, at the pace this GNOME takes it.
+    fn press(&mut self, key: Key, down: bool) -> Result<(), String> {
+        self.pace.before(key);
+        let (method, number) = match key {
+            Key::Sym(k) => ("NotifyKeyboardKeysym", k),
+            Key::Code(c) => ("NotifyKeyboardKeycode", c),
+        };
+        let r = match (&self.portal, key) {
+            (Some(p), Key::Sym(k)) => p.keysym(k, down),
+            (Some(p), Key::Code(c)) => p.keycode(c, down),
+            (None, _) => zbus::block_on(async {
+                if self.pace.answered() {
+                    self.session.call::<_, _, ()>(method, &(number, down)).await
+                } else {
+                    self.session.call_noreply(method, &(number, down)).await
+                }
+            })
+            .map_err(|e| format!("GNOME {method}: {e}")),
+        };
+        self.pace.given(key, down);
+        r
+    }
+
+    /// A key pressed and let go with what is held for it: evdev keycodes for the modifiers; the
+    /// key itself goes by keysym.
+    fn chord(&mut self, keysym: u32, mods: u8) -> Result<(), String> {
+        let held = super::evdev_mods(mods);
+        for &c in &held {
+            self.press(Key::Code(c), true)?;
+        }
+        let r = self.press(Key::Sym(keysym), true).and_then(|_| self.press(Key::Sym(keysym), false));
+        for &c in held.iter().rev() {
+            self.press(Key::Code(c), false)?;
+        }
+        r
     }
 
     fn native(&self) -> bool {
@@ -1170,7 +1214,16 @@ impl Capture for Gnome {
 
     fn input(&mut self, ev: Input) -> Result<(), String> {
         if self.portal.is_some() {
-            return self.portal_input(ev);
+            return match ev {
+                Input::KeyState { keysym, down } => self.press(Key::Sym(keysym), down),
+                Input::Key { keysym, mods } => self.chord(keysym, mods),
+                ev => {
+                    if matches!(ev, Input::Button { .. } | Input::Scroll { .. } | Input::HScroll { .. }) {
+                        self.pace.pointer();
+                    }
+                    self.portal_input(ev)
+                }
+            };
         }
         // Sharing a program or a window: clicks only on it, keys only while it has the focus.
         if let Some(a) = self.app.as_mut() {
@@ -1196,35 +1249,32 @@ impl Capture for Gnome {
             }
             Input::Button { button, pressed } => {
                 let Some(code) = super::evdev_button(button) else { return Ok(()) };
+                self.pace.pointer();
                 notify!(self, "NotifyPointerButton", &(i32::from(code), pressed))
             }
-            Input::Scroll { steps } => notify!(self, "NotifyPointerAxisDiscrete", &(0u32, steps)),
-            Input::HScroll { steps } => notify!(self, "NotifyPointerAxisDiscrete", &(1u32, steps)),
+            Input::Scroll { steps } => {
+                self.pace.pointer();
+                notify!(self, "NotifyPointerAxisDiscrete", &(0u32, steps))
+            }
+            Input::HScroll { steps } => {
+                self.pace.pointer();
+                notify!(self, "NotifyPointerAxisDiscrete", &(1u32, steps))
+            }
             Input::MoveBy { dx, dy } => notify!(self, "NotifyPointerMotionRelative", &(dx as f64, dy as f64)),
             Input::KeyState { keysym, down } => {
                 self.settle(false);
-                notify!(self, "NotifyKeyboardKeysym", &(keysym, down))
+                self.press(Key::Sym(keysym), down)
             }
             Input::SecureAttention => {
                 // GNOME answers Ctrl+Alt+Del with its log-out dialog.
                 for (c, down) in [(29u32, true), (56, true), (111, true), (111, false), (56, false), (29, false)] {
-                    notify!(self, "NotifyKeyboardKeycode", &(c, down))?;
+                    self.press(Key::Code(c), down)?;
                 }
                 Ok(())
             }
             Input::Key { keysym, mods } => {
                 self.settle(false);
-                // evdev keycodes for the modifiers; the key itself goes by keysym.
-                let held = super::evdev_mods(mods);
-                for &c in &held {
-                    notify!(self, "NotifyKeyboardKeycode", &(c, true))?;
-                }
-                let r = notify!(self, "NotifyKeyboardKeysym", &(keysym, true))
-                    .and_then(|_| notify!(self, "NotifyKeyboardKeysym", &(keysym, false)));
-                for &c in held.iter().rev() {
-                    notify!(self, "NotifyKeyboardKeycode", &(c, false))?;
-                }
-                r
+                self.chord(keysym, mods)
             }
         }
     }
