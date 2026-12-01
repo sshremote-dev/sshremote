@@ -547,7 +547,7 @@ impl Gnome {
     }
 
     /// `text` typed into the focused text field by the helper; false without it, or with no
-    /// such field (an X11 program).
+    /// such field (an X11 program's, or one that asks IBus itself).
     fn helper_commit(&self, text: &str) -> bool {
         self.helper().ok().and_then(|p| zbus::block_on(p.call::<_, _, bool>("Commit", &(text,))).ok()).unwrap_or(false)
     }
@@ -1210,7 +1210,7 @@ impl Capture for Gnome {
             return false;
         }
         self.settle(true);
-        let done = self.helper_commit(text);
+        let done = self.helper_commit(text) || super::ibus::type_text(text);
         self.last_typed = Some((true, std::time::Instant::now()));
         done
     }

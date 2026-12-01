@@ -591,6 +591,9 @@ fn run(args: &[String]) -> Result<(), String> {
         // The black windows that hide a Mac's screen from whoever sits there (`hostctl`).
         #[cfg(all(target_os = "macos", feature = "remote"))]
         "--cover" => capture::macprivacy::run_cover(),
+        // Text typed through GNOME's input method, for an agent.
+        #[cfg(all(target_os = "linux", feature = "remote"))]
+        capture::ibus::FLAG => capture::ibus::run(),
         // The load and the time every 2 s, for a viewer to show beside this host's terminals.
         #[cfg(feature = "gui")]
         "--stats" => gui::look::print_stats(),

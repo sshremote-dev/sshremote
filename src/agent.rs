@@ -2042,8 +2042,8 @@ fn beyond_layout(keysym: u32) -> bool {
     xk::is_unicode(keysym) || (0xa0..=0xff).contains(&keysym)
 }
 
-/// Puts in text the backend cannot type: as text where it can (GNOME with the helper: terminals
-/// too), else through the clipboard and Ctrl+V.
+/// Puts in text the backend cannot type: as text where it can (through GNOME's input method:
+/// terminals too), else through the clipboard and Ctrl+V.
 fn paste(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
     if pending.is_empty() {
         return;

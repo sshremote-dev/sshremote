@@ -11,6 +11,8 @@ mod gstpipe;
 #[cfg(target_os = "linux")]
 mod headless;
 #[cfg(target_os = "linux")]
+pub(crate) mod ibus;
+#[cfg(target_os = "linux")]
 pub(crate) use gnome::add_virtual as gnome_add_virtual;
 #[cfg(target_os = "linux")]
 mod kwin;
