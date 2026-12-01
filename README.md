@@ -75,6 +75,10 @@ checks its SHA-256 against the list on sshremote.dev and puts it in place: `~/.l
 on Linux (in the applications menu once the window has opened), the app in Applications on a Mac,
 and on Windows `%LOCALAPPDATA%\Programs\SSH Remote` with a Start menu entry and the folder on
 `PATH`. A copy a package manager keeps is updated by it (the program says which command does it).
+On Linux the line starts the program once: where the system lacks libraries, it names them with the
+command that installs them (apt, dnf, zypper or pacman), and where the program cannot run at all
+(glibc before 2.35, such as Debian 11 and RHEL 9, or none, as on Alpine), it says so and changes
+nothing.
 Or download a file from [GitHub Releases](https://github.com/sshremote-dev/sshremote/releases/latest):
 the Linux program also comes as a `.deb` (Debian 13, Ubuntu 24.04 and later) and an `.rpm`
 (Fedora, RHEL 10, openSUSE), x86_64 and Arm64, and the Windows program as an `.msi` for all users
