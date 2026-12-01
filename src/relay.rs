@@ -92,7 +92,7 @@ pub fn run(backend: &str) -> Result<(), String> {
     match crate::service::ask(&request) {
         Some(Ok(())) => {}
         service => {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = crate::sys::exe().map_err(|e| e.to_string())?;
             // A headless console host keeps a console window from appearing on the remote screen.
             let by_id = if crate::agent::by_id() {
                 let words = crate::agent::helper_words();

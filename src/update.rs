@@ -156,7 +156,7 @@ pub fn unattended(idle: impl Fn() -> bool) {
     std::thread::sleep(Duration::from_secs(600));
     loop {
         let on = crate::access::stored().ok().flatten().is_some_and(|c| c.auto_update);
-        let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
+        let exe = crate::sys::exe().ok().map(|e| e.canonicalize().unwrap_or(e));
         if on
             && exe.as_deref().is_some_and(|e| managed_by(e).is_none())
             && let Ok(Some(r)) = check()
@@ -166,8 +166,10 @@ pub fn unattended(idle: impl Fn() -> bool) {
                 std::thread::sleep(Duration::from_secs(60));
             }
             match install(&r) {
-                Ok(_) => {
+                Ok(_exe) => {
                     eprintln!("remote access: updated to {} by itself; starting again", r.version);
+                    #[cfg(target_os = "linux")]
+                    go_on_as(&_exe);
                     // The service manager starts it again (systemd's Restart=always, launchd's
                     // KeepAlive); the Windows service starts itself again through a helper.
                     #[cfg(windows)]
@@ -178,6 +180,40 @@ pub fn unattended(idle: impl Fn() -> bool) {
             }
         }
         std::thread::sleep(Duration::from_secs(6 * 3600));
+    }
+}
+
+/// This process goes on as the program in `exe`, with the arguments it has; returns only if that
+/// cannot be started. (A service that ends has all it left running ended with it, a tmux of a
+/// terminal too.)
+#[cfg(all(target_os = "linux", feature = "remote"))]
+fn go_on_as(exe: &Path) {
+    let e = std::os::unix::process::CommandExt::exec(std::process::Command::new(exe).args(std::env::args_os().skip(1)));
+    eprintln!("remote access: {}: {e}", exe.display());
+}
+
+/// Remote access run as a service on Linux: once another program is in place of the one it runs
+/// (a package's newer version, an update) and `idle` says nobody is connected, it goes on as that.
+#[cfg(all(target_os = "linux", feature = "remote"))]
+pub fn renewed(idle: impl Fn() -> bool) {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen = None;
+    let mut tried = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let Ok(exe) = crate::sys::exe() else { continue };
+        // The kernel's own word for it: its name of this program is no longer the file's.
+        if std::fs::read_link("/proc/self/exe").is_ok_and(|e| e == exe) {
+            continue;
+        }
+        // All of it there: as it was at the last look.
+        let now = std::fs::metadata(&exe).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mode()));
+        if now.is_some() && now == seen && now != tried && idle() {
+            eprintln!("remote access: going on as the program now in {}", exe.display());
+            tried = now;
+            go_on_as(&exe);
+        }
+        seen = now;
     }
 }
 
@@ -243,7 +279,7 @@ pub fn follow_owner(owner_exe: &Path) -> bool {
 /// Downloads the release, checks it against the list, and puts it in place of this program,
 /// which is returned to be started again.
 pub fn install(r: &Release) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     if let Some(how) = managed_by(&exe.canonicalize().unwrap_or_else(|_| exe.clone())) {
         return Err(crate::lang::fill(n!("a package manager installed this copy: update it with {}"), &[&how]));
     }
@@ -396,7 +432,7 @@ fn aside(exe: &Path) -> Option<PathBuf> {
 /// Removes what an update left behind: the programs it replaced, no longer running.
 pub fn tidy() {
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = crate::sys::exe()
         && !installing()
     {
         let _ = aside(&exe);

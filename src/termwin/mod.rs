@@ -1665,7 +1665,7 @@ pub fn ssh_profile(host: &str, port: &str) -> Profile {
     argv.push(host.to_string());
     // With a saved password, sshremote answers ssh's password prompt itself.
     if crate::vault::list().iter().any(|h| h == host)
-        && let Ok(exe) = std::env::current_exe()
+        && let Ok(exe) = crate::sys::exe()
     {
         let mut wrapped =
             vec![exe.to_string_lossy().to_string(), "--saved-login".into(), host.to_string(), "--".into()];

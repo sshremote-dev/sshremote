@@ -141,7 +141,7 @@ pub(super) fn as_admin(args: &[&str], here: &dyn Fn() -> Result<(), String>) -> 
     if crate::admin::elevated() || !cfg!(windows) {
         return here();
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     let args: Vec<String> = ["--no-console", "remote-access"].into_iter().chain(args.iter().copied()).map(String::from).collect();
     #[cfg(windows)]
     let given = crate::admin::run_elevated(&exe.to_string_lossy(), &args, true)?;
@@ -330,7 +330,7 @@ mod sni {
     /// The window: started (a second one is harmless; the first stays as it is).
     fn open_app() {
         if super::may_start()
-            && let Ok(exe) = std::env::current_exe()
+            && let Ok(exe) = crate::sys::exe()
         {
             use std::process::Stdio;
             let _ = std::process::Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -839,7 +839,7 @@ mod win {
             return show(w as isize);
         }
         if super::may_start()
-            && let Ok(exe) = std::env::current_exe()
+            && let Ok(exe) = crate::sys::exe()
         {
             let mut c = std::process::Command::new(exe);
             use std::os::windows::process::CommandExt;

@@ -54,7 +54,7 @@ pub fn set(on: bool) -> Result<(), String> {
         return Err("set it up as the person whose desktop it serves, not as root".into());
     }
     // A copy only root can change: what root runs must not be swappable by anyone else.
-    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let here = crate::sys::exe().map_err(|e| e.to_string())?;
     if !Path::new(EXE).exists() || std::fs::canonicalize(&here).ok() != std::fs::canonicalize(EXE).ok() {
         install_copy(&here)?;
     }
@@ -82,7 +82,7 @@ fn install_copy(from: &Path) -> Result<(), String> {
 
 /// Runs this same command as root, telling it whose settings to take.
 fn ask_root(on: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -124,9 +124,10 @@ fn ask_root(on: bool) -> Result<(), String> {
     Err(why)
 }
 
-/// Root's copy follows the person's program to a newer release (`update::follow_owner`).
-/// Returns whether this copy was replaced (and should start again).
-pub fn follow() -> bool {
-    let Some(owner_exe) = std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from) else { return false };
-    crate::update::follow_owner(&owner_exe)
+/// Root's copy follows the person's program to a newer release (`update::follow_owner`), and goes
+/// on as that (`update::renewed`).
+pub fn follow() {
+    if let Some(owner_exe) = std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from) {
+        crate::update::follow_owner(&owner_exe);
+    }
 }

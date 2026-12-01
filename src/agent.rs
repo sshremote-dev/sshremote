@@ -346,7 +346,7 @@ fn open_viewer_here(address: &str, password: &str) -> Result<(), String> {
     if crate::net::Address::parse(address).is_none() || address.contains(['"', '\n', '\r']) || password.contains(['\n', '\r']) {
         return Err(n!("that is not a computer's address").into());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     // An agent run as SYSTEM opens it as the person signed in at the screen.
     #[cfg(windows)]
     match crate::console_user::acting() {

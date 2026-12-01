@@ -51,7 +51,7 @@ pub(crate) fn choose() {
 pub(crate) fn retry(err: &str) -> bool {
     #[cfg(windows)]
     if std::env::var("WGPU_BACKEND").is_ok_and(|b| b == "gl") && err.contains("graphics adapter") && std::env::var_os(TRIED).is_none() {
-        let Ok(exe) = std::env::current_exe() else { return false };
+        let Ok(exe) = crate::sys::exe() else { return false };
         let mut cmd = std::process::Command::new(exe);
         cmd.args(std::env::args_os().skip(1)).env("WGPU_BACKEND", "dx12").env(TRIED, "1");
         return crate::sys::quiet(&mut cmd).spawn().is_ok();

@@ -11,7 +11,7 @@ pub const ASKPASS_FOR: &str = "SSHREMOTE_SSH_FOR";
 /// ssh's environment for this program to answer the password prompt of `host`, and only its.
 pub fn askpass_env(host: &str, port: Option<u16>, secret: &str) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::sys::exe() {
         env.push(("SSH_ASKPASS".to_string(), exe.display().to_string()));
         env.push(("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()));
         env.push((ASKPASS_SECRET.to_string(), secret.to_string()));

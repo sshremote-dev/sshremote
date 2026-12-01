@@ -156,7 +156,7 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
             #[cfg(test)]
             let exe = std::env::var_os("SSHREMOTE_EXE").map(std::path::PathBuf::from).ok_or("set SSHREMOTE_EXE")?;
             #[cfg(not(test))]
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = crate::sys::exe().map_err(|e| e.to_string())?;
             let mut c = Command::new(exe);
             c.args(["--agent", "--capture", capture]);
             c

@@ -41,7 +41,7 @@ fn data_home() -> Option<PathBuf> {
 pub fn ensure() {
     use crate::sys::wide;
     use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RRF_RT_REG_SZ, RegSetValueExW};
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = crate::sys::exe() else { return };
     if listed_elsewhere(&exe) {
         return;
     }
@@ -83,7 +83,7 @@ pub fn ensure() {
 /// Writes what is not there, or not as it should be; quietly, as nothing depends on it.
 #[cfg(not(windows))]
 pub fn ensure() {
-    let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) else { return };
+    let Ok(exe) = crate::sys::exe().and_then(|e| e.canonicalize()) else { return };
     let Some(data) = data_home() else { return };
     if listed_elsewhere(&exe) {
         return;

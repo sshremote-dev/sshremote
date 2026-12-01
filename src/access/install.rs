@@ -56,13 +56,13 @@ pub fn service_is_this() -> bool {
         // BINARY_PATH_NAME   : "C:\Program Files\SSH Remote\sshremote.exe" --service
         let Some(path) = text.lines().find(|l| l.contains("BINARY_PATH_NAME")).and_then(|l| l.split('"').nth(1)) else { return false };
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
-        return std::env::current_exe().ok().and_then(|e| stamp(&e)).is_some_and(|here| stamp(std::path::Path::new(path)) == Some(here));
+        return crate::sys::exe().ok().and_then(|e| stamp(&e)).is_some_and(|here| stamp(std::path::Path::new(path)) == Some(here));
     }
     #[cfg(unix)]
     {
         return unit_file()
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .is_none_or(|t| t.contains("--service") && std::env::current_exe().is_ok_and(|e| t.contains(&e.display().to_string())));
+            .is_none_or(|t| t.contains("--service") && crate::sys::exe().is_ok_and(|e| t.contains(&e.display().to_string())));
     }
     #[allow(unreachable_code)]
     true
@@ -157,7 +157,7 @@ pub fn login_window(on: bool) -> Result<(), String> {
     // It all goes into a shell line between single quotes (and that into AppleScript's quotes).
     let unsafe_path = |p: &std::path::Path| p.display().to_string().contains(['\'', '"', '\\', '\n']);
     let script = if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::sys::exe().map_err(|e| e.to_string())?;
         // Root's copy running this: the person's program is the one it was made from.
         let ours = exe.starts_with(dir);
         let owner = if ours { std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from).ok_or("whose program to follow was not said")? } else { exe.clone() };
@@ -230,7 +230,7 @@ pub fn install_service() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let f = unit_file().ok_or(n!("no home folder"))?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::sys::exe().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(f.parent().ok_or(n!("bad path"))?).map_err(|e| e.to_string())?;
         let xml = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let plist = format!(
@@ -250,7 +250,7 @@ pub fn install_service() -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let f = unit_file().ok_or(n!("no home folder"))?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::sys::exe().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(f.parent().ok_or(n!("bad path"))?).map_err(|e| e.to_string())?;
         let unit = format!(
             "[Unit]\nDescription=SSH Remote: remote access by ID\nAfter=network-online.target graphical-session.target\n\n[Service]\nExecStart=\"{}\" remote-access run --service\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",

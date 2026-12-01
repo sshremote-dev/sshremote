@@ -19,6 +19,19 @@ pub fn ssh_dir() -> PathBuf {
     home_dir().join(".ssh")
 }
 
+/// This program's file. On Linux one replaced while it runs (by a package's newer version, an
+/// update) is called "... (deleted)" from then on, and nothing can be started by that name: the
+/// one in its place is meant.
+pub fn exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(if cfg!(target_os = "linux") && !exe.exists() { in_place_of(&exe) } else { exe })
+}
+
+/// The file in place of the program's that Linux calls `exe`.
+fn in_place_of(exe: &std::path::Path) -> PathBuf {
+    exe.as_os_str().to_str().and_then(|e| e.strip_suffix(" (deleted)")).map_or_else(|| exe.to_path_buf(), PathBuf::from)
+}
+
 /// A helper program started from a window: on Windows it gets no console window of its own.
 pub fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -845,6 +858,14 @@ pub fn end_tree(child: &mut std::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_replaced_while_it_runs_is_the_one_in_its_place() {
+        let of = |e: &str| super::in_place_of(std::path::Path::new(e)).display().to_string();
+        assert_eq!(of("/usr/bin/sshremote (deleted)"), "/usr/bin/sshremote");
+        assert_eq!(of("/home/a b/sshremote (deleted)"), "/home/a b/sshremote");
+        assert_eq!(of("/usr/bin/sshremote"), "/usr/bin/sshremote");
+    }
+
     /// Run in a signed-in session of a test machine (it takes the desktop's picture away).
     #[cfg(windows)]
     #[test]

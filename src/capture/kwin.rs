@@ -81,7 +81,7 @@ ignore!(ZkdeScreencastUnstableV1, OrgKdeKwinFakeInput);
 /// put in place by a rename, which changes the folder, never written over.
 fn trust() -> Result<(), String> {
     use std::hash::{Hash, Hasher};
-    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().and_then(|e| e.canonicalize()).map_err(|e| e.to_string())?;
     let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))).ok_or("no home folder")?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     exe.hash(&mut h);

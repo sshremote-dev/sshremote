@@ -84,7 +84,7 @@ fn stopped() -> bool {
 const FIREWALL: &str = "SSH Remote (found on this network)";
 
 pub fn install() -> Result<(), String> {
-    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let here = crate::sys::exe().map_err(|e| e.to_string())?;
     let exe = installed_exe().ok_or("Program Files was not found")?;
     let _ = run("sc", &["stop", NAME]);
     // Its program file is free once it has stopped.
@@ -296,7 +296,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 /// After an update: a helper (the new program) starts the service again once this one has
 /// stopped, as the service manager does not by itself.
 pub fn start_again() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::sys::exe() {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--start-service-again");
         crate::sys::quiet(&mut cmd);
@@ -438,7 +438,7 @@ fn spawn_helper(base: &str, capture: &str, by_id: Option<u8>, code: Option<&str>
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || !capture.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("bad request".into());
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     let code = code.map(|c| format!(" --code {c}")).unwrap_or_default();
     let cameras = if cameras { " --cameras" } else { "" };
     let by_id = by_id.map(|g| format!(" --by-id --grant {g}{code}{cameras}{more}")).unwrap_or_default();

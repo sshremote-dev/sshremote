@@ -81,7 +81,7 @@ pub fn note_again() {
 /// the user declined.
 #[cfg(windows)]
 pub fn relaunch(args: &[String]) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     run_elevated(&exe.to_string_lossy(), args, false)
 }
 

@@ -668,7 +668,7 @@ fn run(args: &[String]) -> Result<(), String> {
             // the program (the service's copy is in a folder only administrators can write), never
             // under a fixed name in a shared temporary folder another user could plant a link at.
             if let (Err(e), Some(_)) = (&r, pipe)
-                && let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                && let Some(dir) = crate::sys::exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
             {
                 let _ = std::fs::write(dir.join("sshremote-agent.log"), e);
             }

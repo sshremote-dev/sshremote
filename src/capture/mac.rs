@@ -1925,7 +1925,7 @@ mod tests {
         for way in [
             "list", "capture", "image", "windows", "warp", "move", "move-legacy", "type-legacy",
         ] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(crate::sys::exe().unwrap())
                 .args(["--ignored", "--exact", "--nocapture", "capture::mac::tests::the_screen_as_seen_from_here"])
                 .env("SSHREMOTE_MAC_WAY", way)
                 .stdout(std::process::Stdio::piped())

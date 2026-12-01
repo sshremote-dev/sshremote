@@ -1083,7 +1083,7 @@ fn serve_viewer(
     // The session's own pings come every second; two minutes of nothing means it is gone.
     let ender = w.ender();
     ender.set_idle_limit(Duration::from_secs(120));
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::sys::exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     // Root's at the login screen: the screen as the display hardware shows it, and nothing but
     // keyboard and mouse (no terminal, files or clipboard as root).

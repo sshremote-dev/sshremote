@@ -2122,7 +2122,7 @@ mod tests {
         let mine = s.add(1920, 1080).expect("a screen added");
         let note = std::env::temp_dir().join(format!("sshremote-hold-{}", std::process::id()));
         let _ = std::fs::remove_file(&note);
-        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut other = std::process::Command::new(crate::sys::exe().unwrap())
             .args(["--ignored", "--exact", "display::tests::a_windows_screen_held_for_a_while"])
             .env("SSHREMOTE_HOLD_SECS", "6")
             .env("SSHREMOTE_HOLD_NOTE", &note)

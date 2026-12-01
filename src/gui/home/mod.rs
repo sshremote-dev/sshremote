@@ -93,7 +93,7 @@ impl App {
         let Some(r) = u.found.clone().filter(|_| !u.dismissed) else { return };
         let ours = env!("CARGO_PKG_VERSION");
         // A copy a package manager keeps is updated by it: its command, not a button.
-        let managed = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e)).and_then(|e| crate::update::managed_by(&e));
+        let managed = crate::sys::exe().ok().map(|e| e.canonicalize().unwrap_or(e)).and_then(|e| crate::update::managed_by(&e));
         let (mut update, mut later, mut restart) = (false, false, false);
         egui::Frame::new()
             .fill(ACCENT.gamma_multiply(0.12))

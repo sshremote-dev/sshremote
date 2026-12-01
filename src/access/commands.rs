@@ -391,7 +391,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             // SAFETY: getuid cannot fail.
             #[cfg(target_os = "macos")]
             if service && unsafe { libc::getuid() } == 0 {
-                if std::env::current_exe().is_ok_and(|e| !e.starts_with(LOGIN_WINDOW_DIR))
+                if crate::sys::exe().is_ok_and(|e| !e.starts_with(LOGIN_WINDOW_DIR))
                     && std::path::Path::new(LOGIN_WINDOW_PLIST).exists()
                     && let Err(e) = login_window(true)
                 {
@@ -417,9 +417,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     // Root's copy follows the person's program to newer releases.
                     thread::spawn(|| {
                         loop {
-                            if crate::loginscreen::follow() {
-                                std::process::exit(0);
-                            }
+                            crate::loginscreen::follow();
                             thread::sleep(Duration::from_secs(6 * 3600));
                         }
                     });
@@ -431,6 +429,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     Role::Plain
                 };
                 let _ = ROLE.set(r);
+                if service {
+                    thread::spawn(|| crate::update::renewed(|| viewers_here() == 0));
+                }
             }
             eprintln!("remote access as {} through {}", crate::computers::spaced(&c.id), c.relay);
             // Run by hand: the line to the relay as it changes, so a refusal (the relay full, the

@@ -175,7 +175,7 @@ impl Window {
     }
 
     fn open(&mut self) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = crate::sys::exe().map_err(|e| e.to_string())?;
         let name = if self.by_id.is_some() { n!("Someone connected by this computer's ID").to_string() } else { viewer_name() };
         let by_id = self.by_id.map(|g| format!(" --by-id --grant {g}{}", crate::agent::code_arg())).unwrap_or_default();
         let who = if self.by_id.is_some() { crate::agent::who_args() } else { Vec::new() };
