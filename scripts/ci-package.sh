@@ -1,7 +1,8 @@
 #!/bin/sh
 # ci-package.sh KIND BINARY FILE ARCH: the Linux program BINARY as a package FILE of KIND (deb or
 # rpm) for ARCH (x86_64 or aarch64): the program in /usr/bin, its desktop entry (as
-# src/desktop_entry.rs writes it, but for /usr/bin) and its icon, the license and notices.
+# src/desktop_entry.rs writes it, but for /usr/bin) and its icon, the license and notices; and what
+# is done where an older one was (release/renew.sh).
 # KIND msi: the Windows program BINARY (x86_64) as an MSI, by release/sshremote.wxs and wixl.
 set -eu
 # What it installs: for its owner to change, for everyone to read.
@@ -37,6 +38,7 @@ MimeType=x-scheme-handler/sshremote;
 EOF
 SUMMARY="Remote desktop and SSH workspace"
 ABOUT="Split terminals, screens and files of your servers and computers, over SSH or by a computer's remote access ID."
+RENEW=$(cat release/renew.sh)
 case "$KIND" in
 deb)
   case "$ARCH" in x86_64) DEBARCH=amd64 ;; aarch64) DEBARCH=arm64 ;; *) echo "no Debian name for $ARCH" >&2; exit 1 ;; esac
@@ -55,6 +57,14 @@ Homepage: https://sshremote.dev
 Description: $SUMMARY
  $ABOUT
 EOF
+  cat > "$ROOT/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -e
+if [ "\$1" = configure ] && [ -n "\$2" ] && dpkg --compare-versions "\$2" lt 0.33.9; then
+$RENEW
+fi
+EOF
+  chmod 755 "$ROOT/DEBIAN/postinst"
   dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$FILE" > /dev/null
   ;;
 rpm)
@@ -76,6 +86,8 @@ Recommends: curl, xdg-utils, openssh-clients
 $ABOUT
 %install
 cp -a "$ROOT/." %{buildroot}/
+%triggerun -- sshremote < 0.33.9
+$RENEW
 %files
 /usr/bin/sshremote
 /usr/share/applications/sshremote.desktop
