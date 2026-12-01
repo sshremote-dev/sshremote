@@ -87,6 +87,19 @@ how_to_install() {
   esac
 }
 
+# A remote access service from before 0.33.9 can start nothing once its program $1 is replaced, so
+# nobody could connect: it is started again, if nothing else runs in it (nobody is connected).
+renew() {
+  pid=$(systemctl --user show -p MainPID --value sshremote-access 2> /dev/null) || return 0
+  [ "$(readlink "/proc/$pid/exe" 2> /dev/null)" = "$1 (deleted)" ] || return 0
+  group=$(sed -n 's/^0:://p' "/proc/$pid/cgroup")
+  if [ "$(cat "/sys/fs/cgroup$group/cgroup.procs" 2> /dev/null)" = "$pid" ]; then
+    systemctl --user restart sshremote-access || :
+  else
+    echo "Remote access runs the version before still, and someone is connected or left something running there. From 0.33.9 on it changes over by itself; before, with: systemctl --user restart sshremote-access"
+  fi
+}
+
 main() {
   case "$(uname -s)" in
     Linux) os=linux ;;
@@ -168,6 +181,7 @@ main() {
     fi
     mv -f "$new" "$bin/sshremote"
     echo "SSH Remote $version is in $bin/sshremote"
+    renew "$(readlink -f "$bin")/sshremote"
     case ":$PATH:" in
       *":$bin:"*) ;;
       *) echo "Add $bin to PATH to run it as sshremote" ;;
