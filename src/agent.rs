@@ -722,6 +722,10 @@ fn serve_with(
     // Kinds of message this agent could not read, each reported once.
     let (skip_tx, skipped) = mpsc::channel::<u8>();
     let room = waiting.clone();
+    // Whether the reader has more of the viewer's stream in hand than it passed on: what came
+    // together (a text typed) is not seen to in parts.
+    let more = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_hand = more.clone();
     thread::spawn(move || {
         let mut input = BufReader::new(input);
         let mut told = std::collections::HashSet::new();
@@ -749,6 +753,7 @@ fn serve_with(
                             }
                             *w += n;
                         }
+                        in_hand.store(!input.buffer().is_empty(), std::sync::atomic::Ordering::Relaxed);
                         if tx.send(Heard::Msg(m, n)).is_err() {
                             break;
                         }
@@ -827,7 +832,7 @@ fn serve_with(
     // Connections for the viewer's forwarded ports.
     let mut ports = crate::porttunnel::Ports::waking(poke.clone());
     let mut call: Option<Call> = None;
-    let mut pending = String::new();
+    let mut typed = Typed::default();
     // A program started for the viewer, until its window is found and shown alone: one this
     // pane was opened for first (`app:` capture).
     let mut launching: Option<Launching> = None;
@@ -850,6 +855,9 @@ fn serve_with(
             .clamp(Duration::from_millis(shortest), Duration::from_millis(longest));
         // A pointer the viewer draws is looked at on time however the loop is woken.
         if let Some(at) = pointer.next_look() {
+            wait = wait.min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+        }
+        if let Some(at) = typed.due(false) {
             wait = wait.min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
         }
         let mut msgs = Vec::new();
@@ -897,12 +905,16 @@ fn serve_with(
             send(enc, &ToClient::Notice(text)).map_err(io_err)?;
         }
         for m in msgs {
-            // Text waiting to be pasted goes in before any later input, so the order is kept.
-            let typed_text = matches!(m, ToAgent::Key { keysym, mods: 0 } if beyond_layout(keysym));
-            if !typed_text && matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. }) {
-                paste(&mut pending, &mut clip, cap.as_mut());
+            // What was typed goes in before any later input, so the order is kept.
+            let char_typed = typed_char(&m, cap.name() == "gnome");
+            if char_typed.is_none() && matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. }) {
+                paste(&mut typed, &mut clip, cap.as_mut());
             }
             if !gate(enc, &m, allowed, &mut told_off, cap.as_ref()).map_err(io_err)? {
+                continue;
+            }
+            if let Some((c, beyond)) = char_typed {
+                typed.push(c, beyond);
                 continue;
             }
             // Files are the signed-in person's business: an agent run as SYSTEM acts as them, and
@@ -1073,13 +1085,6 @@ fn serve_with(
                     send(enc, &m).map_err(io_err)?;
                 }
                 ToAgent::Ping(t) => send(enc, &ToClient::Pong(t)).map_err(io_err)?,
-                // GNOME types only what its keyboard layout has; other text (Korean, accented
-                // letters, emoji...) goes in as text, or is pasted.
-                ToAgent::Key { keysym, mods: 0 } if beyond_layout(keysym) && cap.name() == "gnome" => {
-                    if let Some(c) = char::from_u32(keysym & 0x00ff_ffff) {
-                        pending.push(c);
-                    }
-                }
                 ToAgent::Key { keysym, mods } => report(cap.input(Input::Key { keysym, mods })),
                 ToAgent::Pointer { x, y } => {
                     let img = screen.last.as_ref().map_or(desk, |i| (i.w, i.h));
@@ -1408,7 +1413,9 @@ fn serve_with(
                 }
             }
         }
-        paste(&mut pending, &mut clip, cap.as_mut());
+        if ending || typed.due(more.load(std::sync::atomic::Ordering::Relaxed)).is_some_and(|at| at <= Instant::now()) {
+            paste(&mut typed, &mut clip, cap.as_mut());
+        }
         if let Some(l) = launching.as_mut()
             && l.looked.elapsed() >= Duration::from_millis(300)
         {
@@ -2042,14 +2049,70 @@ fn beyond_layout(keysym: u32) -> bool {
     xk::is_unicode(keysym) || (0xa0..=0xff).contains(&keysym)
 }
 
-/// Puts in text the backend cannot type: as text where it can (through GNOME's input method:
-/// terminals too), else through the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal).
-fn paste(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
-    if pending.is_empty() {
+/// Characters typed on GNOME (not keys pressed), gathered for a moment: GNOME types only what its
+/// keyboard layout has, and other text (Korean, accented letters, emoji...) goes in as text, which
+/// would overtake keys still on their way through the input method; so what has some goes in
+/// whole as text.
+#[derive(Default)]
+struct Typed {
+    text: String,
+    /// Some of it given as a character the layout may lack.
+    beyond: bool,
+    at: Option<Instant>,
+}
+
+impl Typed {
+    /// How long the characters wait for more typed with them (which may come in more than one
+    /// turn), and at most while more of the stream is in hand.
+    const HOLD: Duration = Duration::from_millis(10);
+    const MOST: Duration = Duration::from_millis(200);
+
+    fn push(&mut self, c: char, beyond: bool) {
+        self.text.push(c);
+        self.beyond |= beyond;
+        self.at = Some(Instant::now());
+    }
+
+    /// When what is gathered goes in, if anything is (`more`: more of the stream is in hand).
+    fn due(&self, more: bool) -> Option<Instant> {
+        self.at.map(|at| at + if more { Self::MOST } else { Self::HOLD })
+    }
+}
+
+/// A character typed, as GNOME is given it with the others around it (and whether it is given as
+/// one its layout may lack): ASCII letters and signs, and what is beyond the layout.
+fn typed_char(m: &ToAgent, gnome: bool) -> Option<(char, bool)> {
+    match *m {
+        ToAgent::Key { keysym, mods: 0 } if gnome && (beyond_layout(keysym) || (0x20..0x7f).contains(&keysym)) => {
+            char::from_u32(keysym & 0x00ff_ffff).map(|c| (c, beyond_layout(keysym)))
+        }
+        _ => None,
+    }
+}
+
+/// Puts in what was typed: letters alone as keys; with text the layout lacks, all of it as text
+/// where it can be (through GNOME's input method: terminals too), else its letters as keys and the
+/// rest through the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal).
+fn paste(typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
+    let Typed { text, beyond, .. } = std::mem::take(typed);
+    if beyond && cap.commit_text(&text) {
         return;
     }
-    if cap.commit_text(pending) {
-        pending.clear();
+    let mut rest = String::new();
+    for c in text.chars() {
+        if !c.is_ascii() {
+            rest.push(c);
+            continue;
+        }
+        put_in(&mut rest, clip, cap);
+        report(cap.input(Input::Key { keysym: c as u32, mods: 0 }));
+    }
+    put_in(&mut rest, clip, cap);
+}
+
+/// Pastes text no key there makes, through the clipboard.
+fn put_in(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
+    if pending.is_empty() {
         return;
     }
     if !clip.stage_paste(std::mem::take(pending)) {
@@ -2157,6 +2220,31 @@ mod tests {
         // A web page takes the size it is shown at, whatever its shape was.
         assert_eq!(target((1280, 800), &view(1178, 696, 100), true), (1178, 696));
         assert_eq!(target((1280, 800), &view(1178, 696, 50), true), (589, 348));
+    }
+
+    /// On GNOME a character typed (not a key pressed) is gathered with those typed with it, and
+    /// marked when the layout may lack it (Korean, accented letters, a web page's characters);
+    /// keys with modifiers, Enter and keys pressed are not, nor anything elsewhere.
+    #[test]
+    fn typed_characters_are_gathered_on_gnome() {
+        let key = |keysym, mods| ToAgent::Key { keysym, mods };
+        let han = '\u{d55c}';
+        assert_eq!(typed_char(&key('a' as u32, 0), true), Some(('a', false)));
+        assert_eq!(typed_char(&key(' ' as u32, 0), true), Some((' ', false)));
+        assert_eq!(typed_char(&key(xk::unicode(han as u32), 0), true), Some((han, true)));
+        assert_eq!(typed_char(&key(xk::unicode('a' as u32), 0), true), Some(('a', true)), "a web page's");
+        assert_eq!(typed_char(&key(0xe9, 0), true), Some(('\u{e9}', true)));
+        assert_eq!(typed_char(&key(xk::RETURN, 0), true), None);
+        assert_eq!(typed_char(&key('a' as u32, crate::proto::MOD_CTRL), true), None);
+        assert_eq!(typed_char(&ToAgent::KeyState { keysym: 'a' as u32, down: true }, true), None);
+        assert_eq!(typed_char(&key(xk::unicode(han as u32), 0), false), None);
+        let mut t = Typed::default();
+        assert!(t.due(false).is_none());
+        t.push('l', false);
+        t.push('s', false);
+        assert!(!t.beyond && t.due(false) < t.due(true));
+        t.push(han, true);
+        assert!(t.beyond && t.text == format!("ls{han}"));
     }
 
     /// What the Windows service is told for its helper comes back as the same arguments, and
