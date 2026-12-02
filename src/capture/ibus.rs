@@ -32,8 +32,11 @@ const NOBODY: &str = "/org/freedesktop/IBus/InputContext_1";
 /// How long IBus may take to answer.
 const WITHIN: Duration = Duration::from_secs(1);
 /// How long the name is held after the last text: the panel, made anew each time it gets it back,
-/// keeps some memory each time (about 5 KB).
-const HOLD: Duration = Duration::from_secs(5);
+/// keeps some memory each time (about 5 KB), and each connection that ends is a moment IBus can
+/// trip over (below).
+const HOLD: Duration = Duration::from_secs(30);
+/// How long IBus says nothing more before a connection ends.
+const QUIET: Duration = Duration::from_millis(100);
 
 /// What the process is called by (`run`).
 pub const FLAG: &str = "--type-through-ibus";
@@ -216,6 +219,24 @@ impl Line {
         self.name::<u32>("ReleaseName", &(EMOJI,));
     }
 
+    /// What IBus still says, heard out (method calls answered) until it has been quiet a moment.
+    fn hear_out(&mut self) {
+        if self.0.set_read_timeout(Some(QUIET)).is_err() {
+            return;
+        }
+        let until = Instant::now() + WITHIN;
+        while Instant::now() < until
+            && let Some(got) = self.next()
+        {
+            if got.message_type() == Type::MethodCall && !got.primary_header().flags().contains(Flags::NO_REPLY_EXPECTED) {
+                let Ok(answer) = Message::method_return(&got.header()).build(&()) else { break };
+                if self.send(&answer).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
     /// What the bus itself is asked of names.
     fn name<R: for<'d> DynamicDeserialize<'d>>(&mut self, method: &str, body: &(impl Serialize + DynamicType)) -> Option<R> {
         self.call(DBUS, "/org/freedesktop/DBus", DBUS, method, body)
@@ -259,6 +280,15 @@ impl Line {
         let data = Data::new(bytes, Context::new(if little { Endian::Little } else { Endian::Big }, 0));
         // SAFETY: IBus's own bytes, checked as they are read (the texts in them when deserialized).
         unsafe { Message::from_bytes(data) }.ok()
+    }
+}
+
+/// A connection ends only once IBus has nothing more on its way to or from it: ibus-daemon (1.5.29
+/// to 1.5.32 at least) aborts when a connection's last messages are still being looked at as it
+/// goes ("bus_dbus_impl_connection_filter_cb: assertion failed: (connection != NULL)").
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.hear_out();
     }
 }
 
