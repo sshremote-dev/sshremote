@@ -3552,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "sshremote"
-version = "0.33.11"
+version = "0.33.12"
 dependencies = [
  "alacritty_terminal",
  "arboard",

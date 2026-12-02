@@ -1,6 +1,6 @@
-Typed text arrives in order on slow GNOME computers, and an AI that only types stays connected.
+Buttons beside long lines in the window keep their own place.
 
-- **Text with Korean, accented letters or emoji typed into GNOME, on a slow or busy computer:** it arrives as it was typed. Such text goes in through the input method, which was quicker than the keys just before it, so on a slow computer (an emulated one, a small Arm board, one under heavy load) a Korean word could land among the letters typed just before it. What is typed with such text now goes in with it, in one piece: by an AI through the MCP server, through the viewer's own input method, or from the web page.
-- **An AI (MCP) connected by ID that only types for a while:** it stays connected. With the picture paused and nothing asked of the computer, nothing came back for two minutes, the connection was taken for dead, and what was typed then was lost; now it is checked with a ping when nothing has been heard for a while.
+- **Who is connected now, under remote access by ID:** each viewer's line wraps beside its End button. Before, "A viewer, connected just now, through the relay" ran under the button, so the two were drawn over each other.
+- **Other lines with a button beside them** (whether the service is installed, two-step sign-in and its trusted devices in Remote access settings, the pictures of a look): the words wrap, or a long name is cut short, beside the buttons, in a narrow window and in languages with longer words too.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
