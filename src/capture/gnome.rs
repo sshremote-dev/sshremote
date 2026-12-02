@@ -1259,10 +1259,11 @@ impl Capture for Gnome {
     }
 
     fn pastes_with_shift(&self) -> bool {
-        // Only an X window can be told (and asked of Xwayland only while it runs: asking would
-        // start it); those that take text from IBus never come to a paste.
+        // Only an X window can be told (and Xwayland asked only while it runs: asking would start
+        // it); those that take text from IBus never come to a paste.
         const TERMINALS: [&str; 5] = ["kitty", "alacritty", "org.wezfurlong.wezterm", "st", "st-256color"];
-        xwayland_runs() && super::x11::class_in_front().is_some_and(|c| TERMINALS.contains(&c.to_lowercase().as_str()))
+        let x = std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "x11") || xwayland_runs();
+        x && super::x11::class_in_front().is_some_and(|c| TERMINALS.contains(&c.to_lowercase().as_str()))
     }
 
     fn input(&mut self, ev: Input) -> Result<(), String> {
