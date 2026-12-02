@@ -386,6 +386,7 @@ pub struct App {
     /// window gets no frames (wholly under a program held full screen over it, under Wayland).
     unseen: u8,
     drawn: std::time::Instant,
+    ime: ImeQuiet,
     /// Hosts being reached for the screen or files, with their ports: recent once reached.
     pending_ports: std::collections::HashMap<String, String>,
     /// Passwords to keep in the password store once their connection works, by host.
@@ -859,6 +860,7 @@ impl App {
             closing: Closing { clicked: false, asked: false, agreed: false, waits: false },
             unseen: 0,
             drawn: std::time::Instant::now(),
+            ime: ImeQuiet::default(),
             pending_ports: Default::default(),
             pending_passwords: Default::default(),
             grab_window: None,
@@ -970,10 +972,36 @@ fn grow_on_screen(ctx: &egui::Context, want: Vec2) -> Vec2 {
     size
 }
 
+/// Drops what an input method says while nothing is being composed: an empty composition. A
+/// text field with the keyboard tells the input method where it is after any event, and GNOME's
+/// (IBus under Wayland) answers that with an empty composition, which is an event: the window was
+/// drawn again and again, a core's worth with software drawing, as long as it had the keyboard.
+#[derive(Default)]
+pub(crate) struct ImeQuiet {
+    composing: bool,
+}
+
+impl ImeQuiet {
+    pub(crate) fn filter(&mut self, raw: &mut egui::RawInput) {
+        raw.events.retain(|e| match e {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                let was = std::mem::replace(&mut self.composing, !text.is_empty());
+                was || !text.is_empty()
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                self.composing = false;
+                true
+            }
+            _ => true,
+        });
+    }
+}
+
 impl eframe::App for App {
-    #[cfg(feature = "drive")]
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        drive::hook(ctx, raw);
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(feature = "drive")]
+        drive::hook(_ctx, raw);
+        self.ime.filter(raw);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -1650,6 +1678,27 @@ pub(crate) use crate::sys::human;
 mod tests {
     use crate::gui::snapshot::RunTest;
     use super::*;
+
+    /// An empty composition while nothing is composed is dropped (GNOME answers each told
+    /// position with one, which drew the window again for ever); one that ends a composition,
+    /// and everything else, gets through.
+    #[test]
+    fn empty_compositions_with_nothing_composed_are_dropped() {
+        let pre = |t: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: t.into(), active_range_chars: None });
+        let mut q = ImeQuiet::default();
+        let mut pass = |events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput { events, ..Default::default() };
+            q.filter(&mut raw);
+            raw.events
+        };
+        assert!(pass(vec![pre(""), pre("")]).is_empty());
+        let k = "\u{3131}";
+        assert_eq!(pass(vec![pre(k)]), vec![pre(k)]);
+        assert_eq!(pass(vec![pre(""), pre("")]), vec![pre("")], "the one that ends it");
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("\u{ac00}".into()));
+        assert_eq!(pass(vec![pre(k), commit.clone(), pre("")]), vec![pre(k), commit]);
+        assert_eq!(pass(vec![egui::Event::Text("a".into()), pre("")]), vec![egui::Event::Text("a".into())]);
+    }
 
     /// Quick open over a workspace gives its address field the keyboard as it opens.
     #[test]

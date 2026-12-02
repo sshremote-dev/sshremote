@@ -397,6 +397,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                 who,
                 give_back,
                 placed: false,
+                ime: Default::default(),
                 compact,
                 cornered: false,
             }))
@@ -437,6 +438,7 @@ struct ChatApp {
     give_back: Option<Box<dyn FnOnce() + Send>>,
     /// Moved to the screen's corner (once its size is known).
     placed: bool,
+    ime: crate::gui::ImeQuiet,
     /// Only the header and the line to write in, until there is more to show.
     compact: bool,
     /// It was put in the bottom right corner, so it grows upwards.
@@ -468,6 +470,7 @@ pub fn host_window_for_test(asking: bool, rights_open: bool, compact: bool) -> i
         who: Some(("with a team ticket, as Ana Lee (ana)".into(), "203.0.113.7".into())),
         give_back: None,
         placed: true,
+        ime: Default::default(),
         compact,
         cornered: false,
     };
@@ -922,9 +925,10 @@ impl ChatApp {
 
 #[cfg(feature = "gui")]
 impl eframe::App for ChatApp {
-    #[cfg(feature = "drive")]
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        crate::gui::drive::hook(ctx, raw);
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(feature = "drive")]
+        crate::gui::drive::hook(_ctx, raw);
+        self.ime.filter(raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
