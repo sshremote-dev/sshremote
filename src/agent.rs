@@ -655,6 +655,7 @@ fn serve_with(
     send(enc, &ToClient::Hello { w: desk.0 as u16, h: desk.1 as u16, backend: cap.name().into() }).map_err(io_err)?;
     let printer = crate::print::installed();
     let can = crate::proto::CAN_RESUME
+        | crate::proto::CAN_TEXT
         | if screens.adds() { crate::proto::CAN_SCREENS } else { 0 }
         | if screens.adds_with_helper() { crate::proto::CAN_SCREENS_WITH_HELPER } else { 0 }
         | if printer { crate::proto::CAN_PRINT } else { 0 }
@@ -907,7 +908,7 @@ fn serve_with(
         for m in msgs {
             // What was typed goes in before any later input, so the order is kept.
             let char_typed = typed_char(&m, cap.name() == "gnome");
-            if char_typed.is_none() && matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. }) {
+            if char_typed.is_none() && matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. } | ToAgent::Text(_)) {
                 paste(&mut typed, &mut clip, cap.as_mut());
             }
             if !gate(enc, &m, allowed, &mut told_off, cap.as_ref()).map_err(io_err)? {
@@ -1086,6 +1087,7 @@ fn serve_with(
                 }
                 ToAgent::Ping(t) => send(enc, &ToClient::Pong(t)).map_err(io_err)?,
                 ToAgent::Key { keysym, mods } => report(cap.input(Input::Key { keysym, mods })),
+                ToAgent::Text(text) => put_text(&text, &mut typed, &mut clip, cap.as_mut()),
                 ToAgent::Pointer { x, y } => {
                     let img = screen.last.as_ref().map_or(desk, |i| (i.w, i.h));
                     let sx = (x as f64 + 0.5) * desk.0 as f64 / img.0.max(1) as f64;
@@ -2110,6 +2112,65 @@ fn paste(typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut dyn capture:
     put_in(&mut rest, clip, cap);
 }
 
+/// Text put in as it is written (`ToAgent::Text`), line breaks and tabs as their keys.
+fn put_text(text: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
+    for piece in pieces(text) {
+        match piece {
+            Piece::Text(run) => put_run(&run, typed, clip, cap),
+            Piece::Key(keysym) => report(cap.input(Input::Key { keysym, mods: 0 })),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Text(String),
+    Key(u32),
+}
+
+/// Text in turns: lines (and what is between tabs) as text, line breaks and tabs as keys.
+fn pieces(text: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let key = match c {
+            '\r' if chars.peek() == Some(&'\n') => continue,
+            '\n' | '\r' => xk::RETURN,
+            '\t' => xk::TAB,
+            c => {
+                run.push(c);
+                continue;
+            }
+        };
+        if !run.is_empty() {
+            out.push(Piece::Text(std::mem::take(&mut run)));
+        }
+        out.push(Piece::Key(key));
+    }
+    if !run.is_empty() {
+        out.push(Piece::Text(run));
+    }
+    out
+}
+
+/// Text without line breaks, as text where the desktop takes it so (past its input method), else
+/// as typed.
+fn put_run(run: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
+    if run.is_empty() || cap.commit_text(run) {
+        return;
+    }
+    let gnome = cap.name() == "gnome";
+    for c in run.chars() {
+        let keysym = xk::of_char(c);
+        match typed_char(&ToAgent::Key { keysym, mods: 0 }, gnome) {
+            Some((c, beyond)) => typed.push(c, beyond),
+            None => report(cap.input(Input::Key { keysym, mods: 0 })),
+        }
+    }
+    paste(typed, clip, cap);
+}
+
 /// Pastes text no key there makes, through the clipboard.
 fn put_in(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
     if pending.is_empty() {
@@ -2220,6 +2281,14 @@ mod tests {
         // A web page takes the size it is shown at, whatever its shape was.
         assert_eq!(target((1280, 800), &view(1178, 696, 100), true), (1178, 696));
         assert_eq!(target((1280, 800), &view(1178, 696, 50), true), (589, 348));
+    }
+
+    #[test]
+    fn text_goes_in_lines_with_their_breaks_as_keys() {
+        let t = |s: &str| Piece::Text(s.into());
+        assert_eq!(pieces("x \u{d55c}"), vec![t("x \u{d55c}")]);
+        assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), Piece::Key(xk::RETURN), t("b"), Piece::Key(xk::RETURN), Piece::Key(xk::TAB), t("c"), Piece::Key(xk::RETURN)]);
+        assert_eq!(pieces(""), vec![]);
     }
 
     /// On GNOME a character typed (not a key pressed) is gathered with those typed with it, and

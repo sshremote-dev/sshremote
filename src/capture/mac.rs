@@ -417,6 +417,31 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    // The keyboard layout or input method in use, and whether it types ASCII.
+    fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(source: *const c_void, key: *const c_void) -> *const c_void;
+    static kTISPropertyInputSourceIsASCIICapable: *const c_void;
+}
+
+/// Whether the input source in use makes other text of the keys than ASCII: an input method
+/// (Korean, Japanese, Chinese) or a layout such as Russian.
+fn keys_make_other_text() -> bool {
+    // SAFETY: the source is released once read; the property belongs to it (not retained).
+    unsafe {
+        let source = TISCopyCurrentKeyboardInputSource();
+        if source.is_null() {
+            return false;
+        }
+        let ascii = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable);
+        let other = !ascii.is_null() && !CFBooleanGetValue(ascii);
+        CFRelease(source);
+        other
+    }
 }
 
 #[link(name = "Metal", kind = "framework")]
@@ -1565,7 +1590,13 @@ impl Capture for Mac {
     }
 
     fn commit_text(&mut self, text: &str) -> bool {
-        self.hands.text(text).is_ok()
+        // Keys as before while the layout types ASCII; under an input method, which would make
+        // other text of them, one event carrying the text, which it passes on as it is.
+        if self.scope != Scope::Screen && !self.keys_go_inside() {
+            return false;
+        }
+        // At the login window only key codes are taken.
+        !before_sign_in() && keys_make_other_text() && self.hands.text(text).is_ok()
     }
 }
 

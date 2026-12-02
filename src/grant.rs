@@ -51,6 +51,7 @@ pub fn needed(m: &ToAgent) -> Option<u8> {
     Some(match m {
         ToAgent::Key { .. }
         | ToAgent::KeyState { .. }
+        | ToAgent::Text(_)
         | ToAgent::Pointer { .. }
         | ToAgent::PointerBy { .. }
         | ToAgent::Button { .. }

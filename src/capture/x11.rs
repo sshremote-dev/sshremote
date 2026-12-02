@@ -62,6 +62,9 @@ pub struct X11 {
     atoms: Atoms,
     /// A connection of its own waking the agent as the screen or the pointer's picture changes.
     watch: Option<Watch>,
+    /// What was typed last (text through IBus, or keys) and when: keys pass through the input
+    /// method and text goes straight, so one right after the other could arrive first.
+    last_typed: Option<(bool, std::time::Instant)>,
 }
 
 /// Ends the watching thread as the capture goes (within a quarter second); `alive` until it ends.
@@ -257,6 +260,7 @@ impl X11 {
             root_size: (w, h),
             atoms,
             watch: None,
+            last_typed: None,
         };
         x.screens = x.read_monitors().unwrap_or_default();
         if x.screens.is_empty() {
@@ -722,8 +726,12 @@ impl Capture for X11 {
                     self.fake(xproto::BUTTON_RELEASE_EVENT, b)?;
                 }
             }
-            Input::KeyState { keysym, down } => self.key(keysym, down)?,
+            Input::KeyState { keysym, down } => {
+                self.settle(false);
+                self.key(keysym, down)?;
+            }
             Input::Key { keysym, mods } => {
+                self.settle(false);
                 let (_, shifted) = self.keycode(keysym)?;
                 let mut held: Vec<u32> = [(MOD_CTRL, 0xffe3), (MOD_ALT, 0xffe9), (MOD_SUPER, 0xffeb)].into_iter().filter(|(m, _)| mods & m != 0).map(|(_, k)| k).collect();
                 if mods & MOD_SHIFT != 0 || shifted {
@@ -749,6 +757,33 @@ impl Capture for X11 {
         }
         self.conn.flush().map_err(err)?;
         Ok(())
+    }
+
+    fn commit_text(&mut self, text: &str) -> bool {
+        self.settle(true);
+        let done = super::ibus::type_text(text) == super::ibus::Given::Typed;
+        if done {
+            self.last_typed = Some((true, std::time::Instant::now()));
+        }
+        done
+    }
+}
+
+impl X11 {
+    /// Keys after text, or text after keys, wait until what came before is through (`last_typed`).
+    fn settle(&mut self, text: bool) {
+        const GAP: std::time::Duration = std::time::Duration::from_millis(25);
+        if let Some((was_text, at)) = self.last_typed
+            && was_text != text
+        {
+            if text {
+                let _ = self.conn.sync();
+            }
+            std::thread::sleep(GAP.saturating_sub(at.elapsed()));
+        }
+        if !text {
+            self.last_typed = Some((false, std::time::Instant::now()));
+        }
     }
 }
 

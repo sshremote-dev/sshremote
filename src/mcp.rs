@@ -51,6 +51,8 @@ struct Server {
     ui: Option<ToClient>,
     /// Window ids of the latest listing, by the numbers shown for focus_window.
     ui_windows: Vec<u64>,
+    /// What the host's agent can do that older ones cannot (`ToClient::Can`).
+    can: u32,
 }
 
 /// Full resolution in true colour, but no stream: screenshots are taken on request.
@@ -293,6 +295,7 @@ impl Server {
             self.screen = (desk.0 as u32, desk.1 as u32);
             self.view = View { ox: 0.0, oy: 0.0, scale: 1.0 };
             self.heard = false;
+            self.can = 0;
             self.link = Some((sess, tx, rx));
         }
         Ok(self.link.as_mut().expect("made above"))
@@ -336,6 +339,7 @@ impl Server {
                     self.windows = Some(if error.is_empty() { Ok(list) } else { Err(error) });
                 }
                 Ev::Net(ToClient::Sharing { text, .. }) => self.sharing = Some(text),
+                Ev::Net(ToClient::Can(bits)) => self.can = bits,
                 Ev::Net(ToClient::AppList { list, error }) => self.apps = Some(if list.is_empty() && !error.is_empty() { Err(error) } else { Ok(list) }),
                 Ev::Net(ToClient::Launched { ok, text }) => self.launched = Some((ok, text)),
                 Ev::Net(m @ (ToClient::UiTree { .. } | ToClient::UiDone { .. })) => self.ui = Some(m),
@@ -475,6 +479,13 @@ impl Server {
             }
             "type" => {
                 let text = args.get("text").and_then(Value::as_str).ok_or("missing text")?;
+                // As written, whatever input method is on there (an older agent takes keys only;
+                // what it can do comes just after its hello).
+                self.settle()?;
+                if self.can & crate::proto::CAN_TEXT != 0 {
+                    self.send(ToAgent::Text(text.into()))?;
+                    return Ok(text_result(format!("typed {} characters", text.chars().count())));
+                }
                 for c in text.chars() {
                     let sym = match c {
                         '\n' => xk::RETURN,
@@ -749,6 +760,7 @@ pub fn run(opt: &Options) -> Result<(), String> {
         sharing: None,
         ui: None,
         ui_windows: Vec::new(),
+        can: 0,
     };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();

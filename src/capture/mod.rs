@@ -254,8 +254,8 @@ pub trait Capture {
         crate::xk::CONTROL_L
     }
 
-    /// Puts `text` into the focused text field as text, where keys cannot type it; false where
-    /// this desktop cannot (the agent pastes it then).
+    /// Puts `text` into the focused text field as it is written, past the input method (which
+    /// keeps its mode); false where this desktop cannot (the agent types or pastes it then).
     fn commit_text(&mut self, _text: &str) -> bool {
         false
     }

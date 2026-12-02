@@ -75,6 +75,8 @@ pub const CAN_SCREENS_WITH_HELPER: u32 = 4;
 pub const CAN_PRINT: u32 = 8;
 /// It encodes films in H.265 on its video hardware, for a viewer that chooses it.
 pub const CAN_H265: u32 = 16;
+/// It takes `ToAgent::Text`: text put in as written, whatever input method is on there.
+pub const CAN_TEXT: u32 = 32;
 
 pub struct Preset {
     pub name: &'static str,
@@ -344,6 +346,9 @@ pub enum ToAgent {
     /// The viewer has the print job `PrintJob` told of (printed it, saved it or let it go):
     /// the host lets its file go.
     Printed(u32),
+    /// Text to put in as it is written (an AI's typing), not as keys an input method there would
+    /// make other text of (Korean of Latin letters); a line break presses Enter, a tab Tab.
+    Text(String),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -1004,6 +1009,10 @@ impl ToAgent {
                 b.extend_from_slice(&id.to_le_bytes());
                 60
             }
+            ToAgent::Text(t) => {
+                b.extend_from_slice(t.as_bytes());
+                65
+            }
             ToAgent::Host { act, on } => {
                 b.extend_from_slice(&[*act, *on as u8]);
                 38
@@ -1102,6 +1111,7 @@ impl ToAgent {
             62 => ToAgent::SwitchSides { address: c.str()?, password: c.str()? },
             63 => ToAgent::OnTaken(c.u8()?),
             64 => ToAgent::SharePointer(String::from_utf8_lossy(c.rest()).chars().take(64).collect()),
+            65 => ToAgent::Text(String::from_utf8_lossy(c.rest()).into_owned()),
             55 => ToAgent::TrustToken(String::from_utf8_lossy(c.rest()).into_owned()),
             52 => ToAgent::FileResume {
                 id: c.u32()?,
@@ -1845,6 +1855,7 @@ mod tests {
             ToAgent::RemoveScreen("HEADLESS-2".into()),
             ToAgent::Prints(true),
             ToAgent::Printed(4),
+            ToAgent::Text("x\u{d55c}\n".into()),
             ToAgent::Host { act: 4, on: true },
             ToAgent::Call(true),
             ToAgent::Voice(vec![7, 8]),
