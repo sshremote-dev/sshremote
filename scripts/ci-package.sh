@@ -77,7 +77,7 @@ Summary: $SUMMARY
 License: MIT
 URL: https://sshremote.dev
 BuildArch: $ARCH
-Requires: glibc >= 2.39
+Requires: glibc >= 2.35
 Recommends: curl, xdg-utils, openssh-clients
 %global debug_package %{nil}
 %global __os_install_post %{nil}
