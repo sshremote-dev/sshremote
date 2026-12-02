@@ -254,6 +254,9 @@ impl Capture for WithCameras {
     fn commit_text(&mut self, text: &str) -> bool {
         self.now_mut().commit_text(text)
     }
+    fn pastes_with_shift(&self) -> bool {
+        self.now().pastes_with_shift()
+    }
     fn shortcut_key(&self) -> u32 {
         self.screen.shortcut_key()
     }
