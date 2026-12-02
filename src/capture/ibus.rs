@@ -41,38 +41,68 @@ const QUIET: Duration = Duration::from_millis(100);
 /// What the process is called by (`run`).
 pub const FLAG: &str = "--type-through-ibus";
 
-/// `text` typed into the text field that has the focus; false where none takes it so.
-pub fn type_text(text: &str) -> bool {
-    static HOLDER: Mutex<Holder> = Mutex::new(Holder { child: None, stuck: false });
+/// What became of text given to IBus.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Given {
+    /// Typed into the text field that has the focus.
+    Typed,
+    /// IBus knows of no text field with the focus.
+    NoField,
+    /// The same, from an IBus that has not typed anything here yet: one started again (after it
+    /// aborted) knows of the desktop's text field only once a key has gone through it.
+    NotYet,
+    /// Not taken so (no IBus here, or it does not answer).
+    Not,
+}
+
+/// `text` typed into the text field that has the focus.
+pub fn type_text(text: &str) -> Given {
+    // No IBus here (another input method, or none).
+    let Some(at) = address().map(|a| a.to_string()) else {
+        return Given::Not;
+    };
+    static HOLDER: Mutex<Holder> = Mutex::new(Holder { child: None, stuck: false, typed_at: None });
     let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
     if h.stuck {
-        return false;
+        return Given::Not;
     }
     // Once more if the one there just went, as it had been idle long enough.
     for _ in 0..2 {
         let since = Instant::now();
         match h.ask(text) {
-            Some(done) => return done,
+            // Said once for each IBus (a new one listens at another address).
+            Some(Given::NoField) if h.typed_at.as_ref() != Some(&at) => {
+                h.typed_at = Some(at);
+                return Given::NotYet;
+            }
+            Some(given) => {
+                if given == Given::Typed {
+                    h.typed_at = Some(at);
+                }
+                return given;
+            }
             // An IBus that does not answer is not asked again.
             None if since.elapsed() > WITHIN => {
                 h.stuck = true;
-                return false;
+                return Given::Not;
             }
             None => {}
         }
     }
-    false
+    Given::Not
 }
 
 /// The process holding the name, as the agent knows it.
 struct Holder {
     child: Option<Child>,
     stuck: bool,
+    /// The address of the IBus that typed here, or was given its chance to.
+    typed_at: Option<String>,
 }
 
 impl Holder {
-    /// Whether the process there typed `text`; None if it is gone or does not answer.
-    fn ask(&mut self, text: &str) -> Option<bool> {
+    /// What the process there did with `text`; None if it is gone or does not answer.
+    fn ask(&mut self, text: &str) -> Option<Given> {
         let answer = self.talk(text);
         if answer.is_none()
             && let Some(mut c) = self.child.take()
@@ -83,7 +113,7 @@ impl Holder {
         answer
     }
 
-    fn talk(&mut self, text: &str) -> Option<bool> {
+    fn talk(&mut self, text: &str) -> Option<Given> {
         if self.child.is_none() {
             // This program once more (also one replaced meanwhile by an update).
             self.child = Command::new("/proc/self/exe").arg(FLAG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok();
@@ -97,7 +127,11 @@ impl Holder {
         }
         let mut answer = [0];
         stdout.read_exact(&mut answer).ok()?;
-        Some(answer[0] == 1)
+        Some(match answer[0] {
+            1 => Given::Typed,
+            2 => Given::NoField,
+            _ => Given::Not,
+        })
     }
 }
 
@@ -109,7 +143,8 @@ fn ready(fd: i32, within: Duration) -> bool {
 }
 
 /// The process that does it: texts in (each its length, four bytes, then the text), an answer out
-/// for each (1 if typed); it ends once none came for a while, or the agent is gone.
+/// for each (1 typed, 2 no text field has the focus, 0 not); it ends once none came for a while,
+/// or the agent is gone.
 pub fn run() -> Result<(), String> {
     // SAFETY: what ends the agent, or stops its service, lets this give the name back.
     unsafe {
@@ -139,7 +174,12 @@ pub fn run() -> Result<(), String> {
         {
             p.give_back();
         }
-        if output.write_all(&[(done == Some(true)) as u8]).and_then(|_| output.flush()).is_err() {
+        let answer = match done {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        if output.write_all(&[answer]).and_then(|_| output.flush()).is_err() {
             break;
         }
     }
