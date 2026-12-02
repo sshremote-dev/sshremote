@@ -129,10 +129,14 @@ impl App {
             ui.label(RichText::new(t!("Nobody.")).weak().size(12.5));
         }
         for v in viewers {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::DESKTOP).size(14.0).color(good()));
-                ui.label(RichText::new(t!("A viewer, {}", crate::lang::tr_msg(&v.describe()))).size(13.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The button keeps its room; the words wrap beside it (a narrow window, a long language).
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(ic::DESKTOP).size(14.0).color(good()));
+                    ui.add(egui::Label::new(RichText::new(t!("A viewer, {}", crate::lang::tr_msg(&v.describe()))).size(13.0)).wrap());
+                },
+                |ui| {
                     if ui.add(kit::danger(t!("End"), false).min_size(Vec2::new(0.0, 26.0))).on_hover_text(t!("End this connection now")).clicked() {
                         if by_service {
                             if let Err(e) = access::ask_to_end(v.n) {
@@ -142,8 +146,8 @@ impl App {
                             access::disconnect(v.n);
                         }
                     }
-                });
-            });
+                },
+            );
         }
         // The service's list is read again while it is shown.
         if by_service {
@@ -325,26 +329,35 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(what).size(12.5)).wrap());
                         ui.add_space(6.0);
                         let admin = !cfg!(windows) || crate::admin::elevated();
-                        ui.horizontal(|ui| {
-                            if !svc.known {
-                                kit::loading(ui, t!("Looking for the service\u{2026}"));
-                            } else if svc.installed && !svc.this {
-                                ui.label(RichText::new(format!("{}  {}", ic::WARNING, t!("An older copy is installed"))).color(warn()));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The buttons keep their room; the words wrap beside them.
+                        let sides = egui::Sides::new().shrink_left();
+                        if !svc.known {
+                            ui.horizontal(|ui| kit::loading(ui, t!("Looking for the service\u{2026}")));
+                        } else if svc.installed && !svc.this {
+                            sides.show(
+                                ui,
+                                |ui| ui.add(egui::Label::new(RichText::new(format!("{}  {}", ic::WARNING, t!("An older copy is installed"))).color(warn())).wrap()),
+                                |ui| {
                                     if ui.add_enabled(admin, theme::primary(format!("{}  {}", ic::DOWNLOAD, t!("Update it")))).on_disabled_hover_text(t!("Needs administrator rights")).clicked() {
                                         service = Some(true);
                                     }
-                                });
-                            } else if svc.installed {
-                                ui.label(RichText::new(format!("{}  {}", ic::CHECK_CIRCLE, if svc.runs { t!("Installed and running") } else { t!("Installed") })).color(good()));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                },
+                            );
+                        } else if svc.installed {
+                            sides.show(
+                                ui,
+                                |ui| ui.add(egui::Label::new(RichText::new(format!("{}  {}", ic::CHECK_CIRCLE, if svc.runs { t!("Installed and running") } else { t!("Installed") })).color(good())).wrap()),
+                                |ui| {
                                     if ui.add_enabled(admin, kit::danger(t!("Remove"), false)).on_disabled_hover_text(t!("Needs administrator rights")).clicked() {
                                         service = Some(false);
                                     }
-                                });
-                            } else {
-                                ui.label(RichText::new(t!("Not installed: remote access works while this window is open.")).weak().size(12.5));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                },
+                            );
+                        } else {
+                            sides.show(
+                                ui,
+                                |ui| ui.add(egui::Label::new(RichText::new(t!("Not installed: remote access works while this window is open.")).weak().size(12.5)).wrap()),
+                                |ui| {
                                     if admin {
                                         if ui.add(theme::primary(format!("{}  {}", ic::DOWNLOAD, t!("Install")))).clicked() {
                                             cfg.enabled = true;
@@ -354,9 +367,9 @@ impl App {
                                     } else if ui.add(kit::secondary(format!("{}  {}", ic::SHIELD_CHECK, t!("As administrator")))).on_hover_text(t!("Installing needs administrator rights")).clicked() {
                                         restart = true;
                                     }
-                                });
-                            }
-                        });
+                                },
+                            );
+                        }
                         // Nobody sits at a computer the service keeps reachable to click "Update".
                         ui.add_space(4.0);
                         if ui
@@ -587,22 +600,25 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(RichText::new(t!("Two-step sign-in")).strong());
                         if !cfg.totp.is_empty() {
-                            ui.horizontal(|ui| {
-                                kit::dot(ui, good());
-                                ui.label(t!("On: viewers give the code of your authenticator app with the password."));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Sides::new().shrink_left().show(
+                                ui,
+                                |ui| {
+                                    kit::dot(ui, good());
+                                    ui.add(egui::Label::new(t!("On: viewers give the code of your authenticator app with the password.")).wrap());
+                                },
+                                |ui| {
                                     if ui.add(kit::danger(t!("Turn off"), false)).clicked() {
                                         cfg.totp.clear();
                                         cfg.trusted.clear();
                                         changed = true;
                                     }
-                                });
-                            });
+                                },
+                            );
                             // Devices let in without the code, which can be forgotten here.
                             let trusted: Vec<&crate::access::Trusted> = cfg.trusted_now().collect();
                             if !trusted.is_empty() {
                                 let mut forget = false;
-                                ui.horizontal(|ui| {
+                                egui::Sides::new().shrink_left().show(ui, |ui| {
                                     let n = trusted.len();
                                     let latest = trusted.iter().map(|t| t.used).max().unwrap_or(0);
                                     let days = crate::access::TRUST_DAYS;
@@ -612,14 +628,13 @@ impl App {
                                         (true, false) => t!("{} trusted device may come in without the code (each for {} days); the last came {}", n, days, crate::sys::local_time(latest)),
                                         (false, false) => t!("{} trusted devices may come in without the code (each for {} days); the last came {}", n, days, crate::sys::local_time(latest)),
                                     };
-                                    ui.label(RichText::new(text).size(12.5))
+                                    ui.add(egui::Label::new(RichText::new(text).size(12.5)).wrap())
                                         .on_hover_text(trusted.iter().map(|t| {
                                             let from = if t.from.is_empty() { "?" } else { &t.from };
                                             if t.used == 0 { t!("from {}, since {}, not back yet", from, crate::sys::local_time(t.at)) } else { t!("from {}, since {}", from, crate::sys::local_time(t.at)) }
                                         }).collect::<Vec<_>>().join("\n"));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        forget = ui.add(kit::ghost(t!("Forget them"))).on_hover_text(t!("They give the code again next time")).clicked();
-                                    });
+                                }, |ui| {
+                                    forget = ui.add(kit::ghost(t!("Forget them"))).on_hover_text(t!("They give the code again next time")).clicked();
                                 });
                                 if forget {
                                     cfg.trusted.clear();

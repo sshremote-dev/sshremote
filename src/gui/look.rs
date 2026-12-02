@@ -1354,14 +1354,18 @@ fn editor(ui: &mut egui::Ui, l: &mut Look, ed: &mut Editor) {
     let mut act: Option<(usize, i8)> = None;
     for (i, ly) in l.layers.iter_mut().enumerate() {
         egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut ly.on, "");
-                if let Ok(Some((t, _))) = picture(ui.ctx(), &ly.src, false, 64.0) {
-                    let s = t.size_vec2();
-                    ui.add(egui::Image::new(&t).fit_to_exact_size(Vec2::new(56.0, 56.0 * s.y / s.x.max(1.0))).corner_radius(3));
-                }
-                ui.label(RichText::new(layer_name(&ly.src)).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The buttons keep their room; a long name is cut short beside them.
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.checkbox(&mut ly.on, "");
+                    if let Ok(Some((t, _))) = picture(ui.ctx(), &ly.src, false, 64.0) {
+                        let s = t.size_vec2();
+                        ui.add(egui::Image::new(&t).fit_to_exact_size(Vec2::new(56.0, 56.0 * s.y / s.x.max(1.0))).corner_radius(3));
+                    }
+                    ui.add(egui::Label::new(RichText::new(layer_name(&ly.src)).strong()).truncate());
+                },
+                |ui| {
                     if ui.small_button(ic::X).on_hover_text(t!("Remove")).clicked() {
                         act = Some((i, 0));
                     }
@@ -1371,8 +1375,8 @@ fn editor(ui: &mut egui::Ui, l: &mut Look, ed: &mut Editor) {
                     if ui.small_button(ic::CARET_UP).on_hover_text(t!("Further forward")).clicked() {
                         act = Some((i, -1));
                     }
-                });
-            });
+                },
+            );
             if let Err(e) = picture(ui.ctx(), &ly.src, false, 64.0) {
                 ui.colored_label(super::bad(), t!("Cannot use it: {}", crate::lang::tr_msg(&e)));
             }
