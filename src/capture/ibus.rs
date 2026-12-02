@@ -309,16 +309,29 @@ fn address() -> Option<Address> {
     if let Ok(a) = std::env::var("IBUS_ADDRESS") {
         return a.parse().ok();
     }
-    let file = match std::env::var_os("IBUS_ADDRESS_FILE") {
-        Some(f) => PathBuf::from(f),
+    let files = match std::env::var_os("IBUS_ADDRESS_FILE") {
+        Some(f) => vec![PathBuf::from(f)],
         None => {
             let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
             let machine = ["/var/lib/dbus/machine-id", "/etc/machine-id"].iter().find_map(|f| std::fs::read_to_string(f).ok())?;
-            let display = std::env::var("WAYLAND_DISPLAY").map(|w| format!("unix-{w}")).unwrap_or_else(|_| x_display(&std::env::var("DISPLAY").unwrap_or_default()));
-            config.join("ibus/bus").join(format!("{}-{display}", machine.trim()))
+            let at = |display: String| config.join("ibus/bus").join(format!("{}-{display}", machine.trim()));
+            // A Wayland session's name may still be in a service's environment after an X11
+            // session took its place (or the other way): the file whose IBus still runs.
+            let mut files: Vec<PathBuf> = std::env::var("WAYLAND_DISPLAY").map(|w| at(format!("unix-{w}"))).into_iter().collect();
+            files.push(at(x_display(&std::env::var("DISPLAY").unwrap_or_default())));
+            files
         }
     };
-    said_address(&std::fs::read_to_string(file).ok()?)
+    let file = files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).find(|f| still_runs(f))?;
+    said_address(&file)
+}
+
+/// Whether the IBus that wrote an address file still runs (as far as the file says which).
+fn still_runs(file: &str) -> bool {
+    file.lines()
+        .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .is_none_or(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -337,6 +350,14 @@ fn said_address(file: &str) -> Option<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_file_of_an_ibus_gone_is_passed_over() {
+        let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
+        assert!(still_runs(&file(std::process::id())));
+        assert!(!still_runs(&file(u32::MAX - 1)));
+        assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
+    }
 
     #[test]
     fn what_ibus_is_told_has_the_shape_it_reads() {
