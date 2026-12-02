@@ -554,11 +554,12 @@ impl Gnome {
 
     /// Waits until key events sent `GAP` ago or more and text typed as text are both through:
     /// Mutter passes keys on through its input thread and the input method, and text goes
-    /// straight, so one sent right after the other could arrive first.
+    /// straight, so one sent right after the other could arrive first. Two texts at once, the
+    /// program in front would be given only the second (Mutter hands on both before saying done).
     fn settle(&mut self, now_text: bool) {
         const GAP: std::time::Duration = std::time::Duration::from_millis(25);
         if let Some((text, at)) = self.last_typed
-            && text != now_text
+            && (text || now_text)
         {
             let left = GAP.saturating_sub(at.elapsed());
             if !left.is_zero() {
@@ -1210,7 +1211,7 @@ impl Capture for Gnome {
             return false;
         }
         self.settle(true);
-        let done = self.helper_commit(text) || super::ibus::type_text(text);
+        let done = super::ibus::type_text(text) || self.helper_commit(text);
         self.last_typed = Some((true, std::time::Instant::now()));
         done
     }
