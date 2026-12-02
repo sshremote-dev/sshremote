@@ -818,21 +818,54 @@ fn xwayland_runs() -> bool {
     })
 }
 
-/// The helper extension's files, as this program has them.
-const HELPER_FILES: [(&str, &str); 2] = [
-    ("metadata.json", include_str!("../../assets/gnome-helper/metadata.json")),
-    ("extension.js", include_str!("../../assets/gnome-helper/extension.js")),
-];
+/// The helper extension's files for GNOME Shell `major`: as this program has them, or (before 45,
+/// which loads extensions as modules) in the older form.
+fn helper_files(major: u32) -> [(&'static str, String); 2] {
+    let metadata = include_str!("../../assets/gnome-helper/metadata.json");
+    let script = include_str!("../../assets/gnome-helper/extension.js");
+    if major >= 45 {
+        return [("metadata.json", metadata.into()), ("extension.js", script.into())];
+    }
+    let mut m: serde_json::Value = serde_json::from_str(metadata).unwrap_or_default();
+    m["shell-version"] = serde_json::json!(["42", "43", "44"]);
+    let mut lines = Vec::new();
+    let mut imported = false;
+    for line in script.lines() {
+        if line.starts_with("import ") {
+            if !std::mem::replace(&mut imported, true) {
+                lines.push("const {GLib, Gio, Meta, Shell} = imports.gi;".to_string());
+                lines.push("const Main = imports.ui.main;".to_string());
+            }
+            continue;
+        }
+        lines.push(line.replace("export default class DeskHelper extends Extension {", "class DeskHelper {"));
+    }
+    lines.push("\nfunction init() {\n    return new DeskHelper();\n}\n".to_string());
+    [("metadata.json", format!("{m:#}\n")), ("extension.js", lines.join("\n"))]
+}
 
-/// A helper installed by an older sshremote is brought up to date, once per agent; GNOME loads
-/// the new files at the next login.
+/// The major version of the GNOME Shell running here (45 where it does not say).
+fn shell_major() -> u32 {
+    let version = zbus::block_on(async {
+        let conn = Connection::session().await.ok()?;
+        let p = Proxy::new(&conn, "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell").await.ok()?;
+        p.get_property::<String>("ShellVersion").await.ok()
+    });
+    version.and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or(45)
+}
+
+/// A helper installed by an older sshremote, or for another GNOME, is brought up to date, once per
+/// agent; GNOME loads the new files at the next login.
 pub(super) fn update_helper() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let dir = helper_dir();
-        for (name, body) in HELPER_FILES {
+        if !dir.join("extension.js").exists() {
+            return;
+        }
+        for (name, body) in helper_files(shell_major()) {
             let path = dir.join(name);
-            if path.exists() && std::fs::read_to_string(&path).ok().as_deref() != Some(body) {
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
                 let _ = std::fs::write(&path, body);
             }
         }
@@ -915,7 +948,7 @@ impl Capture for Gnome {
     fn install_helper(&mut self) -> Result<String, String> {
         let dir = helper_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for (name, body) in HELPER_FILES {
+        for (name, body) in helper_files(shell_major()) {
             std::fs::write(dir.join(name), body).map_err(|e| format!("{name}: {e}"))?;
         }
         // Enabled in the settings now; GNOME Shell on Wayland loads new extensions only at login.
@@ -1311,6 +1344,20 @@ impl Drop for Gnome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gnome_before_45_gets_the_helper_in_its_own_form() {
+        let [(_, meta), (_, js)] = helper_files(42);
+        let m: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(m["shell-version"], serde_json::json!(["42", "43", "44"]));
+        assert_eq!(m["uuid"], HELPER_UUID);
+        assert!(!js.lines().any(|l| l.starts_with("import ") || l.starts_with("export ")));
+        assert_eq!(js.matches("imports.gi").count(), 1);
+        assert!(js.contains("class DeskHelper {") && js.ends_with("function init() {\n    return new DeskHelper();\n}\n"));
+        let [(_, meta), (_, js)] = helper_files(46);
+        assert_eq!(meta, include_str!("../../assets/gnome-helper/metadata.json"));
+        assert_eq!(js, include_str!("../../assets/gnome-helper/extension.js"));
+    }
 
     #[test]
     fn the_helper_joins_the_enabled_extensions() {
