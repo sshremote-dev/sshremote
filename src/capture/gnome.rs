@@ -809,6 +809,15 @@ fn with_helper(list: &str) -> String {
     format!("[{}]", names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", "))
 }
 
+/// Whether this user's Xwayland runs.
+fn xwayland_runs() -> bool {
+    let me = unsafe { libc::getuid() };
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+        use std::os::unix::fs::MetadataExt;
+        e.metadata().is_ok_and(|m| m.uid() == me) && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "Xwayland")
+    })
+}
+
 /// The helper extension's files, as this program has them.
 const HELPER_FILES: [(&str, &str); 2] = [
     ("metadata.json", include_str!("../../assets/gnome-helper/metadata.json")),
@@ -1214,6 +1223,13 @@ impl Capture for Gnome {
         let done = super::ibus::type_text(text) || self.helper_commit(text);
         self.last_typed = Some((true, std::time::Instant::now()));
         done
+    }
+
+    fn pastes_with_shift(&self) -> bool {
+        // Only an X window can be told (and asked of Xwayland only while it runs: asking would
+        // start it); those that take text from IBus never come to a paste.
+        const TERMINALS: [&str; 5] = ["kitty", "alacritty", "org.wezfurlong.wezterm", "st", "st-256color"];
+        xwayland_runs() && super::x11::class_in_front().is_some_and(|c| TERMINALS.contains(&c.to_lowercase().as_str()))
     }
 
     fn input(&mut self, ev: Input) -> Result<(), String> {

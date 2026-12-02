@@ -259,6 +259,12 @@ pub trait Capture {
     fn commit_text(&mut self, _text: &str) -> bool {
         false
     }
+
+    /// Whether the program in front is a terminal that pastes with Shift added (Ctrl+Shift+V),
+    /// where the backend can tell.
+    fn pastes_with_shift(&self) -> bool {
+        false
+    }
 }
 
 /// A viewer's mouse button (1 left, 2 middle, 3 right, 8 back, 9 forward) as a Linux input code.

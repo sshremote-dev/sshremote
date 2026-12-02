@@ -205,6 +205,18 @@ impl Keys {
     }
 }
 
+/// The class (WM_CLASS) of the X window in front; None while none is (under Wayland, while a
+/// Wayland window has the focus) or there is no X display running.
+pub(super) fn class_in_front() -> Option<String> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let id = conn.get_property(false, root, active, xproto::AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next().filter(|w| *w != 0)?;
+    let class = conn.get_property(false, id, xproto::AtomEnum::WM_CLASS, xproto::AtomEnum::STRING, 0, 256).ok()?.reply().ok()?;
+    // "instance\0Class\0"
+    class.value.split(|b| *b == 0).rfind(|x| !x.is_empty()).map(|c| String::from_utf8_lossy(c).into_owned())
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     format!("X11: {e}")
 }

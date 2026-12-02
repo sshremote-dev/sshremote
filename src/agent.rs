@@ -2043,7 +2043,7 @@ fn beyond_layout(keysym: u32) -> bool {
 }
 
 /// Puts in text the backend cannot type: as text where it can (through GNOME's input method:
-/// terminals too), else through the clipboard and Ctrl+V.
+/// terminals too), else through the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal).
 fn paste(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
     if pending.is_empty() {
         return;
@@ -2056,7 +2056,14 @@ fn paste(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn captu
         report(Err("text outside the keyboard layout needs the clipboard, which is unavailable".into()));
         return;
     }
-    shortcut(cap, 'v');
+    if cap.pastes_with_shift() {
+        let (c, s, v) = (xk::CONTROL_L, xk::SHIFT_L, 'v' as u32);
+        for (k, down) in [(c, true), (s, true), (v, true), (v, false), (s, false), (c, false)] {
+            report(cap.input(Input::KeyState { keysym: k, down }));
+        }
+    } else {
+        shortcut(cap, 'v');
+    }
     // Applications fetch pasted text asynchronously; let it land before the next keys.
     thread::sleep(Duration::from_millis(150));
 }
