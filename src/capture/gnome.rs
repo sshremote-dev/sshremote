@@ -1260,7 +1260,10 @@ impl Capture for Gnome {
     }
 
     fn commit_text(&mut self, text: &str) -> bool {
-        // Text goes where keys do, and only then.
+        // Text goes where keys do, and only then (looked at again: it may have just been clicked).
+        if self.app.as_ref().is_some_and(|a| !a.focused) {
+            self.refresh_app(true);
+        }
         if self.portal.as_ref().is_some_and(|p| !p.keyboard) || self.app.as_ref().is_some_and(|a| !a.focused) {
             return false;
         }
@@ -1291,7 +1294,11 @@ impl Capture for Gnome {
                 }
             };
         }
-        // Sharing a program or a window: clicks only on it, keys only while it has the focus.
+        // Sharing a program or a window: clicks only on it, keys only while it has the focus (looked
+        // at again before a key is turned away: it may have just been clicked).
+        if self.app.as_ref().is_some_and(|a| !a.focused) && matches!(ev, Input::Key { .. } | Input::KeyState { down: true, .. }) {
+            self.refresh_app(true);
+        }
         if let Some(a) = self.app.as_mut() {
             if let Input::Move { x, y } = &ev {
                 a.inside = a.shown.iter().any(|r| r.contains(*x as i32, *y as i32));
