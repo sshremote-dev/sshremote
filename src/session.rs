@@ -390,19 +390,27 @@ impl Session {
         self.started.elapsed().as_secs()
     }
 
-    /// Pings a session that has sent nothing for a while, from a thread of its own: a window
-    /// not drawn (minimized) runs no frames to ping from, and the agent ends a session it hears
-    /// nothing from for two minutes. Ends with the session.
+    /// Pings a session that has sent or heard nothing for a while, from a thread of its own: a
+    /// window not drawn (minimized) runs no frames to ping from, and the agent ends a session it
+    /// hears nothing from for two minutes; a paused picture (an AI's, sending only keys) brings
+    /// nothing back but the answer to a ping, and two minutes of nothing heard ends it here.
+    /// Ends with the session.
     fn keep_up(&self) {
-        let (writer, sent_at, started) = (Arc::downgrade(&self.writer), self.sent_at.clone(), self.started);
+        let (writer, sent_at, started, rx) = (Arc::downgrade(&self.writer), self.sent_at.clone(), self.started, self.rx_bytes.clone());
         thread::spawn(move || {
+            // Bytes heard so far, and when they last grew.
+            let mut heard = (rx.load(Ordering::Relaxed), 0);
             loop {
                 thread::sleep(Duration::from_secs(15));
                 let Some(writer) = writer.upgrade() else { return };
                 let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(w) = writer.as_mut() else { return };
                 let now = started.elapsed().as_secs();
-                if now.saturating_sub(sent_at.load(Ordering::Relaxed)) < 45 {
+                let got = rx.load(Ordering::Relaxed);
+                if got != heard.0 {
+                    heard = (got, now);
+                }
+                if now.saturating_sub(sent_at.load(Ordering::Relaxed)) < 45 && now.saturating_sub(heard.1) < 45 {
                     continue;
                 }
                 let (k, p) = ToAgent::Ping(0).encode();
