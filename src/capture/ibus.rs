@@ -279,11 +279,24 @@ fn address() -> Option<Address> {
     if let Ok(a) = std::env::var("IBUS_ADDRESS") {
         return a.parse().ok();
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    let machine = ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().find_map(|f| std::fs::read_to_string(f).ok())?;
-    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-    let file = config.join("ibus/bus").join(format!("{}-unix-{display}", machine.trim()));
+    let file = match std::env::var_os("IBUS_ADDRESS_FILE") {
+        Some(f) => PathBuf::from(f),
+        None => {
+            let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            let machine = ["/var/lib/dbus/machine-id", "/etc/machine-id"].iter().find_map(|f| std::fs::read_to_string(f).ok())?;
+            let display = std::env::var("WAYLAND_DISPLAY").map(|w| format!("unix-{w}")).unwrap_or_else(|_| x_display(&std::env::var("DISPLAY").unwrap_or_default()));
+            config.join("ibus/bus").join(format!("{}-{display}", machine.trim()))
+        }
+    };
     said_address(&std::fs::read_to_string(file).ok()?)
+}
+
+/// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
+/// "unix" for no host.
+fn x_display(display: &str) -> String {
+    let (host, rest) = display.split_once(':').unwrap_or((display, "0"));
+    let number = rest.split('.').next().unwrap_or_default();
+    format!("{}-{number}", if host.is_empty() { "unix" } else { host })
 }
 
 /// The address in the file IBus writes for its clients.
@@ -298,6 +311,14 @@ mod tests {
     #[test]
     fn what_ibus_is_told_has_the_shape_it_reads() {
         assert_eq!(ibus_text("\u{d55c}\u{ae00}").unwrap().value_signature().to_string(), "(sa{sv}sv)");
+    }
+
+    #[test]
+    fn the_file_is_named_after_the_x_display_as_ibus_names_it() {
+        assert_eq!(x_display(":0"), "unix-0");
+        assert_eq!(x_display(":1.0"), "unix-1");
+        assert_eq!(x_display("box:2.1"), "box-2");
+        assert_eq!(x_display(""), "unix-0");
     }
 
     #[test]
