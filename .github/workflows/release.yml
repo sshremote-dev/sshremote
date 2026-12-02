@@ -55,12 +55,12 @@ jobs:
       - name: Linux libraries
         if: matrix.build.setup == 'linux'
         run: |
-          apt-get update
+          sh scripts/apt-update.sh
           apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config cmake nasm libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libasound2-dev libxkbcommon-dev libwayland-dev
       - name: MinGW-w64
         if: matrix.build.setup == 'mingw'
         run: |
-          sudo apt-get update
+          sudo sh scripts/apt-update.sh
           sudo apt-get install -y cmake nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-i686
           for a in x86_64 i686; do
             sudo update-alternatives --set $a-w64-mingw32-gcc /usr/bin/$a-w64-mingw32-gcc-posix
@@ -115,22 +115,22 @@ jobs:
           name: ${{ matrix.build.from }}
       - name: rpmbuild
         if: matrix.package == 'rpm'
-        run: sudo apt-get update && sudo apt-get install -y rpm
+        run: sudo sh scripts/apt-update.sh && sudo apt-get install -y rpm
       - name: wixl
         if: matrix.package == 'msi'
-        run: sudo apt-get update && sudo apt-get install -y wixl
+        run: sudo sh scripts/apt-update.sh && sudo apt-get install -y wixl
       - name: Package
         run: scripts/ci-package.sh "${{ matrix.package }}" "./${{ matrix.build.from }}" "${{ matrix.file }}" "${{ matrix.arch }}"
       - name: Install here
         if: matrix.package == 'deb'
-        run: sudo apt-get update && sudo apt-get install -y "./${{ matrix.file }}" && sshremote --version && test -f /usr/share/applications/sshremote.desktop
+        run: sudo sh scripts/apt-update.sh && sudo apt-get install -y "./${{ matrix.file }}" && sshremote --version && test -f /usr/share/applications/sshremote.desktop
       - name: Install in the oldest system it is for
         if: matrix.package == 'deb'
         env:
           FILE: ${{ matrix.file }}
         run: |
           image=$(jq -r --arg from "${{ matrix.build.from }}" '.platforms[] | select(.file == $from) | .build.image' release/platforms.json)
-          docker run --rm -v "$PWD:/w:ro" -w /w -e FILE "$image" sh -euc 'apt-get update; apt-get install -y "./$FILE"; scripts/ci-check.sh /usr/bin/sshremote'
+          docker run --rm -v "$PWD:/w:ro" -w /w -e FILE "$image" sh -euc 'sh scripts/apt-update.sh; apt-get install -y "./$FILE"; scripts/ci-check.sh /usr/bin/sshremote'
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: ${{ matrix.file }}
