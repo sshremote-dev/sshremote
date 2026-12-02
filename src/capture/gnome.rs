@@ -565,20 +565,25 @@ impl Gnome {
             if !left.is_zero() {
                 std::thread::sleep(left);
             }
-            // Text after keys: GNOME Shell answers once it has taken in what came before; one that
-            // kept them waiting (busy) still has them to pass through IBus.
-            if now_text && !text && !self.shell_answers_within(std::time::Duration::from_millis(5)) {
-                std::thread::sleep(GAP);
+            // Text: GNOME Shell answers once it has taken in what came before (one thread reads its
+            // connections in turn), keys still to pass through IBus or the last text, whose "done"
+            // Mutter says a moment later. One slow to answer is busy, and is given twice as long
+            // again (on a slow computer, more than GAP).
+            if now_text {
+                let took = self.shell_answer_time();
+                if took > std::time::Duration::from_millis(5) {
+                    std::thread::sleep((took * 2).clamp(GAP, std::time::Duration::from_millis(500)));
+                }
             }
         }
         self.last_typed = Some((now_text, std::time::Instant::now()));
     }
 
-    /// Whether GNOME Shell answers a question within `within`.
-    fn shell_answers_within(&self, within: std::time::Duration) -> bool {
+    /// How long GNOME Shell takes to answer a question.
+    fn shell_answer_time(&self) -> std::time::Duration {
         let asked = std::time::Instant::now();
         let _ = zbus::block_on(self.conn.call_method(Some(SHELL), "/org/gnome/Shell", Some("org.freedesktop.DBus.Properties"), "Get", &(SHELL, "ShellVersion")));
-        asked.elapsed() <= within
+        asked.elapsed()
     }
 
     fn helper_activate(&self, id: u64) {
