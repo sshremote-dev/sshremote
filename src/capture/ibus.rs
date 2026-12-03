@@ -153,7 +153,7 @@ pub fn run() -> Result<(), String> {
             libc::signal(s, libc::SIG_IGN);
         }
     }
-    let address = address();
+    let mut at: Option<Address> = None;
     let mut panel: Option<Line> = None;
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     while ready(0, HOLD) {
@@ -164,15 +164,24 @@ pub fn run() -> Result<(), String> {
         let mut text = vec![0; u32::from_le_bytes(size) as usize];
         input.read_exact(&mut text).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&text);
-        if panel.is_none() {
-            panel = address.as_ref().and_then(Line::panel);
-        }
-        let done = panel.as_mut().and_then(|p| p.give(&text));
-        // One that failed is given up: it may no longer be the panel.
-        if done.is_none()
-            && let Some(p) = panel.take()
-        {
-            p.give_back();
+        let mut done = None;
+        for _ in 0..2 {
+            if panel.is_none() {
+                at = address();
+                panel = at.as_ref().and_then(Line::panel);
+            }
+            done = panel.as_mut().and_then(|p| p.give(&text));
+            if done.is_some() {
+                break;
+            }
+            // One that failed is given up: it may no longer be the panel.
+            if let Some(p) = panel.take() {
+                p.give_back();
+            }
+            // Once more only where another IBus listens by now: the one gone typed nothing.
+            if address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
+                break;
+            }
         }
         let answer = match done {
             Some(true) => 1,
@@ -371,7 +380,8 @@ fn still_runs(file: &str) -> bool {
     file.lines()
         .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
         .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_none_or(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+        // Its number may be another program's by now.
+        .is_none_or(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "ibus-daemon"))
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -394,7 +404,7 @@ mod tests {
     #[test]
     fn an_address_file_of_an_ibus_gone_is_passed_over() {
         let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
-        assert!(still_runs(&file(std::process::id())));
+        assert!(!still_runs(&file(std::process::id())), "its number is another program's now");
         assert!(!still_runs(&file(u32::MAX - 1)));
         assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
     }
