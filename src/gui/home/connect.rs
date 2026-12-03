@@ -1080,14 +1080,23 @@ impl App {
         let mut close = false;
         let mut add = None;
         kit::card(ui, |ui| {
+            // What was said of something else (Remote Desktop, a wake-up) stands without the title.
+            let titled = self.lan.coming.is_some() || self.lan.looked;
+            let said = |ui: &mut egui::Ui| ui.add(egui::Label::new(RichText::new(&self.lan.said).color(super::super::brand())).wrap());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t!("On this network")).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     close = ui.add(egui::Button::new(RichText::new(ic::X).size(13.0)).frame_when_inactive(false)).on_hover_text(t!("Close")).clicked();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        if titled {
+                            ui.label(RichText::new(t!("On this network")).strong());
+                        } else {
+                            said(ui);
+                        }
+                    });
                 });
             });
-            if !self.lan.said.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&self.lan.said).color(super::super::brand())).wrap());
+            if titled && !self.lan.said.is_empty() {
+                said(ui);
             }
             if self.lan.coming.is_some() {
                 kit::loading(ui, t!("Asking the computers nearby\u{2026}"));
