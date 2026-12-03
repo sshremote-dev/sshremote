@@ -82,8 +82,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
                 }
                 return given;
             }
-            // An IBus that does not answer is not asked again.
-            None if since.elapsed() > WITHIN => {
+            // An IBus that does not answer is not asked again (one that started over meanwhile is).
+            None if since.elapsed() > WITHIN && address().map(|a| a.to_string()).as_ref() == Some(&at) => {
                 h.stuck = true;
                 return Given::Not;
             }
@@ -166,6 +166,7 @@ pub fn run() -> Result<(), String> {
         input.read_exact(&mut text).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&text);
         let mut done = None;
+        let began = Instant::now();
         for _ in 0..2 {
             if panel.is_none() {
                 at = address();
@@ -181,7 +182,8 @@ pub fn run() -> Result<(), String> {
                 p.give_back();
             }
             // Once more only where another IBus listens by now, and the one gone was not given it.
-            if sent || address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
+            // (And only in the time the agent waits for an answer.)
+            if sent || began.elapsed() > WITHIN || address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
                 break;
             }
         }
@@ -389,15 +391,15 @@ fn still_runs(file: &str) -> bool {
             match (said("cmdline"), said("comm"), program) {
                 // Nothing to tell it by: one that runs is taken.
                 (Err(_), Err(_), Err(_)) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
-                (a, b, c) => [a, b, c].into_iter().flatten().any(|s| is_ibus(&s)),
+                // The program, or what a wrapper starts as its first argument.
+                (line, name, program) => line.iter().flat_map(|l| l.split('\0').take(2)).chain(name.iter().map(String::as_str)).chain(program.iter().map(String::as_str)).any(is_ibus),
             }
         })
 }
 
-/// Whether a process's command line, name or program says IBus (the number may be another
-/// program's by now; some systems start it through a wrapper or under another name).
-fn is_ibus(line: &str) -> bool {
-    line.contains("ibus-daemon")
+/// Whether a program of this name or path is IBus (some systems start it under a wrapper's name).
+fn is_ibus(program: &str) -> bool {
+    program.trim().rsplit('/').next().is_some_and(|name| name.contains("ibus-daemon"))
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -421,7 +423,7 @@ mod tests {
     fn an_address_file_of_an_ibus_gone_is_passed_over() {
         let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
         assert!(!still_runs(&file(std::process::id())), "its number is another program's now");
-        assert!(is_ibus("/usr/bin/ibus-daemon\0--panel\0disable\0") && is_ibus("/lib/ld.so\0/nix/x/bin/.ibus-daemon-wrapped\0") && !is_ibus("/usr/libexec/ibus-x11\0") && !is_ibus("bash\0"));
+        assert!(is_ibus("/usr/bin/ibus-daemon") && is_ibus("/nix/x/bin/.ibus-daemon-wrapped") && is_ibus(".ibus-daemon-wr\n") && !is_ibus("/usr/libexec/ibus-x11") && !is_ibus("/home/x/ibus-daemon-fix/tail"));
         assert!(!still_runs(&file(u32::MAX - 1)));
         assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
     }
