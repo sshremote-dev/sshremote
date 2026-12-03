@@ -1348,15 +1348,8 @@ fn serve_with(
                                     queued.push(ToAgent::KeyState { keysym: k, down });
                                 }
                             }
-                            for c in text.chars() {
-                                let keysym = match c {
-                                    '\n' => xk::RETURN,
-                                    '\t' => xk::TAB,
-                                    c if (c as u32) < 0x100 => c as u32,
-                                    c => xk::unicode(c as u32),
-                                };
-                                queued.push(ToAgent::Key { keysym, mods: 0 });
-                            }
+                            // As written, whatever input method is on there.
+                            queued.push(ToAgent::Text(text));
                             ToClient::UiDone { ok: true, text: "typed".into() }
                         }
                         Ok(crate::ui::Outcome::Raise { title, focused }) => {
@@ -2128,7 +2121,8 @@ enum Piece {
     Key(u32),
 }
 
-/// Text in turns: lines (and what is between tabs) as text, line breaks and tabs as keys.
+/// Text in turns: lines (and what is between tabs) as text; line breaks, tabs and the other
+/// characters that stand for keys (Escape, Backspace, Delete) as those keys.
 fn pieces(text: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut run = String::new();
@@ -2138,6 +2132,11 @@ fn pieces(text: &str) -> Vec<Piece> {
             '\r' if chars.peek() == Some(&'\n') => continue,
             '\n' | '\r' => xk::RETURN,
             '\t' => xk::TAB,
+            '\u{1b}' => xk::ESCAPE,
+            '\u{8}' => xk::BACKSPACE,
+            '\u{7f}' => xk::DELETE,
+            // No key, and no text either.
+            c if c.is_control() => continue,
             c => {
                 run.push(c);
                 continue;
@@ -2288,6 +2287,7 @@ mod tests {
         let t = |s: &str| Piece::Text(s.into());
         assert_eq!(pieces("x \u{d55c}"), vec![t("x \u{d55c}")]);
         assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), Piece::Key(xk::RETURN), t("b"), Piece::Key(xk::RETURN), Piece::Key(xk::TAB), t("c"), Piece::Key(xk::RETURN)]);
+        assert_eq!(pieces("i\u{1b}:w\u{7}q\u{8}\u{7f}"), vec![t("i"), Piece::Key(xk::ESCAPE), t(":wq"), Piece::Key(xk::BACKSPACE), Piece::Key(xk::DELETE)]);
         assert_eq!(pieces(""), vec![]);
     }
 
