@@ -103,6 +103,8 @@ pub struct Window {
     /// It says that someone is connected by this computer's ID, with a button to end that and
     /// what they may do (`grant`), and asks first when `grant::ASK` is in it.
     by_id: Option<u8>,
+    /// The port the viewer only uses, as the window was told last (`uses`).
+    uses: Option<String>,
 }
 
 impl Window {
@@ -166,9 +168,19 @@ impl Window {
     /// What the viewer who came by this computer's ID does, for the window that says they are
     /// here: only a port (where it leads), or the screen.
     pub fn uses(&mut self, port: Option<&str>) {
+        self.uses = port.map(str::to_string);
         if self.by_id.is_some() && self.alive() {
-            let _ = self.say(&format!("{USES}{}", port.unwrap_or_default()));
+            let _ = self.say(&format!("{USES}{}", escape(port.unwrap_or_default())));
         }
+    }
+
+    /// The window started, and told what it was told last of what the viewer does.
+    fn open(&mut self) -> Result<(), String> {
+        self.start()?;
+        if let (Some(_), Some(port)) = (self.by_id, self.uses.clone()) {
+            let _ = self.say(&format!("{USES}{}", escape(&port)));
+        }
+        Ok(())
     }
 
     fn say(&mut self, line: &str) -> Result<(), String> {
@@ -185,7 +197,7 @@ impl Window {
         writeln!(stdin, "{}", escape(text)).and_then(|_| stdin.flush()).map_err(|e| e.to_string())
     }
 
-    fn open(&mut self) -> Result<(), String> {
+    fn start(&mut self) -> Result<(), String> {
         let exe = crate::sys::exe().map_err(|e| e.to_string())?;
         let name = if self.by_id.is_some() { n!("Someone connected by this computer's ID").to_string() } else { viewer_name() };
         let by_id = self.by_id.map(|g| format!(" --by-id --grant {g}{}", crate::agent::code_arg())).unwrap_or_default();
@@ -301,7 +313,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
             Some((came, _)) => t!("They see this screen and can use it, {}.", crate::lang::tr_msg(came)),
             None => t!("They see this screen and can use it, with this computer's ID and password.").to_string(),
         };
-        if let Some((mut note, mut acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
+        if let Some((mut note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
             loop {
                 match acts.try_recv() {
                     Ok(note::Act::End) => {
@@ -319,10 +331,8 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                         let body = port.map_or_else(|| body.clone(), |p| t!("They use a port of this computer ({}) and are not shown this screen.", p));
                         early.retain(|e: &String| !e.starts_with(USES));
                         early.push(m.clone());
-                        note.close();
-                        match note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
-                            Some(again) => (note, acts) = again,
-                            None => break,
+                        if !note.say(crate::lang::tr(CONNECTED_TITLE), &body) {
+                            break;
                         }
                     }
                     Ok(m) if m != "\u{0}" => {
@@ -422,8 +432,8 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                 placed: false,
                 ime: Default::default(),
                 compact,
+                uses: None,
                 cornered: false,
-        uses: None,
             }))
         }),
     )
@@ -788,7 +798,8 @@ mod note {
 
     pub struct Note {
         proxy: Proxy<'static>,
-        id: u32,
+        /// Its number, which what is pressed on it is known by.
+        id: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
 
     const DEST: &str = "org.freedesktop.Notifications";
@@ -811,12 +822,9 @@ mod note {
                 }
                 // Heard before it is shown, so no press is missed.
                 let mut signals = proxy.receive_all_signals().await.ok()?;
-                let actions = ["default", t!("Show"), "show", t!("Show"), "end", t!("End the connection")];
-                let mut hints: HashMap<&str, Variant> = HashMap::new();
-                // Kept until dismissed or the connection ends.
-                hints.insert("urgency", Variant::U8(2));
-                hints.insert("resident", Variant::Bool(true));
-                let id: u32 = proxy.call("Notify", &("SSH Remote", 0u32, "", summary, body, &actions[..], hints, 0i32)).await.ok()?;
+                let id = notify(&proxy, 0, summary, body).await?;
+                let id = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(id));
+                let shown = id.clone();
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
                     zbus::block_on(async {
@@ -826,7 +834,7 @@ mod note {
                                 continue;
                             }
                             let Ok((which, key)) = m.body().deserialize::<(u32, String)>() else { continue };
-                            if which == id && tx.send(if key == "end" { Act::End } else { Act::Open }).is_err() {
+                            if which == shown.load(std::sync::atomic::Ordering::Relaxed) && tx.send(if key == "end" { Act::End } else { Act::Open }).is_err() {
                                 return;
                             }
                         }
@@ -836,9 +844,31 @@ mod note {
             })
         }
 
-        pub fn close(&self) {
-            let _ = zbus::block_on(self.proxy.call_noreply("CloseNotification", &(self.id,)));
+        /// Says something else in its place; false if it could not.
+        pub fn say(&mut self, summary: &str, body: &str) -> bool {
+            let was = self.id.load(std::sync::atomic::Ordering::Relaxed);
+            match zbus::block_on(notify(&self.proxy, was, summary, body)) {
+                Some(id) => {
+                    self.id.store(id, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+                None => false,
+            }
         }
+
+        pub fn close(&self) {
+            let _ = zbus::block_on(self.proxy.call_noreply("CloseNotification", &(self.id.load(std::sync::atomic::Ordering::Relaxed),)));
+        }
+    }
+
+    /// The notification shown, in place of the one numbered `was` (0: a new one); its number.
+    async fn notify(proxy: &Proxy<'static>, was: u32, summary: &str, body: &str) -> Option<u32> {
+        let actions = ["default", t!("Show"), "show", t!("Show"), "end", t!("End the connection")];
+        let mut hints: HashMap<&str, Variant> = HashMap::new();
+        // Kept until dismissed or the connection ends.
+        hints.insert("urgency", Variant::U8(2));
+        hints.insert("resident", Variant::Bool(true));
+        proxy.call("Notify", &("SSH Remote", was, "", summary, body, &actions[..], hints, 0i32)).await.ok()
     }
 }
 
