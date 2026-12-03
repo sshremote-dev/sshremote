@@ -317,6 +317,11 @@ pub enum ToAgent {
     PortClose {
         id: u32,
     },
+    /// The viewer's side of a forwarded connection sends no more; what the other side still
+    /// sends is taken until `PortClose` (only to an agent that says `CAN_TUNNELS`).
+    PortEof {
+        id: u32,
+    },
     /// This connection only forwards (`TUNNEL_*`): no screen is sent on it, and the person at
     /// the computer is told what it does. `TUNNEL_REMOTE` also opens `port` on the computer
     /// (answered with `ToClient::PortListening`), whose connections come as `PortAccepted`.
@@ -686,6 +691,11 @@ pub enum ToClient {
         data: Vec<u8>,
     },
     PortClosed {
+        id: u32,
+    },
+    /// The computer's side of a forwarded connection sends no more; what the viewer still sends
+    /// is taken until it closes the connection (only to a viewer that sent `ToAgent::Tunnel`).
+    PortEof {
         id: u32,
     },
     /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
@@ -1067,6 +1077,10 @@ impl ToAgent {
                 b.extend_from_slice(&id.to_le_bytes());
                 42
             }
+            ToAgent::PortEof { id } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                67
+            }
             ToAgent::Tunnel { kind, host, port } => {
                 b.push(*kind);
                 b.extend_from_slice(&port.to_le_bytes());
@@ -1188,6 +1202,7 @@ impl ToAgent {
             40 => ToAgent::PortOpen { id: c.u32()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             41 => ToAgent::PortData { id: c.u32()?, data: c.rest().to_vec() },
             42 => ToAgent::PortClose { id: c.u32()? },
+            67 => ToAgent::PortEof { id: c.u32()? },
             66 => ToAgent::Tunnel { kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             39 => {
                 let batch = c.str()?;
@@ -1531,6 +1546,10 @@ impl ToClient {
                 b.extend_from_slice(&id.to_le_bytes());
                 132
             }
+            ToClient::PortEof { id } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                152
+            }
             ToClient::PortListening { ok, text } => {
                 b.push(*ok as u8);
                 b.extend_from_slice(text.as_bytes());
@@ -1779,6 +1798,7 @@ impl ToClient {
             130 => ToClient::PortOpened { id: c.u32()?, ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             131 => ToClient::PortData { id: c.u32()?, data: c.rest().to_vec() },
             132 => ToClient::PortClosed { id: c.u32()? },
+            152 => ToClient::PortEof { id: c.u32()? },
             151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             150 => ToClient::PortAccepted { id: c.u32()? },
             129 => {
@@ -1908,6 +1928,7 @@ mod tests {
             ToAgent::PortData { id: 2, data: vec![1, 2, 3] },
             ToAgent::PortClose { id: 2 },
             ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: "localhost".into(), port: 8080 },
+            ToAgent::PortEof { id: 2 },
             ToAgent::PasteFiles { batch: "3".into(), names: vec!["a.txt".into(), "photos".into()] },
         ]
     }
@@ -1978,6 +1999,7 @@ mod tests {
             ToClient::PortClosed { id: 2 },
             ToClient::PortListening { ok: false, text: "taken".into() },
             ToClient::PortAccepted { id: 0x8000_0001 },
+            ToClient::PortEof { id: 2 },
             ToClient::ClipFiles(vec![ClipFile { path: "C:/a.txt".into(), size: 5, dir: false }, ClipFile { path: "/home/x/photos".into(), size: 1 << 33, dir: true }]),
             ToClient::Monitors {
                 list: vec![

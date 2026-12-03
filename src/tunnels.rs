@@ -155,7 +155,7 @@ pub fn start(address: &str, port: Option<u16>, t: &Tunnel) -> Result<(), String>
         return Err(p.into());
     }
     let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    runs.retain(|r| !(r.address == address && same(&r.tunnel, t) && r.child.is_none() && !r.through_id()));
+    runs.retain(|r| !(r.address == address && same(&r.tunnel, t) && (r.child.is_none() && !r.through_id() || r.over())));
     if runs.iter().any(|r| r.address == address && same(&r.tunnel, t)) {
         return Ok(());
     }
@@ -213,6 +213,14 @@ pub fn start(address: &str, port: Option<u16>, t: &Tunnel) -> Result<(), String>
 }
 
 impl Run {
+    /// Through a computer by its ID, whose person ended it: started anew when asked again.
+    fn over(&self) -> bool {
+        #[cfg(feature = "remote")]
+        return self.by_id.as_ref().is_some_and(|f| f.over());
+        #[cfg(not(feature = "remote"))]
+        false
+    }
+
     fn through_id(&self) -> bool {
         #[cfg(feature = "remote")]
         return self.by_id.is_some();

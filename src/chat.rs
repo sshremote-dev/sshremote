@@ -57,6 +57,11 @@ pub const USES: &str = "\u{0}uses ";
 /// In place of where the port leads: the viewer goes out from this computer to wherever it asks
 /// (a SOCKS proxy at the viewer).
 pub const NETWORK: &str = "*";
+/// What the viewer is told when the person at the screen ended the connection (a tunnel is
+/// not opened again after it).
+pub const ENDED: &str = n!("The person at that computer's screen ended the connection.");
+/// What the viewer is told when the person at the screen, asked, did not let it in.
+pub const TURNED_AWAY: &str = n!("The person at that computer did not let you in.");
 /// What a viewer is told while the person at the screen is asked.
 pub const WAITING: &str = n!("Waiting for the person at that computer to let you in\u{2026}");
 

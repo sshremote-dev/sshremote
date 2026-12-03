@@ -570,7 +570,7 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
             send(enc, &ToClient::Notice(crate::chat::WAITING.into())).and_then(|()| enc.flush()).map_err(|e| e.to_string())?;
             allowed = match chat.ask(allowed, ASK_FOR) {
                 Ok(Some(a)) => a & most(),
-                Ok(None) => return Err(n!("The person at that computer did not let you in.").into()),
+                Ok(None) => return Err(crate::chat::TURNED_AWAY.into()),
                 Err(e) => return Err(crate::lang::fill(n!("Nobody could let you in at that computer: {}"), &[&e])),
             };
         } else {
@@ -928,7 +928,7 @@ fn serve_with(
             held.release(cap.as_mut());
         }
         ending |= gone;
-        if ending && msgs.is_empty() {
+        if ending && msgs.is_empty() && queued.is_empty() {
             if let Ok(why) = why.try_recv() {
                 let _ = send(enc, &ToClient::Error(why));
                 let _ = enc.flush();
@@ -977,7 +977,12 @@ fn serve_with(
                 }
                 _ => None,
             };
-            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+                // A connection that said it only forwards gave the screen up: nothing else is
+                // done for it (but ending it, which the computer's side asks).
+                if tunnel.is_some() && !matches!(m, ToAgent::End(_)) {
+                    continue;
+                }
                 more_than_ports = true;
             }
             if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. }) {
@@ -1053,8 +1058,8 @@ fn serve_with(
                 ToAgent::PortOpen { id, host, port } => {
                     let dest = shown_dest(&host, port);
                     let refused = ports.open(id, host, port);
-                    // (A connection that said what it is for is known as that.)
-                    if refused.is_none() && !matches!(tunnel, Some(crate::proto::TUNNEL_REMOTE | crate::proto::TUNNEL_SOCKS)) {
+                    // (Through a proxy it is the network, wherever each connection goes.)
+                    if refused.is_none() && tunnel != Some(crate::proto::TUNNEL_SOCKS) {
                         port_use = Some(dest);
                     }
                     if let Some(m) = refused {
@@ -1067,6 +1072,7 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortClose { id } => ports.close(id),
+                ToAgent::PortEof { id } => ports.eof(id),
                 ToAgent::Tunnel { kind, host, port } => {
                     match kind {
                         crate::proto::TUNNEL_LOCAL => port_use = Some(shown_dest(&host, port)),
@@ -1081,8 +1087,14 @@ fn serve_with(
                         _ => continue,
                     }
                     tunnel = Some(kind);
-                    // No pictures on it, as after `Pause`.
+                    ports.halves();
+                    // No pictures on it, as after `Pause`, and the screen is let go of: the
+                    // desktop does not show it as shared (GNOME's mark in its top bar).
                     screen.paused = true;
+                    if cap.name() != "none" {
+                        held.release(cap.as_mut());
+                        *cap = Box::new(capture::NoScreen(String::new()));
+                    }
                 }
                 // Files copied at the viewer and sent over: on the clipboard here, then pasted.
                 ToAgent::PasteFiles { batch, names } => {
@@ -1549,7 +1561,7 @@ fn serve_with(
             }
             // The person at the screen ended it.
             if text == crate::chat::END || text == crate::chat::DENY {
-                return Err(n!("The person at that computer's screen ended the connection.").into());
+                return Err(crate::chat::ENDED.into());
             }
             // The person at the screen changed what the viewer may do: what was taken away stops.
             if let Some(now) = text.strip_prefix(crate::chat::ALLOW).and_then(|b| b.parse::<u8>().ok()) {
@@ -1584,6 +1596,13 @@ fn serve_with(
                 }
                 if taken & crate::grant::PORTS != 0 {
                     ports = crate::porttunnel::Ports::waking(poke.clone());
+                    // A connection that only forwards is told that it no longer may: its
+                    // viewer closes it (and asks again later).
+                    if tunnel.take().is_some() {
+                        port_use = None;
+                        let why = crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&crate::grant::words(crate::grant::PORTS)]);
+                        send(enc, &ToClient::PortListening { ok: false, text: why }).map_err(io_err)?;
+                    }
                 }
                 send(enc, &ToClient::Allowed(allowed)).map_err(io_err)?;
                 send(enc, &ToClient::Notice(crate::lang::fill(n!("The person at that computer now lets you use: {}."), &[&crate::grant::words(allowed)]))).map_err(io_err)?;
