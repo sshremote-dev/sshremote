@@ -54,6 +54,9 @@ pub const HANG_UP: &str = "\u{0}hangup";
 /// What the agent tells the window when the viewer only uses a port of this computer (where it
 /// leads follows), with the screen not sent to them; nothing follows once it is sent again.
 pub const USES: &str = "\u{0}uses ";
+/// In place of where the port leads: the viewer goes out from this computer to wherever it asks
+/// (a SOCKS proxy at the viewer).
+pub const NETWORK: &str = "*";
 /// What a viewer is told while the person at the screen is asked.
 pub const WAITING: &str = n!("Waiting for the person at that computer to let you in\u{2026}");
 
@@ -105,6 +108,9 @@ pub struct Window {
     by_id: Option<u8>,
     /// The port the viewer only uses, as the window was told last (`uses`).
     uses: Option<String>,
+    /// The person at the screen is still to be told that someone came by the ID (`notice`): the
+    /// agent waits a moment for what the viewer says first.
+    pub to_tell: bool,
 }
 
 impl Window {
@@ -116,6 +122,7 @@ impl Window {
     /// opens at once, with a button to end the connection and what they may do (`grant`).
     pub fn notice(&mut self, allowed: u8) -> Result<(), String> {
         self.by_id = Some(allowed & crate::grant::ALL);
+        self.to_tell = false;
         self.open()
     }
 
@@ -313,7 +320,20 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
             Some((came, _)) => t!("They see this screen and can use it, {}.", crate::lang::tr_msg(came)),
             None => t!("They see this screen and can use it, with this computer's ID and password.").to_string(),
         };
-        if let Some((mut note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
+        // What they do, when it is not the screen (`USES`).
+        let says = |port: Option<&str>| match port {
+            None => body.clone(),
+            Some(NETWORK) => t!("They go out to the network through this computer and are not shown this screen.").to_string(),
+            Some(p) => t!("They use a port of this computer ({}) and are not shown this screen.", p),
+        };
+        // The agent says at once when it is only a port: the notification starts with that.
+        let mut first = rx.recv_timeout(Duration::from_millis(150)).ok();
+        let mut start = body.clone();
+        if let Some(m) = first.as_ref().filter(|m| m.starts_with(USES)) {
+            start = says(m.strip_prefix(USES).filter(|p| !p.is_empty()));
+            early.push(first.take().unwrap_or_default());
+        }
+        if let Some((mut note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &start) {
             loop {
                 match acts.try_recv() {
                     Ok(note::Act::End) => {
@@ -324,11 +344,10 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                     Ok(note::Act::Open) => break,
                     _ => {}
                 }
-                match rx.recv_timeout(Duration::from_millis(100)) {
+                match first.take().map_or_else(|| rx.recv_timeout(Duration::from_millis(100)), Ok) {
                     // What they do changed: the notification says it anew.
                     Ok(m) if m.starts_with(USES) => {
-                        let port = m.strip_prefix(USES).filter(|p| !p.is_empty());
-                        let body = port.map_or_else(|| body.clone(), |p| t!("They use a port of this computer ({}) and are not shown this screen.", p));
+                        let body = says(m.strip_prefix(USES).filter(|p| !p.is_empty()));
                         early.retain(|e: &String| !e.starts_with(USES));
                         early.push(m.clone());
                         if !note.say(crate::lang::tr(CONNECTED_TITLE), &body) {
@@ -349,6 +368,8 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
             }
             note.close();
         }
+        // (No notification could be shown: the window has it.)
+        early.extend(first.take());
     }
     let title = if asking { t!("SSH Remote: someone wants to connect") } else if by_id { crate::lang::tr(CONNECTED_TITLE) } else { t!("SSH Remote chat") };
     // Only telling that someone is connected, with nothing said yet: the header and the line to
@@ -1093,7 +1114,7 @@ impl ChatApp {
                     } else if self.by_id
                         && let Some(port) = &self.uses
                     {
-                        t!("uses a port of this computer ({}) and is not shown this screen", port)
+                        if port == NETWORK { t!("goes out to the network through this computer and is not shown this screen").into() } else { t!("uses a port of this computer ({}) and is not shown this screen", port) }
                     } else if self.by_id && self.code.is_some() {
                         t!("sees this screen and can use it: you let them in, without the password").into()
                     } else if self.by_id

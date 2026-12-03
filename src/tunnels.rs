@@ -221,14 +221,19 @@ impl Run {
     }
 }
 
-/// A port here leading somewhere a computer reached by its ID reaches, with its saved password.
+/// A tunnel through a computer reached by its ID, with its saved password.
 #[cfg(feature = "remote")]
 fn start_by_id(runs: &mut Vec<Run>, address: &str, t: &Tunnel) -> Result<(), String> {
-    if t.kind != Kind::Local {
-        return Err(n!("Through a computer reached by its ID, a tunnel goes from here to there only.").into());
-    }
+    use crate::porttunnel::Way;
     let password = crate::vault::get(address).ok_or(n!("Save its password first: a tunnel has nobody to ask for it."))?;
-    let fwd = crate::porttunnel::open(address, password, t.port, &t.dest)?;
+    let way = match t.kind {
+        Kind::Socks => Way::Socks,
+        kind => {
+            let (host, port) = crate::porttunnel::dest(&t.dest)?;
+            if kind == Kind::Local { Way::Local(host, port) } else { Way::Remote(host, port) }
+        }
+    };
+    let fwd = crate::porttunnel::open(address, password, t.port, way)?;
     runs.push(Run {
         address: address.into(),
         tunnel: t.clone(),

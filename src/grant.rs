@@ -83,7 +83,7 @@ pub fn needed(m: &ToAgent) -> Option<u8> {
         ToAgent::Audio(true) | ToAgent::Call(true) | ToAgent::Voice(_) => SOUND,
         ToAgent::TermOpen { .. } | ToAgent::TermInput { .. } | ToAgent::TermResize { .. } => TERMINAL,
         ToAgent::Host { act, .. } if *act != crate::hostctl::QUERY => POWER,
-        ToAgent::PortOpen { .. } | ToAgent::PortData { .. } => PORTS,
+        ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::Tunnel { .. } => PORTS,
         _ => return None,
     })
 }
@@ -98,6 +98,7 @@ mod tests {
         assert_eq!(needed(&ToAgent::Clipboard("x".into())), Some(CLIPBOARD));
         assert_eq!(needed(&ToAgent::ListDir { path: "/".into() }), Some(FILES));
         assert_eq!(needed(&ToAgent::Audio(true)), Some(SOUND));
+        assert_eq!(needed(&ToAgent::Tunnel { kind: crate::proto::TUNNEL_REMOTE, host: String::new(), port: 8080 }), Some(PORTS));
         assert_eq!(needed(&ToAgent::Audio(false)), None);
         assert_eq!(needed(&ToAgent::Chat("hi".into())), None);
         assert_eq!(needed(&ToAgent::Refresh), None);

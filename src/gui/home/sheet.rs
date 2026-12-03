@@ -168,9 +168,6 @@ impl Sheet {
             Some(self.port.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or(t!("The port is a number from 1 to 65535."))?)
         };
         let tunnels = self.tunnels.iter().map(TunnelForm::tunnel).collect::<Result<Vec<_>, _>>()?;
-        if self.by_id && tunnels.iter().any(|t| t.kind != Kind::Local) {
-            return Err(t!("Through a computer reached by its ID, a tunnel goes from here to there only.").into());
-        }
         // Another computer's address, or another block of ~/.ssh/config, is never taken over.
         let in_file = self.in_config && !self.by_id;
         if address != self.was && (crate::computers::get(&address).is_some() || (in_file && crate::tools::config_entry(&address).is_some())) {
@@ -443,7 +440,6 @@ impl App {
         });
         let address = s.address_now();
         let port = s.port.trim().parse().ok();
-        let by_id = s.by_id;
         let mut gone = None;
         kit::card(ui, |ui| {
             if s.tunnels.is_empty() {
@@ -463,8 +459,7 @@ impl App {
                     ui.horizontal(|ui| {
                         combo("kind", crate::lang::tr(t.kind.name())).width(130.0).show_ui(ui, |ui| {
                             crate::gui::menu_look(ui);
-                            // Through a computer by its ID only a port here leads there.
-                            for k in Kind::ALL.into_iter().filter(|k| !by_id || *k == Kind::Local) {
+                            for k in Kind::ALL {
                                 ui.selectable_value(&mut t.kind, k, crate::lang::tr(k.name()));
                             }
                         });

@@ -77,6 +77,15 @@ pub const CAN_PRINT: u32 = 8;
 pub const CAN_H265: u32 = 16;
 /// It takes `ToAgent::Text`: text put in as written, whatever input method is on there.
 pub const CAN_TEXT: u32 = 32;
+/// It takes `ToAgent::Tunnel`: a connection that says it only forwards, and ports opened on its
+/// computer that lead to the viewer's.
+pub const CAN_TUNNELS: u32 = 64;
+
+/// `ToAgent::Tunnel`'s kinds: a port at the viewer that leads to `host`:`port` there, a port
+/// `port` there that leads to the viewer's, and a SOCKS proxy at the viewer that goes out there.
+pub const TUNNEL_LOCAL: u8 = 0;
+pub const TUNNEL_REMOTE: u8 = 1;
+pub const TUNNEL_SOCKS: u8 = 2;
 
 pub struct Preset {
     pub name: &'static str,
@@ -307,6 +316,14 @@ pub enum ToAgent {
     },
     PortClose {
         id: u32,
+    },
+    /// This connection only forwards (`TUNNEL_*`): no screen is sent on it, and the person at
+    /// the computer is told what it does. `TUNNEL_REMOTE` also opens `port` on the computer
+    /// (answered with `ToClient::PortListening`), whose connections come as `PortAccepted`.
+    Tunnel {
+        kind: u8,
+        host: String,
+        port: u16,
     },
     /// Something done to the computer itself (`hostctl`): restart, lock, keep its own keyboard
     /// and mouse out, hide its screen, lock it on leaving; `QUERY` asks what can be done.
@@ -669,6 +686,16 @@ pub enum ToClient {
         data: Vec<u8>,
     },
     PortClosed {
+        id: u32,
+    },
+    /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
+    PortListening {
+        ok: bool,
+        text: String,
+    },
+    /// Someone connected to that port: what they send comes as `PortData` with this `id`, and
+    /// what the viewer sends back goes the same way, until either closes it.
+    PortAccepted {
         id: u32,
     },
 }
@@ -1040,6 +1067,12 @@ impl ToAgent {
                 b.extend_from_slice(&id.to_le_bytes());
                 42
             }
+            ToAgent::Tunnel { kind, host, port } => {
+                b.push(*kind);
+                b.extend_from_slice(&port.to_le_bytes());
+                b.extend_from_slice(host.as_bytes());
+                66
+            }
             ToAgent::PasteFiles { batch, names } => {
                 put_str(&mut b, batch);
                 b.extend_from_slice(&(names.len() as u16).to_le_bytes());
@@ -1155,6 +1188,7 @@ impl ToAgent {
             40 => ToAgent::PortOpen { id: c.u32()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             41 => ToAgent::PortData { id: c.u32()?, data: c.rest().to_vec() },
             42 => ToAgent::PortClose { id: c.u32()? },
+            66 => ToAgent::Tunnel { kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             39 => {
                 let batch = c.str()?;
                 let n = c.u16()? as usize;
@@ -1497,6 +1531,15 @@ impl ToClient {
                 b.extend_from_slice(&id.to_le_bytes());
                 132
             }
+            ToClient::PortListening { ok, text } => {
+                b.push(*ok as u8);
+                b.extend_from_slice(text.as_bytes());
+                151
+            }
+            ToClient::PortAccepted { id } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                150
+            }
             ToClient::ClipFiles(list) => {
                 b.extend_from_slice(&(list.len() as u16).to_le_bytes());
                 for f in list {
@@ -1736,6 +1779,8 @@ impl ToClient {
             130 => ToClient::PortOpened { id: c.u32()?, ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             131 => ToClient::PortData { id: c.u32()?, data: c.rest().to_vec() },
             132 => ToClient::PortClosed { id: c.u32()? },
+            151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
+            150 => ToClient::PortAccepted { id: c.u32()? },
             129 => {
                 let n = c.u16()? as usize;
                 let mut list = Vec::with_capacity(n.min(1024));
@@ -1862,6 +1907,7 @@ mod tests {
             ToAgent::PortOpen { id: 2, host: "localhost".into(), port: 3389 },
             ToAgent::PortData { id: 2, data: vec![1, 2, 3] },
             ToAgent::PortClose { id: 2 },
+            ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: "localhost".into(), port: 8080 },
             ToAgent::PasteFiles { batch: "3".into(), names: vec!["a.txt".into(), "photos".into()] },
         ]
     }
@@ -1930,6 +1976,8 @@ mod tests {
             ToClient::PortOpened { id: 2, ok: false, text: "refused".into() },
             ToClient::PortData { id: 2, data: vec![9; 5] },
             ToClient::PortClosed { id: 2 },
+            ToClient::PortListening { ok: false, text: "taken".into() },
+            ToClient::PortAccepted { id: 0x8000_0001 },
             ToClient::ClipFiles(vec![ClipFile { path: "C:/a.txt".into(), size: 5, dir: false }, ClipFile { path: "/home/x/photos".into(), size: 1 << 33, dir: true }]),
             ToClient::Monitors {
                 list: vec![

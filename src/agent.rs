@@ -293,7 +293,13 @@ fn against_way(m: &ToAgent, clip: u8, files: u8) -> Option<&'static str> {
 /// The token this agent may hand a viewer that asks to be trusted (`ToAgent::TrustToken`).
 static TRUST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// What a file request refused for `why` is answered with.
+/// Where a forwarded port leads, as the person at the screen is shown it: nothing of the
+/// viewer's in it that is not to be read.
+fn shown_dest(host: &str, port: u16) -> String {
+    format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+}
+
+/// What a request refused for `why` is answered with.
 fn refused(m: &ToAgent, why: &str) -> Vec<ToClient> {
     let why = why.to_string();
     match m {
@@ -307,6 +313,8 @@ fn refused(m: &ToAgent, why: &str) -> Vec<ToClient> {
         }
         ToAgent::FileStart { id, .. } | ToAgent::FileResume { id, .. } | ToAgent::FileEnd { id } => vec![ToClient::FileDone { id: *id, ok: false, text: why }],
         ToAgent::FileOp { .. } => vec![ToClient::OpDone { ok: false, text: why }],
+        ToAgent::PortOpen { id, .. } => vec![ToClient::PortOpened { id: *id, ok: false, text: why }],
+        ToAgent::Tunnel { .. } => vec![ToClient::PortListening { ok: false, text: why }],
         _ => Vec::new(),
     }
 }
@@ -568,9 +576,7 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
         } else {
             // Someone who came by this computer's ID is made known to the person at the screen,
             // who can end it (nobody signed in: nobody to tell).
-            if tell {
-                let _ = chat.notice(allowed);
-            }
+            chat.to_tell = tell;
         }
     }
     // A screen that cannot be shared leaves the rest of the session: terminals, files, clipboard.
@@ -656,6 +662,7 @@ fn serve_with(
     let printer = crate::print::installed();
     let can = crate::proto::CAN_RESUME
         | crate::proto::CAN_TEXT
+        | crate::proto::CAN_TUNNELS
         | if screens.adds() { crate::proto::CAN_SCREENS } else { 0 }
         | if screens.adds_with_helper() { crate::proto::CAN_SCREENS_WITH_HELPER } else { 0 }
         | if printer { crate::proto::CAN_PRINT } else { 0 }
@@ -832,10 +839,12 @@ fn serve_with(
     let mut spool: Option<(crate::print::Spool, Instant)> = None;
     // Connections for the viewer's forwarded ports.
     let mut ports = crate::porttunnel::Ports::waking(poke.clone());
-    // Where the last of them leads, whether the viewer asked for anything but ports and no
-    // pictures (once is for good), and what the person at the screen was told of it
-    // (`chat::Window::uses`).
-    let (mut port_dest, mut more_than_ports, mut told_uses): (Option<String>, bool, Option<String>) = (None, false, None);
+    // What they are used for (where the last leads, or what the viewer said the connection is
+    // for), whether the viewer asked for anything but ports and no pictures (once is for good),
+    // and what the person at the screen was told of it (`chat::Window::uses`).
+    let (mut port_use, mut more_than_ports, mut told_uses): (Option<String>, bool, Option<String>) = (None, false, None);
+    // What the viewer said the connection is for (`ToAgent::Tunnel`).
+    let mut tunnel: Option<u8> = None;
     let mut call: Option<Call> = None;
     let mut typed = Typed::default();
     // A program started for the viewer, until its window is found and shown alone: one this
@@ -848,6 +857,28 @@ fn serve_with(
         }
     }
     let mut ending = false;
+    // Someone who came by this computer's ID is made known to the person at the screen before
+    // anything is done for them; their first word is waited for a moment, as a connection that
+    // only forwards says so first and is made known as that.
+    let mut gone_early = false;
+    if chat.to_tell {
+        enc.flush().map_err(io_err)?;
+        let until = Instant::now() + Duration::from_millis(500);
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Heard::Msg(m, n)) => {
+                    let mut w = waiting.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *w = w.saturating_sub(n);
+                    waiting.1.notify_one();
+                    queued.push(m);
+                }
+                Ok(Heard::Wake) if Instant::now() < until => continue,
+                Ok(Heard::Gone) => gone_early = true,
+                _ => {}
+            }
+            break;
+        }
+    }
     loop {
         // Everything queued in the last turn goes out before waiting.
         enc.flush().map_err(io_err)?;
@@ -866,9 +897,9 @@ fn serve_with(
             wait = wait.min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
         }
         let mut msgs = Vec::new();
-        let mut gone = false;
+        let mut gone = std::mem::take(&mut gone_early);
         let mut took = 0;
-        match rx.recv_timeout(wait) {
+        match rx.recv_timeout(if queued.is_empty() { wait } else { Duration::ZERO }) {
             Ok(Heard::Msg(m, n)) => {
                 msgs.push(m);
                 took += n;
@@ -946,8 +977,11 @@ fn serve_with(
                 }
                 _ => None,
             };
-            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
                 more_than_ports = true;
+            }
+            if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. }) {
+                let _ = chat.notice(allowed);
             }
             match m {
                 // The computer's side ends the session (a session by ID left without input).
@@ -1017,11 +1051,11 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortOpen { id, host, port } => {
-                    // (Shown to the person at the screen: nothing in it that is not to be read.)
-                    let dest = format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>());
+                    let dest = shown_dest(&host, port);
                     let refused = ports.open(id, host, port);
-                    if refused.is_none() {
-                        port_dest = Some(dest);
+                    // (A connection that said what it is for is known as that.)
+                    if refused.is_none() && !matches!(tunnel, Some(crate::proto::TUNNEL_REMOTE | crate::proto::TUNNEL_SOCKS)) {
+                        port_use = Some(dest);
                     }
                     if let Some(m) = refused {
                         send(enc, &m).map_err(io_err)?;
@@ -1033,6 +1067,23 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortClose { id } => ports.close(id),
+                ToAgent::Tunnel { kind, host, port } => {
+                    match kind {
+                        crate::proto::TUNNEL_LOCAL => port_use = Some(shown_dest(&host, port)),
+                        crate::proto::TUNNEL_SOCKS => port_use = Some(crate::chat::NETWORK.into()),
+                        crate::proto::TUNNEL_REMOTE => {
+                            let opened = ports.listen(port);
+                            if opened.is_ok() {
+                                port_use = Some(shown_dest("localhost", port));
+                            }
+                            send(enc, &ToClient::PortListening { ok: opened.is_ok(), text: opened.err().unwrap_or_default() }).map_err(io_err)?;
+                        }
+                        _ => continue,
+                    }
+                    tunnel = Some(kind);
+                    // No pictures on it, as after `Pause`.
+                    screen.paused = true;
+                }
                 // Files copied at the viewer and sent over: on the clipboard here, then pasted.
                 ToAgent::PasteFiles { batch, names } => {
                     let dir = crate::files::clipboard_dir(&batch);
@@ -1471,6 +1522,16 @@ fn serve_with(
                 send(enc, &ToClient::Voice(p)).map_err(io_err)?;
             }
         }
+        // The person at the screen is told when a viewer by ID only uses a port and is sent no
+        // picture, and when that ends.
+        let uses = port_use.clone().filter(|_| screen.paused && !more_than_ports);
+        if uses != told_uses {
+            chat.uses(uses.as_deref());
+            told_uses = uses;
+        }
+        if chat.to_tell {
+            let _ = chat.notice(allowed);
+        }
         for text in chat.replies() {
             // The call answered here: the microphone and the speakers here join it.
             if text == crate::chat::ANSWER && call.is_some() {
@@ -1599,13 +1660,6 @@ fn serve_with(
                 send(enc, &ToClient::ClipFiles(paths.iter().map(|p| crate::files::clip_file(p)).collect())).map_err(io_err)?;
             }
             _ => {}
-        }
-        // The person at the screen is told when a viewer by ID only uses a port and is sent no
-        // picture, and when that ends.
-        let uses = port_dest.clone().filter(|_| screen.paused && !more_than_ports);
-        if uses != told_uses {
-            chat.uses(uses.as_deref());
-            told_uses = uses;
         }
         if let Some(text) = cap.notice() {
             send(enc, &ToClient::Notice(text)).map_err(io_err)?;

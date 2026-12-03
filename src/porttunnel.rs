@@ -1,5 +1,7 @@
-//! A port here that leads to HOST:PORT as a computer reached by its ID sees it: each connection to
-//! the port is carried through one session with the computer's agent, which connects there.
+//! Ports forwarded through a computer reached by its ID, each through one session with the
+//! computer's agent: a port here that leads to HOST:PORT as the computer sees it (the agent
+//! connects there), a SOCKS proxy here that goes out from the computer, and a port on the
+//! computer that leads to HOST:PORT as this one sees it (the agent listens there).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -9,8 +11,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::proto::{ToAgent, ToClient};
+use crate::proto::{TUNNEL_LOCAL, TUNNEL_REMOTE, TUNNEL_SOCKS, ToAgent, ToClient};
 use crate::session::{Ev, Session};
+
+/// What a forward does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Way {
+    /// A port here leads to HOST:PORT as the computer sees it.
+    Local(String, u16),
+    /// The port on the computer leads to HOST:PORT as this one sees it.
+    Remote(String, u16),
+    /// The port here is a SOCKS proxy that goes out from the computer.
+    Socks,
+}
 
 /// Where a forward is.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +56,8 @@ impl Drop for Forward {
 enum Event {
     Net(Ev),
     Accepted(TcpStream),
+    /// A connection to the proxy here asked for HOST:PORT (`socks::Asked` says how).
+    Asked(TcpStream, socks::Asked, String, u16),
     Data(u32, Vec<u8>),
     Closed(u32),
 }
@@ -73,26 +88,34 @@ impl Drop for Piece {
         self.1.fetch_sub(self.0.len(), Ordering::Relaxed);
     }
 }
+/// How long a port the computer would not open is left before it is asked for again (each
+/// time someone there is told of a connection).
+const AGAIN: Duration = Duration::from_secs(60);
 /// The agent ends a session it heard nothing from in two minutes.
 const PING: Duration = Duration::from_secs(30);
 
-/// Opens `port` on this computer, leading to `dest` (HOST:PORT) as the computer at `address`
-/// (`sshremote://ID@RELAY`) sees it, with its `password`.
-pub fn open(address: &str, password: String, port: u16, dest: &str) -> Result<Forward, String> {
+/// Where a forward leads, from its HOST:PORT.
+pub fn dest(text: &str) -> Result<(String, u16), String> {
+    text.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse::<u16>().ok()?))).ok_or_else(|| "Where it leads is HOST:PORT".to_string())
+}
+
+/// Opens a forward of `port` through the computer at `address` (`sshremote://ID@RELAY`), with
+/// its `password`: the port is on this computer, or for `Way::Remote` on that one.
+pub fn open(address: &str, password: String, port: u16, way: Way) -> Result<Forward, String> {
     let addr = crate::net::Address::parse(address).ok_or("not an address by ID")?;
-    open_to(crate::transport::Target::Direct { addr, password }, port, dest)
+    open_to(crate::transport::Target::Direct { addr, password }, port, way)
 }
 
 /// `open` through any way of reaching an agent.
-fn open_to(target: crate::transport::Target, port: u16, dest: &str) -> Result<Forward, String> {
-    let (host, dport) = dest.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse::<u16>().ok()?))).ok_or("Where it leads is HOST:PORT")?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "that port is already taken; pick another".to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forward, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(Status::Starting));
     let (tx, rx) = mpsc::channel();
-    {
+    if !matches!(way, Way::Remote(..)) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "that port is already taken; pick another".to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (stop, tx) = (stop.clone(), tx.clone());
+        let proxy = way == Way::Socks;
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -101,7 +124,16 @@ fn open_to(target: crate::transport::Target, port: u16, dest: &str) -> Result<Fo
                         // Passed on as it comes: a small write is not held for the last one's
                         // acknowledgement (an interactive program through the port waited).
                         let _ = s.set_nodelay(true);
-                        if tx.send(Event::Accepted(s)).is_err() {
+                        if proxy {
+                            // Where it wants to go is heard out on a thread of its own.
+                            let tx = tx.clone();
+                            std::thread::spawn(move || {
+                                let mut s = s;
+                                if let Some((asked, host, port)) = socks::ask(&mut s) {
+                                    let _ = tx.send(Event::Asked(s, asked, host, port));
+                                }
+                            });
+                        } else if tx.send(Event::Accepted(s)).is_err() {
                             return;
                         }
                     }
@@ -112,7 +144,7 @@ fn open_to(target: crate::transport::Target, port: u16, dest: &str) -> Result<Fo
     }
     {
         let (stop, status) = (stop.clone(), status.clone());
-        std::thread::spawn(move || run(target, (host, dport), stop, status, tx, rx));
+        std::thread::spawn(move || run(target, (way, port), stop, status, tx, rx));
     }
     Ok(Forward { stop, status })
 }
@@ -122,7 +154,7 @@ fn set(status: &Mutex<Status>, s: Status) {
 }
 
 /// The session, kept up while the forward is open: connections here wait for it and go through it.
-fn run(target: crate::transport::Target, (host, port): (String, u16), stop: Arc<AtomicBool>, status: Arc<Mutex<Status>>, tx: Sender<Event>, rx: Receiver<Event>) {
+fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: Arc<AtomicBool>, status: Arc<Mutex<Status>>, tx: Sender<Event>, rx: Receiver<Event>) {
     let mut wait = Duration::from_secs(2);
     while !stop.load(Ordering::Relaxed) {
         set(&status, Status::Starting);
@@ -130,22 +162,48 @@ fn run(target: crate::transport::Target, (host, port): (String, u16), stop: Arc<
             Ok((s, _, net)) => (s, net),
             Err(e) => {
                 set(&status, Status::Failed(e));
-                let until = Instant::now() + wait;
-                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                    // Connections made meanwhile are turned away.
-                    while let Ok(Event::Accepted(s)) = rx.try_recv() {
-                        drop(s);
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                pause(wait, &stop, &rx);
                 wait = (wait * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
         wait = Duration::from_secs(2);
-        // Only the port is used: the screen is not sent here (and the person there is told so).
+        // Only the port is used: the agent is told what for, so it sends no screen here and the
+        // person there is told as much (an older agent is only told to send no screen).
+        let until = Instant::now() + Duration::from_secs(3);
+        let said = loop {
+            match net.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Ev::Net(ToClient::Can(bits))) => break Ok(bits & crate::proto::CAN_TUNNELS != 0),
+                Ok(Ev::Closed(why)) => break Err(why),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break Ok(false),
+                Err(_) => break Err("the connection was lost".into()),
+            }
+        };
+        let said = match said {
+            Ok(s) => s,
+            Err(why) => {
+                set(&status, Status::Failed(why));
+                pause(wait, &stop, &rx);
+                continue;
+            }
+        };
+        if said {
+            let _ = sess.send(match &way {
+                Way::Local(host, dport) => ToAgent::Tunnel { kind: TUNNEL_LOCAL, host: host.clone(), port: *dport },
+                Way::Remote(..) => ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: String::new(), port },
+                Way::Socks => ToAgent::Tunnel { kind: TUNNEL_SOCKS, host: String::new(), port: 0 },
+            });
+        } else if matches!(way, Way::Remote(..)) {
+            set(&status, Status::Failed(n!("the SSH Remote on that computer is older and opens no port there; update it").into()));
+            pause(AGAIN, &stop, &rx);
+            continue;
+        }
         let _ = sess.send(ToAgent::Pause(true));
-        set(&status, Status::On);
+        // A port there is open once the agent says so.
+        if !matches!(way, Way::Remote(..)) {
+            set(&status, Status::On);
+        }
         let alive = Arc::new(AtomicBool::new(true));
         {
             let (tx, alive) = (tx.clone(), alive.clone());
@@ -164,19 +222,44 @@ fn run(target: crate::transport::Target, (host, port): (String, u16), stop: Arc<
                 }
             });
         }
-        let lost = serve(&mut sess, &host, port, &stop, &tx, &rx);
+        let lost = serve(&mut sess, &way, &stop, &status, &tx, &rx);
         alive.store(false, Ordering::Relaxed);
         if let Some(why) = lost {
             set(&status, Status::Failed(why));
+            if matches!(way, Way::Remote(..)) {
+                pause(AGAIN, &stop, &rx);
+            }
         }
     }
 }
 
+/// Waits before the computer is tried again; connections made meanwhile are turned away.
+fn pause(wait: Duration, stop: &AtomicBool, rx: &Receiver<Event>) {
+    let until = Instant::now() + wait;
+    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+        while rx.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Carries connections until the forward closes (None) or the session is lost (why).
-fn serve(sess: &mut Session, host: &str, port: u16, stop: &AtomicBool, tx: &Sender<Event>, rx: &Receiver<Event>) -> Option<String> {
+fn serve(sess: &mut Session, way: &Way, stop: &AtomicBool, status: &Mutex<Status>, tx: &Sender<Event>, rx: &Receiver<Event>) -> Option<String> {
     let mut writers: HashMap<u32, mpsc::SyncSender<Vec<u8>>> = HashMap::new();
+    // Connections to the proxy here, until the computer reached where they asked.
+    let mut asking: HashMap<u32, (TcpStream, socks::Asked)> = HashMap::new();
     let mut next = 1u32;
     let mut pinged = Instant::now();
+    // A connection here, read and written by threads of its own from now on.
+    let carry = |id: u32, s: TcpStream, writers: &mut HashMap<u32, mpsc::SyncSender<Vec<u8>>>| {
+        let Ok(reading) = s.try_clone() else { return false };
+        // Bounded, as at the agent: a connection here that takes nothing is closed.
+        let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
+        writers.insert(id, wtx);
+        std::thread::spawn(move || write_out(s, wrx));
+        let tx = tx.clone();
+        std::thread::spawn(move || read_in(id, reading, tx));
+        true
+    };
     loop {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -194,16 +277,23 @@ fn serve(sess: &mut Session, host: &str, port: u16, stop: &AtomicBool, tx: &Send
         };
         let sent = match e {
             Event::Accepted(s) => {
+                let Way::Local(host, port) = way else { continue };
                 let id = next;
                 next += 1;
-                let Ok(reading) = s.try_clone() else { continue };
-                // Bounded, as at the agent: a connection here that takes nothing is closed.
-                let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
-                writers.insert(id, wtx);
-                std::thread::spawn(move || write_out(s, wrx));
-                let tx = tx.clone();
-                std::thread::spawn(move || read_in(id, reading, tx));
-                sess.send(ToAgent::PortOpen { id, host: host.to_string(), port })
+                if !carry(id, s, &mut writers) {
+                    continue;
+                }
+                sess.send(ToAgent::PortOpen { id, host: host.clone(), port: *port })
+            }
+            Event::Asked(mut s, asked, host, port) => {
+                if writers.len() + asking.len() >= MOST_OPEN {
+                    socks::answer(&mut s, asked, false);
+                    continue;
+                }
+                let id = next;
+                next += 1;
+                asking.insert(id, (s, asked));
+                sess.send(ToAgent::PortOpen { id, host, port })
             }
             Event::Data(id, data) => sess.send(ToAgent::PortData { id, data }),
             Event::Closed(id) => {
@@ -218,9 +308,50 @@ fn serve(sess: &mut Session, host: &str, port: u16, stop: &AtomicBool, tx: &Send
                 }
                 None => Ok(()),
             },
+            // The computer reached where a connection to the proxy asked: it is told, and carried.
+            Event::Net(Ev::Net(ToClient::PortOpened { id, ok: true, .. })) => match asking.remove(&id) {
+                Some((mut s, asked)) => {
+                    if socks::answer(&mut s, asked, true) && carry(id, s, &mut writers) {
+                        Ok(())
+                    } else {
+                        sess.send(ToAgent::PortClose { id })
+                    }
+                }
+                None => Ok(()),
+            },
             Event::Net(Ev::Net(ToClient::PortClosed { id } | ToClient::PortOpened { id, ok: false, .. })) => {
                 writers.remove(&id);
+                if let Some((mut s, asked)) = asking.remove(&id) {
+                    socks::answer(&mut s, asked, false);
+                }
                 Ok(())
+            }
+            Event::Net(Ev::Net(ToClient::PortListening { ok: true, .. })) => {
+                set(status, Status::On);
+                Ok(())
+            }
+            Event::Net(Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(text),
+            // Someone connected to the port there: a connection from here to where it leads.
+            Event::Net(Ev::Net(ToClient::PortAccepted { id })) => {
+                let Way::Remote(host, port) = way else { continue };
+                if writers.len() >= MOST_OPEN {
+                    sess.send(ToAgent::PortClose { id })
+                } else {
+                    let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
+                    writers.insert(id, wtx);
+                    let (host, port, tx) = (host.clone(), *port, tx.clone());
+                    // What comes for it meanwhile waits for the connection to be made.
+                    std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
+                        Some((reading, s)) => {
+                            std::thread::spawn(move || read_in(id, reading, tx));
+                            write_out(s, wrx);
+                        }
+                        None => {
+                            let _ = tx.send(Event::Closed(id));
+                        }
+                    });
+                    Ok(())
+                }
             }
             Event::Net(Ev::Net(_)) => Ok(()),
             Event::Net(Ev::Closed(why)) => return Some(why),
@@ -229,6 +360,130 @@ fn serve(sess: &mut Session, host: &str, port: u16, stop: &AtomicBool, tx: &Send
         if sent.is_err() {
             return Some("the connection was lost".into());
         }
+    }
+}
+
+/// A connection to `host`:`port`, given ten seconds to be made.
+fn reach(host: &str, port: u16) -> Result<TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let s = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())
+        .and_then(|mut a| a.next().ok_or_else(|| "the name is not known".to_string()))
+        .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(10)).map_err(|e| e.to_string()))?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
+}
+
+/// The SOCKS a proxy here speaks with what connects to it (versions 4, 4a and 5, to connect
+/// only, without a password: the port is this computer's own).
+mod socks {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    /// The version a connection asked in, which it is answered in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Asked {
+        V4,
+        V5,
+    }
+
+    /// Where a new connection wants to go; None (and it is told, where the version has the
+    /// words) when it asks for anything else or says nothing in ten seconds.
+    pub fn ask(s: &mut TcpStream) -> Option<(Asked, String, u16)> {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let asked = heard(s);
+        let _ = s.set_read_timeout(None);
+        asked
+    }
+
+    fn heard(s: &mut TcpStream) -> Option<(Asked, String, u16)> {
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).ok()?;
+        match b[0] {
+            5 => {
+                let mut ways = vec![0u8; b[1] as usize];
+                s.read_exact(&mut ways).ok()?;
+                if !ways.contains(&0) {
+                    let _ = s.write_all(&[5, 0xff]);
+                    return None;
+                }
+                s.write_all(&[5, 0]).ok()?;
+                let mut h = [0u8; 4];
+                s.read_exact(&mut h).ok()?;
+                if h[0] != 5 || h[1] != 1 {
+                    // (Command not supported.)
+                    let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    return None;
+                }
+                let host = match h[3] {
+                    1 => {
+                        let mut a = [0u8; 4];
+                        s.read_exact(&mut a).ok()?;
+                        std::net::Ipv4Addr::from(a).to_string()
+                    }
+                    3 => {
+                        let mut n = [0u8; 1];
+                        s.read_exact(&mut n).ok()?;
+                        let mut name = vec![0u8; n[0] as usize];
+                        s.read_exact(&mut name).ok()?;
+                        String::from_utf8(name).ok()?
+                    }
+                    4 => {
+                        let mut a = [0u8; 16];
+                        s.read_exact(&mut a).ok()?;
+                        std::net::Ipv6Addr::from(a).to_string()
+                    }
+                    _ => {
+                        // (Address type not supported.)
+                        let _ = s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        return None;
+                    }
+                };
+                let mut p = [0u8; 2];
+                s.read_exact(&mut p).ok()?;
+                Some((Asked::V5, host, u16::from_be_bytes(p))).filter(|(_, h, p)| !h.is_empty() && *p != 0)
+            }
+            4 if b[1] == 1 => {
+                let mut h = [0u8; 6];
+                s.read_exact(&mut h).ok()?;
+                // The user's name, which nothing here asks for, and after an address 0.0.0.x
+                // the computer's name (4a).
+                let word = |s: &mut TcpStream| -> Option<Vec<u8>> {
+                    let mut w = Vec::new();
+                    let mut c = [0u8; 1];
+                    loop {
+                        s.read_exact(&mut c).ok()?;
+                        if c[0] == 0 {
+                            return Some(w);
+                        }
+                        if w.len() == 255 {
+                            return None;
+                        }
+                        w.push(c[0]);
+                    }
+                };
+                word(s)?;
+                let host = if h[2..5] == [0, 0, 0] && h[5] != 0 { String::from_utf8(word(s)?).ok()? } else { std::net::Ipv4Addr::new(h[2], h[3], h[4], h[5]).to_string() };
+                Some((Asked::V4, host, u16::from_be_bytes([h[0], h[1]]))).filter(|(_, h, p)| !h.is_empty() && *p != 0)
+            }
+            4 => {
+                let _ = s.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Tells the connection whether the computer reached where it asked; false if it is gone.
+    pub fn answer(s: &mut TcpStream, asked: Asked, ok: bool) -> bool {
+        let said = match asked {
+            // (Succeeded, or the host could not be reached.)
+            Asked::V5 => s.write_all(&[5, if ok { 0 } else { 4 }, 0, 1, 0, 0, 0, 0, 0, 0]),
+            Asked::V4 => s.write_all(&[0, if ok { 90 } else { 91 }, 0, 0, 0, 0, 0, 0]),
+        };
+        said.is_ok()
     }
 }
 
@@ -273,6 +528,56 @@ pub struct Ports {
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The last pump left some of what was read for the next turn.
     more: bool,
+    /// Ports opened here for the viewer (closed with this), and who connected to them since
+    /// the last pump.
+    listening: Vec<Listening>,
+    accepted: Option<(mpsc::SyncSender<TcpStream>, Receiver<TcpStream>)>,
+    /// How many connected to them so far: each one's number comes from it.
+    came: u32,
+}
+
+/// A port open here; its thread ends once this is dropped.
+struct Listening(Arc<AtomicBool>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Ports one session may open on the agent's computer.
+const MOST_LISTENING: usize = 8;
+/// The numbers of connections made to them: apart from those the viewer numbers.
+const ACCEPTED: u32 = 1 << 31;
+
+/// A connection's thread, counted while it runs.
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What a connection at the agent reads, passed to the viewer as `id`'s until it closes, while
+/// a thread writes it what the viewer sends.
+fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, tx: impl Fn(ToClient) -> bool) {
+    let _ = s.set_nodelay(true);
+    if let Ok(mut reading) = s.try_clone() {
+        std::thread::spawn(move || write_out(s, wrx));
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match reading.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !tx(ToClient::PortData { id, data: buf[..n].to_vec() }) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let _ = tx(ToClient::PortClosed { id });
 }
 
 impl Ports {
@@ -290,68 +595,108 @@ impl Ports {
         &self.events.get_or_insert_with(|| mpsc::sync_channel(64)).0
     }
 
+    /// How a connection's thread passes on what it has: false once the agent has ended.
+    fn teller(&mut self) -> impl Fn(ToClient) -> bool + Send + 'static {
+        let events = self.events().clone();
+        let wake = self.wake.clone();
+        move |m: ToClient| {
+            let sent = events.send(m).is_ok();
+            wake.iter().for_each(|w| w());
+            sent
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.open.len() >= MOST_OPEN || self.threads.load(Ordering::Relaxed) >= MOST_OPEN
+    }
+
     /// Connects to `host`:`port` for the viewer's connection `id`, in the background; what the
     /// viewer sends meanwhile waits for it.
     pub fn open(&mut self, id: u32, host: String, port: u16) -> Option<ToClient> {
-        if (self.open.len() >= MOST_OPEN || self.threads.load(Ordering::Relaxed) >= MOST_OPEN) && !self.open.contains_key(&id) {
+        if self.full() && !self.open.contains_key(&id) {
             return Some(ToClient::PortOpened { id, ok: false, text: n!("too many connections at once").into() });
         }
         // What waits to be written is bounded: a connection that takes nothing is closed.
         let (wtx, wrx) = mpsc::sync_channel::<Piece>(WAITING);
         self.open.insert(id, wtx);
-        struct Running(Arc<AtomicUsize>);
-        impl Drop for Running {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
-        let events = self.events().clone();
-        let wake = self.wake.clone();
-        // Whether it could go (the agent may have ended).
-        let tx = move |m: ToClient| {
-            let sent = events.send(m).is_ok();
-            wake.iter().for_each(|w| w());
-            sent
-        };
+        let tx = self.teller();
         let spawned = std::thread::Builder::new().spawn(move || {
             let _running = running;
-            use std::net::ToSocketAddrs;
-            let reached = (host.as_str(), port)
-                .to_socket_addrs()
-                .map_err(|e| e.to_string())
-                .and_then(|mut a| a.next().ok_or_else(|| "the name is not known".to_string()))
-                .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(10)).map_err(|e| e.to_string()));
-            let s = match reached {
-                Ok(s) => s,
+            match reach(&host, port) {
+                Ok(s) => {
+                    let _ = tx(ToClient::PortOpened { id, ok: true, text: String::new() });
+                    carry(id, s, wrx, tx);
+                }
                 Err(e) => {
                     let _ = tx(ToClient::PortOpened { id, ok: false, text: format!("{host}:{port}: {e}") });
-                    return;
-                }
-            };
-            let _ = s.set_nodelay(true);
-            let _ = tx(ToClient::PortOpened { id, ok: true, text: String::new() });
-            let Ok(mut reading) = s.try_clone() else { return };
-            std::thread::spawn(move || write_out(s, wrx));
-            let mut buf = vec![0u8; CHUNK];
-            loop {
-                match reading.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if !tx(ToClient::PortData { id, data: buf[..n].to_vec() }) {
-                            return;
-                        }
-                    }
                 }
             }
-            let _ = tx(ToClient::PortClosed { id });
         });
         if spawned.is_err() {
             self.open.remove(&id);
             return Some(ToClient::PortOpened { id, ok: false, text: n!("too many connections at once").into() });
         }
         None
+    }
+
+    /// Opens `port` on this computer (to itself only) for the viewer: who connects to it is
+    /// told of by the next pump, as `ToClient::PortAccepted`.
+    pub fn listen(&mut self, port: u16) -> Result<(), String> {
+        if self.listening.len() >= MOST_LISTENING {
+            return Err(n!("too many connections at once").into());
+        }
+        // (An agent that runs as the system could open the ports kept for its services.)
+        if port < 1024 {
+            return Err(format!("127.0.0.1:{port}: ports below 1024 are not opened"));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let tx = self.accepted.get_or_insert_with(|| mpsc::sync_channel(16)).0.clone();
+        let wake = self.wake.clone();
+        let stopped = stop.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            // (More than wait to be seen to are turned away.)
+                            match tx.try_send(s) {
+                                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                _ => wake.iter().for_each(|w| w()),
+                            }
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.listening.push(Listening(stop));
+        Ok(())
+    }
+
+    /// Someone connected to a port opened here: carried as a connection of its own number.
+    fn accept(&mut self, s: TcpStream) -> Option<ToClient> {
+        if self.full() {
+            return None;
+        }
+        self.came = self.came.wrapping_add(1);
+        let id = ACCEPTED | self.came;
+        let (wtx, wrx) = mpsc::sync_channel::<Piece>(WAITING);
+        self.threads.fetch_add(1, Ordering::Relaxed);
+        let running = Running(self.threads.clone());
+        let tx = self.teller();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _running = running;
+                carry(id, s, wrx, tx);
+            })
+            .ok()?;
+        self.open.insert(id, wtx);
+        Some(ToClient::PortAccepted { id })
     }
 
     /// What the viewer sent on `id`, for its connection here; the connection's end, to tell the
@@ -380,8 +725,10 @@ impl Ports {
     /// What the connections read, up to about `most` bytes this turn, so the screen keeps its share.
     pub fn pump(&mut self, most: usize) -> Vec<ToClient> {
         self.more = false;
-        let Some((_, rx)) = self.events.as_ref() else { return Vec::new() };
-        let mut out = Vec::new();
+        let came: Vec<TcpStream> = self.accepted.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
+        // Told of before anything it sent.
+        let mut out: Vec<ToClient> = came.into_iter().filter_map(|s| self.accept(s)).collect();
+        let Some((_, rx)) = self.events.as_ref() else { return out };
         let mut size = 0;
         while size < most {
             let Ok(m) = rx.try_recv() else { break };
@@ -402,11 +749,11 @@ impl Ports {
 mod tests {
     use super::*;
 
-    /// A port here reaches an echo server through a local agent and back, and a refused one
-    /// closes at once. Needs SSHREMOTE_EXE (a built sshremote) for the agent.
+    /// A port here, a port there and a SOCKS proxy here each reach an echo server through a
+    /// local agent and back. Needs SSHREMOTE_EXE (a built sshremote) for the agent.
     #[test]
     #[ignore]
-    fn a_forwarded_port_carries_a_connection_both_ways() {
+    fn forwarded_ports_carry_connections_each_way() {
         if std::env::var_os("SSHREMOTE_EXE").is_none() {
             return;
         }
@@ -421,26 +768,163 @@ mod tests {
                 });
             }
         });
-        let here = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let target = crate::transport::Target::Local { capture: "synthetic".into() };
-        let fwd = open_to(target, here, &format!("127.0.0.1:{there}")).unwrap();
-        for _ in 0..100 {
-            if fwd.status() == Status::On {
-                break;
+        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let target = || crate::transport::Target::Local { capture: "synthetic".into() };
+        let on = |fwd: &Forward| {
+            for _ in 0..100 {
+                if fwd.status() == Status::On {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
+            assert_eq!(fwd.status(), Status::On);
+        };
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let echoes = |mut c: TcpStream| {
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut w = c.try_clone().unwrap();
+            let sent = big.clone();
+            std::thread::spawn(move || w.write_all(&sent).unwrap());
+            let mut got = vec![0u8; big.len()];
+            c.read_exact(&mut got).unwrap();
+            assert!(got == big, "the echo came back changed");
+        };
+        // A port here that leads there.
+        let here = free();
+        let fwd = open_to(target(), here, Way::Local("127.0.0.1".into(), there)).unwrap();
+        on(&fwd);
+        echoes(TcpStream::connect(("127.0.0.1", here)).unwrap());
+        drop(fwd);
+        // A port there that leads here.
+        let far = free();
+        let fwd = open_to(target(), far, Way::Remote("127.0.0.1".into(), there)).unwrap();
+        on(&fwd);
+        echoes(TcpStream::connect(("127.0.0.1", far)).unwrap());
+        // One that leads nowhere closes; the port is given back with the forward.
+        let dead = free();
+        let none = open_to(target(), dead, Way::Remote("127.0.0.1".into(), 1)).unwrap();
+        on(&none);
+        let mut c = TcpStream::connect(("127.0.0.1", dead)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        assert_eq!(c.read(&mut [0u8; 8]).unwrap_or(0), 0);
+        // A port there that is taken is refused, and said.
+        let taken = open_to(target(), far, Way::Remote("127.0.0.1".into(), there)).unwrap();
+        let since = Instant::now();
+        while !matches!(taken.status(), Status::Failed(_)) && since.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(fwd.status(), Status::On);
-        let mut c = TcpStream::connect(("127.0.0.1", here)).unwrap();
+        assert!(matches!(taken.status(), Status::Failed(ref why) if why.contains(&far.to_string())), "{:?}", taken.status());
+        drop((fwd, none, taken));
+        let since = Instant::now();
+        while TcpStream::connect(("127.0.0.1", far)).is_ok() {
+            assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // A SOCKS proxy here, asked in each version, by address and by name.
+        let proxy = free();
+        let fwd = open_to(target(), proxy, Way::Socks).unwrap();
+        on(&fwd);
+        let p = there.to_be_bytes();
+        let mut c = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        let mut w = c.try_clone().unwrap();
-        let sent = big.clone();
-        std::thread::spawn(move || w.write_all(&sent).unwrap());
-        let mut got = vec![0u8; big.len()];
-        c.read_exact(&mut got).unwrap();
-        assert!(got == big, "the echo came back changed");
-        drop(c);
+        c.write_all(&[5, 1, 0]).unwrap();
+        let mut two = [0u8; 2];
+        c.read_exact(&mut two).unwrap();
+        assert_eq!(two, [5, 0]);
+        let mut ask = vec![5, 1, 0, 3, 9];
+        ask.extend_from_slice(b"localhost");
+        ask.extend_from_slice(&p);
+        c.write_all(&ask).unwrap();
+        let mut ten = [0u8; 10];
+        c.read_exact(&mut ten).unwrap();
+        assert_eq!(ten[..2], [5, 0]);
+        echoes(c);
+        let mut c = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(&[4, 1, p[0], p[1], 127, 0, 0, 1, b'u', 0]).unwrap();
+        let mut eight = [0u8; 8];
+        c.read_exact(&mut eight).unwrap();
+        assert_eq!(eight[..2], [0, 90]);
+        echoes(c);
+        let mut c = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut ask = vec![4, 1, p[0], p[1], 0, 0, 0, 1, 0];
+        ask.extend_from_slice(b"localhost\0");
+        c.write_all(&ask).unwrap();
+        c.read_exact(&mut eight).unwrap();
+        assert_eq!(eight[..2], [0, 90]);
+        echoes(c);
+        // Somewhere nothing listens is said to have failed.
+        let mut c = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        c.write_all(&[5, 1, 0]).unwrap();
+        c.read_exact(&mut two).unwrap();
+        c.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 1]).unwrap();
+        c.read_exact(&mut ten).unwrap();
+        assert_eq!(ten[..2], [5, 4]);
         drop(fwd);
+    }
+
+    /// What a connection to the proxy asks is read in each version, and anything else is not.
+    #[test]
+    fn the_proxy_hears_where_a_connection_wants_to_go() {
+        let asks = |sent: &[u8]| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            c.write_all(sent).unwrap();
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let (mut s, _) = l.accept().unwrap();
+            socks::ask(&mut s)
+        };
+        let mut five = vec![5, 1, 0, 5, 1, 0, 3, 11];
+        five.extend_from_slice(b"example.com");
+        five.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(asks(&five), Some((socks::Asked::V5, "example.com".into(), 443)));
+        assert_eq!(asks(&[5, 1, 0, 5, 1, 0, 1, 10, 0, 0, 7, 0, 22]), Some((socks::Asked::V5, "10.0.0.7".into(), 22)));
+        let mut six = vec![5, 1, 0, 5, 1, 0, 4];
+        six.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        six.extend_from_slice(&[0, 80]);
+        assert_eq!(asks(&six), Some((socks::Asked::V5, "::1".into(), 80)));
+        assert_eq!(asks(&[4, 1, 0, 80, 10, 0, 0, 7, b'u', 0]), Some((socks::Asked::V4, "10.0.0.7".into(), 80)));
+        assert_eq!(asks(b"\x04\x01\x00\x50\x00\x00\x00\x01\x00example.com\x00"), Some((socks::Asked::V4, "example.com".into(), 80)));
+        // Only a password, a port to be opened there (BIND), a port 0, another protocol, half a request.
+        assert_eq!(asks(&[5, 1, 2]), None);
+        assert_eq!(asks(&[5, 1, 0, 5, 2, 0, 1, 10, 0, 0, 7, 0, 22]), None);
+        assert_eq!(asks(&[5, 1, 0, 5, 1, 0, 1, 10, 0, 0, 7, 0, 0]), None);
+        assert_eq!(asks(b"GET / HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(asks(&[5, 1, 0, 5, 1, 0, 3, 11, b'e']), None);
+    }
+
+    /// A port opened at the agent tells of who connects before what they send, carries both
+    /// ways, and is closed with the session's ports.
+    #[test]
+    fn a_port_opened_at_the_agent_carries_who_connects() {
+        let mut ports = Ports::default();
+        assert!(ports.listen(80).is_err());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        ports.listen(port).unwrap();
+        assert!(ports.listen(port).is_err(), "taken");
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(b"hello").unwrap();
+        let mut got = Vec::new();
+        let since = Instant::now();
+        while got.len() < 2 && since.elapsed() < Duration::from_secs(10) {
+            got.extend(ports.pump(1 << 20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let [ToClient::PortAccepted { id }, ToClient::PortData { id: of, data }] = &got[..] else { panic!("{got:?}") };
+        assert!(id == of && *id & ACCEPTED != 0 && data == b"hello");
+        assert!(ports.data(*id, b"back".to_vec()).is_none());
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut back = [0u8; 4];
+        c.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"back");
+        drop(ports);
+        assert_eq!(c.read(&mut back).unwrap_or(0), 0, "closed with the ports");
+        let since = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(since.elapsed() < Duration::from_secs(5), "the port stayed open");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
