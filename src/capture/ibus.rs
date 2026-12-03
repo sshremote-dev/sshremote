@@ -38,6 +38,11 @@ const HOLD: Duration = Duration::from_secs(30);
 /// Whether IBus let the time for an answer pass (the text in hand).
 static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a read ended for want of time, not because the connection did.
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
+
 /// How long IBus says nothing more before a connection ends.
 const QUIET: Duration = Duration::from_millis(100);
 
@@ -85,6 +90,7 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
         match answer {
             // Said once for each IBus (a new one listens at another address).
             Some(Given::NoField) if key_can_follow && (now.is_none() || h.typed_at != now) => {
+                h.stuck = None;
                 h.typed_at = address().map(|a| a.to_string());
                 return Given::NotYet;
             }
@@ -92,9 +98,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
                 h.stuck = h.stuck_again(now);
                 return Given::Not;
             }
-            // Taken as typed (another way could type it twice), and IBus left alone a moment.
+            // Taken as typed: another way could type it twice, or ahead of it.
             Some(Given::Unsure) => {
-                h.stuck = h.stuck_again(now.clone());
                 h.typed_at = now;
                 return Given::Typed;
             }
@@ -261,15 +266,6 @@ struct Line(UnixStream, String);
 
 impl Line {
     fn open(address: &Address) -> Option<Line> {
-        let since = Instant::now();
-        let line = Self::greet(address);
-        if line.is_none() && since.elapsed() >= WITHIN {
-            SLOW.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        line
-    }
-
-    fn greet(address: &Address) -> Option<Line> {
         let Transport::Unix(unix) = address.transport() else { return None };
         let mut stream = match unix.path() {
             UnixSocket::File(path) => UnixStream::connect(path),
@@ -284,7 +280,8 @@ impl Line {
         let mut answer = Vec::new();
         while !answer.ends_with(b"\r\n") && answer.len() < 256 {
             let mut b = [0];
-            stream.read_exact(&mut b).ok()?;
+            // (A daemon that hangs still lets a connection be made.)
+            stream.read_exact(&mut b).inspect_err(|e| SLOW.store(timed_out(e), std::sync::atomic::Ordering::Relaxed)).ok()?;
             answer.push(b[0]);
         }
         if !answer.starts_with(b"OK") {
@@ -343,7 +340,7 @@ impl Line {
         }
         let until = Instant::now() + WITHIN;
         while Instant::now() < until
-            && let Some(got) = self.next()
+            && let Ok(got) = self.next()
         {
             if got.message_type() == Type::MethodCall && !got.primary_header().flags().contains(Flags::NO_REPLY_EXPECTED) {
                 let Ok(answer) = Message::method_return(&got.header()).build(&()) else { break };
@@ -370,12 +367,11 @@ impl Line {
             if wait.is_zero() || self.0.set_read_timeout(Some(wait)).is_err() {
                 break;
             }
-            let Some(got) = self.next() else {
-                // Gone, or nothing in time.
-                if Instant::now() < until {
-                    return None;
-                }
-                break;
+            let got = match self.next() {
+                Ok(got) => got,
+                // Nothing in time.
+                Err(true) => break,
+                Err(false) => return None,
             };
             match got.message_type() {
                 Type::MethodCall if !got.primary_header().flags().contains(Flags::NO_REPLY_EXPECTED) => {
@@ -395,20 +391,21 @@ impl Line {
         self.0.write_all(m.data().bytes()).ok()
     }
 
-    fn next(&mut self) -> Option<Message> {
+    /// What IBus says next; else whether that is for want of time (not a connection ended).
+    fn next(&mut self) -> Result<Message, bool> {
         let mut bytes = vec![0; 16];
-        self.0.read_exact(&mut bytes).ok()?;
+        self.0.read_exact(&mut bytes).map_err(|e| timed_out(&e))?;
         let little = bytes[0] == b'l';
         let number = |at: usize| {
             let b = bytes[at..at + 4].try_into().expect("four bytes");
             (if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }) as usize
         };
-        let whole = (16 + number(12)).next_multiple_of(8).checked_add(number(4)).filter(|n| *n <= 1 << 20)?;
+        let whole = (16 + number(12)).next_multiple_of(8).checked_add(number(4)).filter(|n| *n <= 1 << 20).ok_or(false)?;
         bytes.resize(whole, 0);
-        self.0.read_exact(&mut bytes[16..]).ok()?;
+        self.0.read_exact(&mut bytes[16..]).map_err(|e| timed_out(&e))?;
         let data = Data::new(bytes, Context::new(if little { Endian::Little } else { Endian::Big }, 0));
         // SAFETY: IBus's own bytes, checked as they are read (the texts in them when deserialized).
-        unsafe { Message::from_bytes(data) }.ok()
+        unsafe { Message::from_bytes(data) }.map_err(|_| false)
     }
 }
 
