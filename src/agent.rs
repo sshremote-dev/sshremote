@@ -1341,6 +1341,10 @@ fn serve_with(
                             }
                             ToClient::UiDone { ok: true, text: "clicked".into() }
                         }
+                        // Typing nothing clears nothing.
+                        Ok(crate::ui::Outcome::Type { text, replace: true }) if pieces(&text).is_empty() => {
+                            ToClient::UiDone { ok: false, text: "this control cannot be emptied directly; click it, select all and press delete".into() }
+                        }
                         Ok(crate::ui::Outcome::Type { text, replace }) => {
                             // The program tells its input method of the control that took the focus.
                             #[cfg(target_os = "linux")]
