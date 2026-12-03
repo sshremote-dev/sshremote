@@ -1348,7 +1348,11 @@ fn serve_with(
                                     queued.push(ToAgent::KeyState { keysym: k, down });
                                 }
                             }
-                            // As written, whatever input method is on there.
+                            // As written, whatever input method is on there: once the program has
+                            // told it of the control that just took the focus.
+                            if !replace {
+                                std::thread::sleep(Duration::from_millis(60));
+                            }
                             queued.push(ToAgent::Text(text));
                             ToClient::UiDone { ok: true, text: "typed".into() }
                         }
@@ -2110,7 +2114,7 @@ fn put_text(text: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &m
     for piece in pieces(text) {
         match piece {
             Piece::Text(run) => put_run(&run, typed, clip, cap),
-            Piece::Key(keysym) => report(cap.input(Input::Key { keysym, mods: 0 })),
+            Piece::Key(keysym, mods) => report(cap.input(Input::Key { keysym, mods })),
         }
     }
 }
@@ -2118,11 +2122,11 @@ fn put_text(text: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &m
 #[derive(Debug, PartialEq)]
 enum Piece {
     Text(String),
-    Key(u32),
+    Key(u32, u8),
 }
 
 /// Text in turns: lines (and what is between tabs) as text; line breaks, tabs and the other
-/// characters that stand for keys (Escape, Backspace, Delete) as those keys.
+/// characters that stand for keys (Escape, Backspace, Ctrl with a letter) as those keys.
 fn pieces(text: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut run = String::new();
@@ -2130,11 +2134,13 @@ fn pieces(text: &str) -> Vec<Piece> {
     while let Some(c) = chars.next() {
         let key = match c {
             '\r' if chars.peek() == Some(&'\n') => continue,
-            '\n' | '\r' => xk::RETURN,
-            '\t' => xk::TAB,
-            '\u{1b}' => xk::ESCAPE,
-            '\u{8}' => xk::BACKSPACE,
-            '\u{7f}' => xk::DELETE,
+            '\n' | '\r' => (xk::RETURN, 0),
+            '\t' => (xk::TAB, 0),
+            '\u{1b}' => (xk::ESCAPE, 0),
+            // Both are what terminals take for Backspace.
+            '\u{8}' | '\u{7f}' => (xk::BACKSPACE, 0),
+            // The others a keyboard makes with Ctrl: ^C is Ctrl+C.
+            '\u{1}'..='\u{1a}' => ('a' as u32 + c as u32 - 1, crate::proto::MOD_CTRL),
             // No key, and no text either.
             c if c.is_control() => continue,
             c => {
@@ -2145,7 +2151,7 @@ fn pieces(text: &str) -> Vec<Piece> {
         if !run.is_empty() {
             out.push(Piece::Text(std::mem::take(&mut run)));
         }
-        out.push(Piece::Key(key));
+        out.push(Piece::Key(key.0, key.1));
     }
     if !run.is_empty() {
         out.push(Piece::Text(run));
@@ -2286,8 +2292,10 @@ mod tests {
     fn text_goes_in_lines_with_their_breaks_as_keys() {
         let t = |s: &str| Piece::Text(s.into());
         assert_eq!(pieces("x \u{d55c}"), vec![t("x \u{d55c}")]);
-        assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), Piece::Key(xk::RETURN), t("b"), Piece::Key(xk::RETURN), Piece::Key(xk::TAB), t("c"), Piece::Key(xk::RETURN)]);
-        assert_eq!(pieces("i\u{1b}:w\u{7}q\u{8}\u{7f}"), vec![t("i"), Piece::Key(xk::ESCAPE), t(":wq"), Piece::Key(xk::BACKSPACE), Piece::Key(xk::DELETE)]);
+        let k = |keysym| Piece::Key(keysym, 0);
+        assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), k(xk::RETURN), t("b"), k(xk::RETURN), k(xk::TAB), t("c"), k(xk::RETURN)]);
+        assert_eq!(pieces("i\u{1b}:w\u{0}q\u{8}\u{7f}"), vec![t("i"), k(xk::ESCAPE), t(":wq"), k(xk::BACKSPACE), k(xk::BACKSPACE)]);
+        assert_eq!(pieces("x\u{3}"), vec![t("x"), Piece::Key('c' as u32, crate::proto::MOD_CTRL)]);
         assert_eq!(pieces(""), vec![]);
     }
 
