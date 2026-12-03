@@ -583,6 +583,13 @@ impl Gnome {
         self.last_typed = Some((now_text, std::time::Instant::now()));
     }
 
+    /// Before a click: text typed just before has arrived where it was meant to go.
+    fn after_text(&mut self, ev: &Input) {
+        if matches!(ev, Input::Button { pressed: true, .. }) && matches!(self.last_typed, Some((true, _))) {
+            self.settle(false);
+        }
+    }
+
     /// How long GNOME Shell takes to answer a question.
     fn shell_answer_time(&self) -> std::time::Duration {
         let asked = std::time::Instant::now();
@@ -1310,6 +1317,7 @@ impl Capture for Gnome {
                 Input::Key { keysym, mods } => self.chord(keysym, mods),
                 ev => {
                     if matches!(ev, Input::Button { .. } | Input::Scroll { .. } | Input::HScroll { .. }) {
+                        self.after_text(&ev);
                         self.pace.pointer();
                     }
                     self.portal_input(ev)
@@ -1344,6 +1352,7 @@ impl Capture for Gnome {
             }
             Input::Button { button, pressed } => {
                 let Some(code) = super::evdev_button(button) else { return Ok(()) };
+                self.after_text(&ev);
                 self.pace.pointer();
                 notify!(self, "NotifyPointerButton", &(i32::from(code), pressed))
             }

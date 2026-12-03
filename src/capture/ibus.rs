@@ -383,14 +383,19 @@ fn still_runs(file: &str) -> bool {
     file.lines()
         .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
         .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_none_or(|pid| match std::fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(line) => is_ibus(&String::from_utf8_lossy(&line)),
-            Err(_) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        .is_none_or(|pid| {
+            let said = |what: &str| std::fs::read(format!("/proc/{pid}/{what}")).map(|b| String::from_utf8_lossy(&b).into_owned());
+            let program = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.to_string_lossy().into_owned());
+            match (said("cmdline"), said("comm"), program) {
+                // Nothing to tell it by: one that runs is taken.
+                (Err(_), Err(_), Err(_)) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                (a, b, c) => [a, b, c].into_iter().flatten().any(|s| is_ibus(&s)),
+            }
         })
 }
 
-/// Whether a process started by this command line is IBus (the number may be another program's by
-/// now); some systems start it through a wrapper or under another name, with its own after.
+/// Whether a process's command line, name or program says IBus (the number may be another
+/// program's by now; some systems start it through a wrapper or under another name).
 fn is_ibus(line: &str) -> bool {
     line.contains("ibus-daemon")
 }

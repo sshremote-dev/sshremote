@@ -22,14 +22,13 @@ pub struct Pace {
     /// When a key, and when a modifier, was last given.
     key: Option<Instant>,
     modifier: Option<Instant>,
-    /// The modifiers down now (as keysyms), and since when.
-    held: Vec<(u32, Instant)>,
+    /// The modifiers down now (as keysyms).
+    held: Vec<u32>,
 }
 
 impl Pace {
     /// IBus answers within 3 to 6 ms, also with every processor busy.
     const THROUGH: Duration = Duration::from_millis(20);
-    const HELD: Duration = Duration::from_secs(30);
 
     /// For GNOME Shell `version` ("42.9").
     pub fn new(version: &str) -> Pace {
@@ -56,9 +55,9 @@ impl Pace {
         if is_modifier(key) {
             self.modifier = Some(Instant::now());
             let sym = modifier_sym(key);
-            self.held.retain(|(k, _)| *k != sym);
+            self.held.retain(|k| *k != sym);
             if down {
-                self.held.push((sym, Instant::now()));
+                self.held.push(sym);
             }
         } else if down {
             self.key = Some(Instant::now());
@@ -67,8 +66,7 @@ impl Pace {
 
     /// Whether a modifier is held down.
     pub fn holds(&self) -> bool {
-        // One whose letting go never came is not held for ever.
-        self.held.iter().any(|(_, since)| since.elapsed() < Self::HELD)
+        !self.held.is_empty()
     }
 
     /// Before a click or a scroll: what is held for it must have arrived.
