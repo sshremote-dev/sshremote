@@ -482,21 +482,28 @@ impl Server {
                 // As written, whatever input method is on there (an older agent takes keys only;
                 // what it can do comes just after its hello).
                 self.settle()?;
-                if self.can & crate::proto::CAN_TEXT != 0 {
-                    self.send(ToAgent::Text(text.into()))?;
-                    return Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())));
-                }
+                let as_text = self.can & crate::proto::CAN_TEXT != 0;
+                let mut typed = 0;
+                // Split here too: an agent of 0.33.16 knows only line breaks and tabs for keys.
                 for piece in crate::agent::pieces(text) {
                     match piece {
-                        crate::agent::Piece::Key(keysym) => self.send(ToAgent::Key { keysym, mods: 0 })?,
+                        crate::agent::Piece::Key(keysym) => {
+                            typed += 1;
+                            self.send(ToAgent::Key { keysym, mods: 0 })?
+                        }
                         crate::agent::Piece::Text(run) => {
+                            typed += run.chars().count();
+                            if as_text {
+                                self.send(ToAgent::Text(run))?;
+                                continue;
+                            }
                             for c in run.chars() {
                                 self.send(ToAgent::Key { keysym: xk::of_char(c), mods: 0 })?;
                             }
                         }
                     }
                 }
-                Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())))
+                Ok(text_result(format!("typed {typed} characters")))
             }
             "key" => {
                 let combo = args.get("keys").and_then(Value::as_str).ok_or("missing keys")?;
