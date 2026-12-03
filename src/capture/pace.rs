@@ -22,6 +22,8 @@ pub struct Pace {
     /// When a key, and when a modifier, was last given.
     key: Option<Instant>,
     modifier: Option<Instant>,
+    /// The modifiers down now.
+    held: Vec<Key>,
 }
 
 impl Pace {
@@ -52,9 +54,18 @@ impl Pace {
     pub fn given(&mut self, key: Key, down: bool) {
         if is_modifier(key) {
             self.modifier = Some(Instant::now());
+            self.held.retain(|k| *k != key);
+            if down {
+                self.held.push(key);
+            }
         } else if down {
             self.key = Some(Instant::now());
         }
+    }
+
+    /// Whether a modifier is held down.
+    pub fn holds(&self) -> bool {
+        !self.held.is_empty()
     }
 
     /// Before a click or a scroll: what is held for it must have arrived.

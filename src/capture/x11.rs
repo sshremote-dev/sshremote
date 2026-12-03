@@ -710,6 +710,10 @@ impl Capture for X11 {
                     8 | 9 => button,
                     _ => return Ok(()),
                 };
+                // A click goes where text typed just before has arrived.
+                if pressed {
+                    self.settle(false);
+                }
                 self.fake(if pressed { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, b)?;
             }
             // Wheel notches as the buttons X has for them: 4 up, 5 down, 6 left, 7 right.
@@ -761,7 +765,20 @@ impl Capture for X11 {
 
     fn commit_text(&mut self, text: &str) -> bool {
         self.settle(true);
-        let done = super::ibus::type_text(text) == super::ibus::Given::Typed;
+        let mut given = super::ibus::type_text(text);
+        // An IBus started again may know of no text field until a key goes through it: Ctrl,
+        // which types nothing.
+        if given == super::ibus::Given::NotYet && self.key(0xffe3, true).and_then(|_| self.key(0xffe3, false)).is_ok() {
+            for _ in 0..4 {
+                let _ = self.conn.sync();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                given = super::ibus::type_text(text);
+                if given != super::ibus::Given::NoField {
+                    break;
+                }
+            }
+        }
+        let done = given == super::ibus::Given::Typed;
         if done {
             self.last_typed = Some((true, std::time::Instant::now()));
         }

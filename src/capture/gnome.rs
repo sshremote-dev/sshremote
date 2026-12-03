@@ -1275,8 +1275,8 @@ impl Capture for Gnome {
         self.settle(true);
         let mut given = super::ibus::type_text(text);
         // An IBus started again (it can abort, see ibus.rs) has no text field until a key goes
-        // through it: Ctrl, which types nothing.
-        if given == super::ibus::Given::NotYet && self.press(Key::Code(29), true).and_then(|_| self.press(Key::Code(29), false)).is_ok() {
+        // through it: Ctrl, which types nothing (with a modifier held it would mean something).
+        if given == super::ibus::Given::NotYet && !self.pace.holds() && self.press(Key::Code(29), true).and_then(|_| self.press(Key::Code(29), false)).is_ok() {
             self.last_typed = Some((false, std::time::Instant::now()));
             for _ in 0..4 {
                 self.settle(true);
