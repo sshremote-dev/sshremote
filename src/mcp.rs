@@ -486,14 +486,15 @@ impl Server {
                     self.send(ToAgent::Text(text.into()))?;
                     return Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())));
                 }
-                for c in text.chars() {
-                    let sym = match c {
-                        '\n' => xk::RETURN,
-                        '\t' => xk::TAB,
-                        c if (c as u32) < 0x100 => c as u32,
-                        c => xk::unicode(c as u32),
-                    };
-                    self.send(ToAgent::Key { keysym: sym, mods: 0 })?;
+                for piece in crate::agent::pieces(text) {
+                    match piece {
+                        crate::agent::Piece::Key(keysym) => self.send(ToAgent::Key { keysym, mods: 0 })?,
+                        crate::agent::Piece::Text(run) => {
+                            for c in run.chars() {
+                                self.send(ToAgent::Key { keysym: xk::of_char(c), mods: 0 })?;
+                            }
+                        }
+                    }
                 }
                 Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())))
             }

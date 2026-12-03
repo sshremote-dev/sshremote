@@ -2113,15 +2113,15 @@ fn put_text(text: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &m
     for piece in pieces(text) {
         match piece {
             Piece::Text(run) => put_run(&run, typed, clip, cap),
-            Piece::Key(keysym, mods) => report(cap.input(Input::Key { keysym, mods })),
+            Piece::Key(keysym) => report(cap.input(Input::Key { keysym, mods: 0 })),
         }
     }
 }
 
 #[derive(Debug, PartialEq)]
-enum Piece {
+pub enum Piece {
     Text(String),
-    Key(u32, u8),
+    Key(u32),
 }
 
 /// Whether typed text's `c` reaches the computer: not a control character no key stands for.
@@ -2132,18 +2132,18 @@ pub fn typeable(c: char) -> bool {
 /// Text in turns: lines (and what is between tabs) as text; line breaks, tabs and the other
 /// characters that stand for keys (Escape, Backspace) as those keys; other control characters
 /// are left out (`typeable` says which).
-fn pieces(text: &str) -> Vec<Piece> {
+pub fn pieces(text: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut run = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let key = match c {
             '\r' if chars.peek() == Some(&'\n') => continue,
-            '\n' | '\r' => (xk::RETURN, 0),
-            '\t' => (xk::TAB, 0),
-            '\u{1b}' => (xk::ESCAPE, 0),
+            '\n' | '\r' => xk::RETURN,
+            '\t' => xk::TAB,
+            '\u{1b}' => xk::ESCAPE,
             // Both are what terminals take for Backspace.
-            '\u{8}' | '\u{7f}' => (xk::BACKSPACE, 0),
+            '\u{8}' | '\u{7f}' => xk::BACKSPACE,
             // No key, and no text either (a form feed in a document is not Ctrl+L).
             c if !typeable(c) => continue,
             c => {
@@ -2154,7 +2154,7 @@ fn pieces(text: &str) -> Vec<Piece> {
         if !run.is_empty() {
             out.push(Piece::Text(std::mem::take(&mut run)));
         }
-        out.push(Piece::Key(key.0, key.1));
+        out.push(Piece::Key(key));
     }
     if !run.is_empty() {
         out.push(Piece::Text(run));
@@ -2295,7 +2295,7 @@ mod tests {
     fn text_goes_in_lines_with_their_breaks_as_keys() {
         let t = |s: &str| Piece::Text(s.into());
         assert_eq!(pieces("x \u{d55c}"), vec![t("x \u{d55c}")]);
-        let k = |keysym| Piece::Key(keysym, 0);
+        let k = Piece::Key;
         assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), k(xk::RETURN), t("b"), k(xk::RETURN), k(xk::TAB), t("c"), k(xk::RETURN)]);
         assert_eq!(pieces("i\u{1b}:w\u{0}q\u{8}\u{7f}"), vec![t("i"), k(xk::ESCAPE), t(":wq"), k(xk::BACKSPACE), k(xk::BACKSPACE)]);
         assert_eq!(pieces("x\u{3}\u{c}y"), vec![t("xy")]);
