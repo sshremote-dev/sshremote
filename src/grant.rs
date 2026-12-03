@@ -88,6 +88,11 @@ pub fn needed(m: &ToAgent) -> Option<u8> {
     })
 }
 
+/// What a viewer is told when it asks for what the person at the computer does not allow.
+pub fn refusal(need: u8) -> String {
+    crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&words(need)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

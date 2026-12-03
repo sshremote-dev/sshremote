@@ -828,7 +828,7 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         let (k, p) = crate::proto::ToClient::Error(n!("Nobody is signed in there to let you in: try again once someone is.").into()).encode();
         let _ = crate::proto::write_msg(&mut w, k, &p).and_then(|()| w.flush());
     } else {
-        let _ = serve_viewer(r, w, grant, asking, cfg, trust_offer, team_base);
+        let _ = serve_viewer(n, r, w, grant, asking, cfg, trust_offer, team_base);
     }
     VIEWERS.fetch_sub(1, Ordering::Relaxed);
     let path = match ender.straight() {
@@ -1070,7 +1070,9 @@ struct Asking<'a> {
     from: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_viewer(
+    viewer: u64,
     mut r: crate::net::SealedReader,
     mut w: crate::net::SealedWriter,
     grant: u8,
@@ -1122,23 +1124,26 @@ fn serve_viewer(
     // The viewer's stream as it goes in, followed message by message; the last time the person
     // did something there.
     let input = Arc::new(Mutex::new((stdin, Frames::default(), std::time::Instant::now())));
-    if idle > 0 {
+    {
+        // The session is ended with words for its viewer when it was left idle longer than the
+        // computer is set to, or when the person here chose to end it.
         let input = Arc::downgrade(&input);
         let limit = Duration::from_secs(idle as u64 * 60);
         thread::spawn(move || {
             while let Some(input) = input.upgrade() {
                 {
                     let mut i = input.lock().unwrap_or_else(|e| e.into_inner());
+                    let ended = state::ENDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&viewer);
                     // Said between two of the viewer's messages, never inside one.
-                    if i.2.elapsed() > limit && i.1.between() {
-                        let why = format!("This session ended after {idle} minutes without input from you, as the computer is set to.");
+                    if (ended || idle > 0 && i.2.elapsed() > limit) && i.1.between() {
+                        let why = if ended { crate::chat::ENDED.to_string() } else { format!("{} {idle} minutes without input from you, as the computer is set to.", crate::chat::IDLE_ENDED) };
                         let (k, p) = crate::proto::ToAgent::End(why).encode();
                         let _ = crate::proto::write_msg(&mut i.0, k, &p).and_then(|_| i.0.flush());
                         return;
                     }
                 }
                 drop(input);
-                thread::sleep(Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(250));
             }
         });
     }

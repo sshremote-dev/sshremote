@@ -685,7 +685,7 @@ fn serve_with(
     }
     // Awake, the screen on, for as long as someone looks at it.
     let _awake = crate::sys::keep_awake();
-    let _plain = (by_id() && PLAIN.load(std::sync::atomic::Ordering::Relaxed)).then(crate::sys::plain_desktop);
+    let mut _plain = (by_id() && PLAIN.load(std::sync::atomic::Ordering::Relaxed)).then(crate::sys::plain_desktop);
     // Remote access run in the app without administrator rights (Windows): the viewer may ask the
     // person here for them.
     #[cfg(windows)]
@@ -1072,7 +1072,11 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortClose { id } => ports.close(id),
-                ToAgent::PortEof { id } => ports.eof(id),
+                ToAgent::PortEof { id } => {
+                    if let Some(m) = ports.eof(id) {
+                        send(enc, &m).map_err(io_err)?;
+                    }
+                }
                 ToAgent::Tunnel { kind, host, port } => {
                     match kind {
                         crate::proto::TUNNEL_LOCAL => port_use = Some(shown_dest(&host, port)),
@@ -1091,6 +1095,8 @@ fn serve_with(
                     // No pictures on it, as after `Pause`, and the screen is let go of: the
                     // desktop does not show it as shared (GNOME's mark in its top bar).
                     screen.paused = true;
+                    // (Awake still, for the tunnel; the desktop's own background is back.)
+                    _plain = None;
                     if cap.name() != "none" {
                         held.release(cap.as_mut());
                         *cap = Box::new(capture::NoScreen(String::new()));
@@ -1600,7 +1606,7 @@ fn serve_with(
                     // viewer closes it (and asks again later).
                     if tunnel.take().is_some() {
                         port_use = None;
-                        let why = crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&crate::grant::words(crate::grant::PORTS)]);
+                        let why = crate::grant::refusal(crate::grant::PORTS);
                         send(enc, &ToClient::PortListening { ok: false, text: why }).map_err(io_err)?;
                     }
                 }
@@ -1758,7 +1764,7 @@ fn gate(enc: &mut Wire, m: &ToAgent, allowed: u8, told_off: &mut u8, cap: &dyn c
     if let Some(need) = crate::grant::needed(m)
         && allowed & need == 0
     {
-        let why = crate::lang::fill(n!("The person at that computer does not let you use {}."), &[&crate::grant::words(need)]);
+        let why = crate::grant::refusal(need);
         // A file's end follows its refused start: one answer is enough.
         if !matches!(m, ToAgent::FileEnd { .. }) {
             for r in refused(m, &why) {

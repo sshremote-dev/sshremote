@@ -60,6 +60,9 @@ pub const NETWORK: &str = "*";
 /// What the viewer is told when the person at the screen ended the connection (a tunnel is
 /// not opened again after it).
 pub const ENDED: &str = n!("The person at that computer's screen ended the connection.");
+/// How what the viewer is told begins when its session was left idle longer than the computer
+/// is set to allow.
+pub const IDLE_ENDED: &str = "This session ended after";
 /// What the viewer is told when the person at the screen, asked, did not let it in.
 pub const TURNED_AWAY: &str = n!("The person at that computer did not let you in.");
 /// What a viewer is told while the person at the screen is asked.

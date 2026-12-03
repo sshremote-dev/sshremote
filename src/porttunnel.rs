@@ -61,8 +61,10 @@ fn wake(port: u16) {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.here.into_iter().for_each(wake);
+        // (One that ended by itself gave its port back already.)
+        if !self.stop.swap(true, Ordering::Relaxed) {
+            self.here.into_iter().for_each(wake);
+        }
     }
 }
 
@@ -73,10 +75,11 @@ enum Event {
     Accepted(TcpStream),
     /// A connection to the proxy here asked for HOST:PORT (`socks::Asked` says how).
     Asked(TcpStream, socks::Asked, String, u16),
-    Data(u32, Vec<u8>),
+    /// What a connection here sent, with the session it was carried in (as the two below).
+    Data(u32, u32, Vec<u8>),
     /// A connection here sends no more, but may still be sent to.
-    Eof(u32),
-    Closed(u32),
+    Eof(u32, u32),
+    Closed(u32, u32),
 }
 
 /// Bytes read from a connection at a time.
@@ -269,6 +272,10 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
             }
             Some(Lost::Refused(why)) => {
                 set(status, Status::Failed(why));
+                // (One that held before it was refused starts from the short wait again.)
+                if began.elapsed() > Duration::from_secs(10) {
+                    again = AGAIN;
+                }
                 pause(again, stop, &rx);
                 again = (again * 2).min(MOST_AGAIN);
             }
@@ -288,12 +295,15 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
     }
 }
 
-/// Whether what the computer said ends the forward for good: its person ended the connection
-/// or did not let it in, or the password (or what goes with it) is not what the computer takes.
+/// Whether what the computer said ends the forward for good: its person ended the connection,
+/// did not let it in or does not allow ports, it was left idle longer than the computer is set
+/// to allow, or the password (or what goes with it) is not what the computer takes.
 fn for_good(why: &str) -> bool {
     use crate::net::Refusal;
     why == crate::chat::ENDED
         || why == crate::chat::TURNED_AWAY
+        || why.starts_with(crate::chat::IDLE_ENDED)
+        || why == crate::grant::refusal(crate::grant::PORTS)
         || matches!(Refusal::of(why), Some(Refusal::WrongPassword | Refusal::WrongCode | Refusal::CodeWanted | Refusal::NoRequests | Refusal::NotFromHere))
 }
 
@@ -333,7 +343,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
         writers.insert(id, wtx);
         std::thread::spawn(move || write_out(s, wrx));
         let tx = tx.clone();
-        std::thread::spawn(move || read_in(id, reading, tx));
+        std::thread::spawn(move || read_in((session, id), reading, tx));
         true
     };
     loop {
@@ -343,7 +353,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
         if pinged.elapsed() > PING {
             pinged = Instant::now();
             if sess.send(ToAgent::Ping(0)).is_err() {
-                return Some(Lost::Gone("the connection was lost".into()));
+                return Some(last_words(rx, session));
             }
         }
         let e = match rx.recv_timeout(Duration::from_millis(250)) {
@@ -371,20 +381,21 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
                 asking.insert(id, (s, asked));
                 sess.send(ToAgent::PortOpen { id, host, port })
             }
-            Event::Data(id, data) => sess.send(ToAgent::PortData { id, data }),
+            // (Of a connection an earlier session carried, whose number may be used again.)
+            Event::Data(of, ..) | Event::Eof(of, _) | Event::Closed(of, _) | Event::Net(of, _) if of != session => Ok(()),
+            Event::Data(_, id, data) => sess.send(ToAgent::PortData { id, data }),
             // It sends no more: said alone while the other way may still have something, and
             // closed once that has ended too.
-            Event::Eof(id) if half && writers.contains_key(&id) && !ended_there.remove(&id) => {
+            Event::Eof(_, id) if half && writers.contains_key(&id) && !ended_there.remove(&id) => {
                 ended_here.insert(id);
                 sess.send(ToAgent::PortEof { id })
             }
-            Event::Eof(id) | Event::Closed(id) => {
+            Event::Eof(_, id) | Event::Closed(_, id) => {
                 writers.remove(&id);
                 ended_here.remove(&id);
                 ended_there.remove(&id);
                 sess.send(ToAgent::PortClose { id })
             }
-            Event::Net(of, _) if of != session => Ok(()),
             Event::Net(_, Ev::Net(ToClient::PortEof { id })) => {
                 // (An empty piece ends the writing to the connection here.)
                 if !ended_here.remove(&id) && writers.get(&id).is_some_and(|w| w.try_send(Vec::new()).is_ok()) {
@@ -430,7 +441,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
                 set(status, Status::On);
                 Ok(())
             }
-            Event::Net(_, Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(Lost::Refused(text)),
+            Event::Net(_, Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(if for_good(&text) { Lost::Ended(text) } else { Lost::Refused(text) }),
             Event::Net(_, Ev::Net(ToClient::Error(why))) if for_good(&why) => return Some(Lost::Ended(why)),
             // Someone connected to the port there: a connection from here to where it leads.
             Event::Net(_, Ev::Net(ToClient::PortAccepted { id })) => {
@@ -444,11 +455,11 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
                     // What comes for it meanwhile waits for the connection to be made.
                     std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
                         Some((reading, s)) => {
-                            std::thread::spawn(move || read_in(id, reading, tx));
+                            std::thread::spawn(move || read_in((session, id), reading, tx));
                             write_out(s, wrx);
                         }
                         None => {
-                            let _ = tx.send(Event::Closed(id));
+                            let _ = tx.send(Event::Closed(session, id));
                         }
                     });
                     Ok(())
@@ -459,9 +470,23 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
             Event::Net(_, Ev::Term(_)) => Ok(()),
         };
         if sent.is_err() {
-            return Some(Lost::Gone("the connection was lost".into()));
+            return Some(last_words(rx, session));
         }
     }
+}
+
+/// Why a session that takes no more ended: what the computer said last may still wait among
+/// what came in (its person ended the connection while much was being sent).
+fn last_words(rx: &Receiver<Event>, session: u32) -> Lost {
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Ok(e) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        match e {
+            Event::Net(of, Ev::Net(ToClient::Error(why))) if of == session && for_good(&why) => return Lost::Ended(why),
+            Event::Net(of, Ev::Closed(_)) if of == session => break,
+            _ => {}
+        }
+    }
+    Lost::Gone("the connection was lost".into())
 }
 
 /// A connection to `host`:`port`, given ten seconds to be made.
@@ -599,14 +624,14 @@ mod socks {
 }
 
 /// What one connection here sends, read until it sends no more or is closed.
-fn read_in(id: u32, mut s: TcpStream, tx: Sender<Event>) {
+fn read_in((session, id): (u32, u32), mut s: TcpStream, tx: Sender<Event>) {
     let mut buf = vec![0u8; CHUNK];
     let end = loop {
         match s.read(&mut buf) {
-            Ok(0) => break Event::Eof(id),
-            Err(_) => break Event::Closed(id),
+            Ok(0) => break Event::Eof(session, id),
+            Err(_) => break Event::Closed(session, id),
             Ok(n) => {
-                if tx.send(Event::Data(id, buf[..n].to_vec())).is_err() {
+                if tx.send(Event::Data(session, id, buf[..n].to_vec())).is_err() {
                     return;
                 }
             }
@@ -833,12 +858,13 @@ impl Ports {
             return Some(ToClient::PortClosed { id });
         }
         self.writing.fetch_add(data.len(), Ordering::Relaxed);
+        // One that takes nothing, or whose writing ended (it closed after it sent no more).
         match w.try_send(Piece(data, self.writing.clone())) {
-            Err(mpsc::TrySendError::Full(_)) => {
+            Err(_) => {
                 self.open.remove(&id);
                 Some(ToClient::PortClosed { id })
             }
-            _ => None,
+            Ok(()) => None,
         }
     }
 
@@ -848,10 +874,10 @@ impl Ports {
 
     /// The viewer's connection `id` sends no more: the one here is told so (an empty piece),
     /// and goes on being read.
-    pub fn eof(&mut self, id: u32) {
-        if self.open.get(&id).is_some_and(|w| w.try_send(Piece(Vec::new(), self.writing.clone())).is_err()) {
-            self.open.remove(&id);
-        }
+    pub fn eof(&mut self, id: u32) -> Option<ToClient> {
+        self.open.get(&id)?.try_send(Piece(Vec::new(), self.writing.clone())).err()?;
+        self.open.remove(&id);
+        Some(ToClient::PortClosed { id })
     }
 
     /// The viewer takes the end of one way of a connection alone, from now on.

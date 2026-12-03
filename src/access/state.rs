@@ -485,11 +485,20 @@ pub(super) fn win_folder_is_safe(dir: &std::path::Path) -> bool {
     ok
 }
 
-/// Ends one viewer's connection (the person at this screen chose to).
+/// Viewers the person at this screen chose to end, until their sessions have said so and gone.
+pub(super) static ENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Ends one viewer's connection (the person at this screen chose to): it is told so, which a
+/// tunnel takes as its end for good, and cut if it has not gone in a few seconds.
 pub fn disconnect(viewer: u64) {
-    for (n, _, s) in SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        if *n == viewer {
-            s.end();
+    ENDING.lock().unwrap_or_else(|e| e.into_inner()).push(viewer);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        ENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| *n != viewer);
+        for (n, _, s) in SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if *n == viewer {
+                s.end();
+            }
         }
-    }
+    });
 }

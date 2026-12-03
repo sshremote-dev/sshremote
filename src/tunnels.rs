@@ -155,7 +155,9 @@ pub fn start(address: &str, port: Option<u16>, t: &Tunnel) -> Result<(), String>
         return Err(p.into());
     }
     let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    runs.retain(|r| !(r.address == address && same(&r.tunnel, t) && (r.child.is_none() && !r.through_id() || r.over())));
+    // (One by ID that failed waits before it tries again, or has ended for good: asked for
+    // anew, it starts anew.)
+    runs.retain(|r| !(r.address == address && same(&r.tunnel, t) && (r.child.is_none() && !r.through_id() || r.failed())));
     if runs.iter().any(|r| r.address == address && same(&r.tunnel, t)) {
         return Ok(());
     }
@@ -213,10 +215,10 @@ pub fn start(address: &str, port: Option<u16>, t: &Tunnel) -> Result<(), String>
 }
 
 impl Run {
-    /// Through a computer by its ID, whose person ended it: started anew when asked again.
-    fn over(&self) -> bool {
+    /// Through a computer by its ID, and not up now (ended for good, or waiting to try again).
+    fn failed(&self) -> bool {
         #[cfg(feature = "remote")]
-        return self.by_id.as_ref().is_some_and(|f| f.over());
+        return self.by_id.as_ref().is_some_and(|f| f.over() || matches!(f.status(), crate::porttunnel::Status::Failed(_)));
         #[cfg(not(feature = "remote"))]
         false
     }
@@ -268,8 +270,17 @@ const RDP_DEST: &str = "localhost:3389";
 /// port 3389 (the one opened for it before, while it is up), and this computer's RDP client
 /// opened on it once it is. Waits for the tunnel: call it from a thread of its own.
 pub fn open_rdp(address: &str, port: Option<u16>) -> Result<(), String> {
-    let up = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.address == address && r.tunnel.kind == Kind::Local && r.tunnel.dest == RDP_DEST).map(|r| r.tunnel.clone());
-    let t = match up.filter(|t| matches!(state(address, t), State::On | State::Starting)) {
+    // One opened for it before that is still up; those that are not are closed.
+    let were: Vec<Tunnel> = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.address == address && r.tunnel.kind == Kind::Local && r.tunnel.dest == RDP_DEST).map(|r| r.tunnel.clone()).collect();
+    let mut up = None;
+    for t in were {
+        if up.is_none() && matches!(state(address, &t), State::On | State::Starting) {
+            up = Some(t);
+        } else if matches!(state(address, &t), State::Failed(_) | State::Off) {
+            stop(address, &t);
+        }
+    }
+    let t = match up {
         Some(t) => t,
         None => {
             let free = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
