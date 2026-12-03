@@ -51,6 +51,9 @@ pub const HUNG_UP: &str = "\u{0}hungup";
 pub const ANSWER: &str = "\u{0}answer";
 pub const DECLINE: &str = "\u{0}decline";
 pub const HANG_UP: &str = "\u{0}hangup";
+/// What the agent tells the window when the viewer only uses a port of this computer (where it
+/// leads follows), with the screen not sent to them; nothing follows once it is sent again.
+pub const USES: &str = "\u{0}uses ";
 /// What a viewer is told while the person at the screen is asked.
 pub const WAITING: &str = n!("Waiting for the person at that computer to let you in\u{2026}");
 
@@ -157,6 +160,14 @@ impl Window {
     pub fn hung_up(&mut self) {
         if self.alive() {
             let _ = self.say(HUNG_UP);
+        }
+    }
+
+    /// What the viewer who came by this computer's ID does, for the window that says they are
+    /// here: only a port (where it leads), or the screen.
+    pub fn uses(&mut self, port: Option<&str>) {
+        if self.by_id.is_some() && self.alive() {
+            let _ = self.say(&format!("{USES}{}", port.unwrap_or_default()));
         }
     }
 
@@ -290,7 +301,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
             Some((came, _)) => t!("They see this screen and can use it, {}.", crate::lang::tr_msg(came)),
             None => t!("They see this screen and can use it, with this computer's ID and password.").to_string(),
         };
-        if let Some((note, acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
+        if let Some((mut note, mut acts)) = note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
             loop {
                 match acts.try_recv() {
                     Ok(note::Act::End) => {
@@ -302,6 +313,18 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                     _ => {}
                 }
                 match rx.recv_timeout(Duration::from_millis(100)) {
+                    // What they do changed: the notification says it anew.
+                    Ok(m) if m.starts_with(USES) => {
+                        let port = m.strip_prefix(USES).filter(|p| !p.is_empty());
+                        let body = port.map_or_else(|| body.clone(), |p| t!("They use a port of this computer ({}) and are not shown this screen.", p));
+                        early.retain(|e: &String| !e.starts_with(USES));
+                        early.push(m.clone());
+                        note.close();
+                        match note::Note::show(crate::lang::tr(CONNECTED_TITLE), &body) {
+                            Some(again) => (note, acts) = again,
+                            None => break,
+                        }
+                    }
                     Ok(m) if m != "\u{0}" => {
                         early.push(m);
                         break;
@@ -400,6 +423,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
                 ime: Default::default(),
                 compact,
                 cornered: false,
+        uses: None,
             }))
         }),
     )
@@ -441,6 +465,8 @@ struct ChatApp {
     ime: crate::gui::ImeQuiet,
     /// Only the header and the line to write in, until there is more to show.
     compact: bool,
+    /// They only use a port of this computer (where it leads), and are not sent the screen.
+    uses: Option<String>,
     /// It was put in the bottom right corner, so it grows upwards.
     cornered: bool,
 }
@@ -473,6 +499,7 @@ pub fn host_window_for_test(asking: bool, rights_open: bool, compact: bool) -> i
         ime: Default::default(),
         compact,
         cornered: false,
+        uses: None,
     };
     move |ui| app.draw(ui)
 }
@@ -954,6 +981,8 @@ impl ChatApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             } else if m == HUNG_UP {
                 self.call = None;
+            } else if let Some(port) = m.strip_prefix(USES) {
+                self.uses = (!port.is_empty()).then(|| port.to_string());
             } else {
                 self.lines.push((true, m, now()));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1031,6 +1060,10 @@ impl ChatApp {
                     ui.label(RichText::new(crate::lang::tr_msg(&self.name)).strong().size(15.0));
                     let state: String = if self.ended.is_some() {
                         t!("the connection closed; this window closes shortly").into()
+                    } else if self.by_id
+                        && let Some(port) = &self.uses
+                    {
+                        t!("uses a port of this computer ({}) and is not shown this screen", port)
                     } else if self.by_id && self.code.is_some() {
                         t!("sees this screen and can use it: you let them in, without the password").into()
                     } else if self.by_id

@@ -143,6 +143,8 @@ fn run(target: crate::transport::Target, (host, port): (String, u16), stop: Arc<
             }
         };
         wait = Duration::from_secs(2);
+        // Only the port is used: the screen is not sent here (and the person there is told so).
+        let _ = sess.send(ToAgent::Pause(true));
         set(&status, Status::On);
         let alive = Arc::new(AtomicBool::new(true));
         {

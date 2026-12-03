@@ -832,6 +832,9 @@ fn serve_with(
     let mut spool: Option<(crate::print::Spool, Instant)> = None;
     // Connections for the viewer's forwarded ports.
     let mut ports = crate::porttunnel::Ports::waking(poke.clone());
+    // Where the first of them leads, whether a picture was asked for since the pictures were
+    // paused, and what the person at the screen was told of it (`chat::Window::uses`).
+    let (mut port_dest, mut watched, mut told_uses): (Option<String>, bool, Option<String>) = (None, true, None);
     let mut call: Option<Call> = None;
     let mut typed = Typed::default();
     // A program started for the viewer, until its window is found and shown alone: one this
@@ -1010,6 +1013,7 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortOpen { id, host, port } => {
+                    port_dest.get_or_insert_with(|| format!("{host}:{port}"));
                     if let Some(m) = ports.open(id, host, port) {
                         send(enc, &m).map_err(io_err)?;
                     }
@@ -1045,17 +1049,20 @@ fn serve_with(
                     send(enc, &ToClient::HostState { can, on: host.on() }).map_err(io_err)?;
                 }
                 ToAgent::Refresh => {
+                    watched = true;
                     screen.prev = None;
                     screen.one_shot = true;
                     screen.vid.restart();
                 }
                 ToAgent::Pause(on) => {
+                    watched = !on;
                     screen.paused = on;
                     if !on {
                         screen.prev = None;
                     }
                 }
                 ToAgent::Snapshot => {
+                    watched = true;
                     // Some backends only deliver a picture when the screen changes; wait a little for one.
                     for _ in 0..40 {
                         if let Some(img) = cap.grab()? {
@@ -1586,6 +1593,13 @@ fn serve_with(
                 send(enc, &ToClient::ClipFiles(paths.iter().map(|p| crate::files::clip_file(p)).collect())).map_err(io_err)?;
             }
             _ => {}
+        }
+        // The person at the screen is told when a viewer by ID only uses a port and is sent no
+        // picture, and when that ends.
+        let uses = port_dest.clone().filter(|_| screen.paused && !watched);
+        if uses != told_uses {
+            chat.uses(uses.as_deref());
+            told_uses = uses;
         }
         if let Some(text) = cap.notice() {
             send(enc, &ToClient::Notice(text)).map_err(io_err)?;
