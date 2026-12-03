@@ -35,21 +35,8 @@ const WITHIN: Duration = Duration::from_secs(1);
 /// keeps some memory each time (about 5 KB), and each connection that ends is a moment IBus can
 /// trip over (below).
 const HOLD: Duration = Duration::from_secs(30);
-/// When the text in hand must be answered for (the agent waits three times `WITHIN`).
-static UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// How long IBus may take over the next answer: `WITHIN`, less where the text's time runs out.
-fn left() -> Duration {
-    let until = *UNTIL.lock().unwrap_or_else(|e| e.into_inner());
-    until.map_or(WITHIN, |u| u.saturating_duration_since(Instant::now()).min(WITHIN))
-}
-
 /// Whether IBus let the time for an answer pass (the text in hand).
 static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn answer_by(until: Option<Instant>) {
-    *UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = until;
-}
 
 /// How long IBus says nothing more before a connection ends.
 const QUIET: Duration = Duration::from_millis(100);
@@ -105,8 +92,12 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
                 h.stuck = h.stuck_again(now);
                 return Given::Not;
             }
-            // Taken as typed (typing it another way could type it twice), not as known to arrive.
-            Some(Given::Unsure) => return Given::Typed,
+            // Taken as typed (another way could type it twice), and IBus left alone a moment.
+            Some(Given::Unsure) => {
+                h.stuck = h.stuck_again(now.clone());
+                h.typed_at = now;
+                return Given::Typed;
+            }
             Some(given) => {
                 h.stuck = None;
                 if given == Given::Typed {
@@ -198,7 +189,6 @@ pub fn run() -> Result<(), String> {
     }
     let mut at: Option<Address> = None;
     let mut panel: Option<Line> = None;
-    let mut freed: Option<(Instant, Duration)> = None;
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     while ready(0, HOLD) {
         let mut size = [0; 4];
@@ -210,9 +200,6 @@ pub fn run() -> Result<(), String> {
         let text = String::from_utf8_lossy(&text);
         let mut done = None;
         let began = Instant::now();
-        // What giving the name back just took was this text's time too, if it waited meanwhile.
-        let waited = freed.take().filter(|(at, _): &(Instant, Duration)| began.duration_since(*at) < QUIET).map_or(Duration::ZERO, |(_, took)| took);
-        answer_by(Some(began + (WITHIN * 2).saturating_sub(waited)));
         SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
         let (mut sent, mut gone) = (Sent::No, None);
         for _ in 0..2 {
@@ -246,12 +233,9 @@ pub fn run() -> Result<(), String> {
             None => 0,
         };
         let told = output.write_all(&[answer]).and_then(|_| output.flush());
-        // The name goes back after the answer, in IBus's own time.
-        answer_by(None);
+        // The name goes back after the answer: a slow IBus takes its time over it.
         if let Some(p) = gone {
-            let since = Instant::now();
             p.give_back();
-            freed = Some((Instant::now(), since.elapsed()));
         }
         if told.is_err() {
             break;
@@ -277,9 +261,9 @@ struct Line(UnixStream, String);
 
 impl Line {
     fn open(address: &Address) -> Option<Line> {
-        let (wait, since) = (left(), Instant::now());
+        let since = Instant::now();
         let line = Self::greet(address);
-        if line.is_none() && since.elapsed() >= wait {
+        if line.is_none() && since.elapsed() >= WITHIN {
             SLOW.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         line
@@ -293,7 +277,7 @@ impl Line {
             _ => return None,
         }
         .ok()?;
-        stream.set_read_timeout(Some(left())).ok()?;
+        stream.set_read_timeout(Some(WITHIN)).ok()?;
         stream.set_write_timeout(Some(WITHIN)).ok()?;
         let uid = unsafe { libc::getuid() }.to_string();
         stream.write_all(format!("\0AUTH EXTERNAL {}\r\n", crate::sys::hex(uid.as_bytes())).as_bytes()).ok()?;
@@ -317,7 +301,7 @@ impl Line {
     fn panel(address: &Address) -> Option<Line> {
         let mut line = Line::open(address)?;
         line.name::<String>("GetNameOwner", &(EMOJI,))?;
-        let until = Instant::now() + left();
+        let until = Instant::now() + WITHIN;
         // In its place (2) or not at all (4); 1 says it was. Another agent's may hold it a moment.
         while line.name::<u32>("RequestName", &(EMOJI, 2u32 | 4))? != 1 {
             if Instant::now() > until {
@@ -357,7 +341,7 @@ impl Line {
         if self.0.set_read_timeout(Some(QUIET)).is_err() {
             return;
         }
-        let until = Instant::now() + left().max(QUIET);
+        let until = Instant::now() + WITHIN;
         while Instant::now() < until
             && let Some(got) = self.next()
         {
@@ -378,10 +362,8 @@ impl Line {
     /// A method called, and its answer; what IBus asks of the panel meanwhile is answered.
     fn call<R: for<'d> DynamicDeserialize<'d>>(&mut self, to: &str, path: &str, interface: &str, method: &str, body: &(impl Serialize + DynamicType)) -> Option<R> {
         let m = Message::method_call(path, method).destination(to).interface(interface).build(body).ok()?;
-        let until = Instant::now() + left();
-        if until > Instant::now() {
-            self.send(&m)?;
-        }
+        self.send(&m)?;
+        let until = Instant::now() + WITHIN;
         loop {
             // Each wait within what is left: IBus may say other things meanwhile.
             let wait = until.saturating_duration_since(Instant::now());
