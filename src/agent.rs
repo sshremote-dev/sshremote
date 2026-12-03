@@ -1342,17 +1342,16 @@ fn serve_with(
                             ToClient::UiDone { ok: true, text: "clicked".into() }
                         }
                         Ok(crate::ui::Outcome::Type { text, replace }) => {
+                            // The program tells its input method of the control that took the focus.
+                            #[cfg(target_os = "linux")]
+                            std::thread::sleep(Duration::from_millis(60));
                             if replace {
                                 let m = cap.shortcut_key();
                                 for (k, down) in [(m, true), ('a' as u32, true), ('a' as u32, false), (m, false)] {
                                     queued.push(ToAgent::KeyState { keysym: k, down });
                                 }
                             }
-                            // As written, whatever input method is on there: once the program has
-                            // told it of the control that just took the focus.
-                            if !replace {
-                                std::thread::sleep(Duration::from_millis(60));
-                            }
+                            // As written, whatever input method is on there.
                             queued.push(ToAgent::Text(text));
                             ToClient::UiDone { ok: true, text: "typed".into() }
                         }
@@ -2125,8 +2124,14 @@ enum Piece {
     Key(u32, u8),
 }
 
+/// Whether typed text's `c` reaches the computer: not a control character no key stands for.
+pub fn typeable(c: char) -> bool {
+    !c.is_control() || matches!(c, '\n' | '\r' | '\t' | '\u{1b}' | '\u{8}' | '\u{7f}')
+}
+
 /// Text in turns: lines (and what is between tabs) as text; line breaks, tabs and the other
-/// characters that stand for keys (Escape, Backspace, Ctrl with a letter) as those keys.
+/// characters that stand for keys (Escape, Backspace) as those keys; other control characters
+/// are left out (`typeable` says which).
 fn pieces(text: &str) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut run = String::new();
@@ -2139,10 +2144,8 @@ fn pieces(text: &str) -> Vec<Piece> {
             '\u{1b}' => (xk::ESCAPE, 0),
             // Both are what terminals take for Backspace.
             '\u{8}' | '\u{7f}' => (xk::BACKSPACE, 0),
-            // The others a keyboard makes with Ctrl: ^C is Ctrl+C.
-            '\u{1}'..='\u{1a}' => ('a' as u32 + c as u32 - 1, crate::proto::MOD_CTRL),
-            // No key, and no text either.
-            c if c.is_control() => continue,
+            // No key, and no text either (a form feed in a document is not Ctrl+L).
+            c if !typeable(c) => continue,
             c => {
                 run.push(c);
                 continue;
@@ -2295,7 +2298,8 @@ mod tests {
         let k = |keysym| Piece::Key(keysym, 0);
         assert_eq!(pieces("a\r\nb\n\tc\r"), vec![t("a"), k(xk::RETURN), t("b"), k(xk::RETURN), k(xk::TAB), t("c"), k(xk::RETURN)]);
         assert_eq!(pieces("i\u{1b}:w\u{0}q\u{8}\u{7f}"), vec![t("i"), k(xk::ESCAPE), t(":wq"), k(xk::BACKSPACE), k(xk::BACKSPACE)]);
-        assert_eq!(pieces("x\u{3}"), vec![t("x"), Piece::Key('c' as u32, crate::proto::MOD_CTRL)]);
+        assert_eq!(pieces("x\u{3}\u{c}y"), vec![t("xy")]);
+        assert!(typeable('\n') && typeable('\u{7f}') && typeable('\u{d55c}') && !typeable('\u{3}') && !typeable('\u{85}'));
         assert_eq!(pieces(""), vec![]);
     }
 

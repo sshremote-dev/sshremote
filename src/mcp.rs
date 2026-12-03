@@ -484,7 +484,7 @@ impl Server {
                 self.settle()?;
                 if self.can & crate::proto::CAN_TEXT != 0 {
                     self.send(ToAgent::Text(text.into()))?;
-                    return Ok(text_result(format!("typed {} characters", text.chars().count())));
+                    return Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())));
                 }
                 for c in text.chars() {
                     let sym = match c {
@@ -495,7 +495,7 @@ impl Server {
                     };
                     self.send(ToAgent::Key { keysym: sym, mods: 0 })?;
                 }
-                Ok(text_result(format!("typed {} characters", text.chars().count())))
+                Ok(text_result(format!("typed {} characters", text.chars().filter(|c| crate::agent::typeable(*c)).count())))
             }
             "key" => {
                 let combo = args.get("keys").and_then(Value::as_str).ok_or("missing keys")?;
