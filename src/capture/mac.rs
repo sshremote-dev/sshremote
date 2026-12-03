@@ -1159,8 +1159,16 @@ impl Hands {
         if before_sign_in() {
             return Ok(());
         }
-        let units: Vec<u16> = text.encode_utf16().collect();
-        for chunk in units.chunks(16) {
+        // Sixteen units an event at most, no character cut in two.
+        let mut chunks: Vec<Vec<u16>> = Vec::new();
+        for c in text.chars() {
+            let units = c.encode_utf16(&mut [0; 2]).to_vec();
+            match chunks.last_mut() {
+                Some(last) if last.len() + units.len() <= 16 => last.extend(units),
+                _ => chunks.push(units),
+            }
+        }
+        for chunk in &chunks {
             for down in [true, false] {
                 let src = self.source();
                 let e = CGEvent::new_keyboard_event(src.as_deref(), 0, down);
