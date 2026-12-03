@@ -711,9 +711,8 @@ impl Capture for X11 {
                     _ => return Ok(()),
                 };
                 // A click goes where text typed just before has arrived.
-                if let (true, Some((true, at))) = (pressed, self.last_typed) {
-                    let _ = self.conn.sync();
-                    std::thread::sleep(std::time::Duration::from_millis(25).saturating_sub(at.elapsed()));
+                if pressed {
+                    self.settle(false);
                 }
                 self.fake(if pressed { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, b)?;
             }

@@ -70,21 +70,25 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
     // Once more if the one there just went, as it had been idle long enough.
     for _ in 0..2 {
         let since = Instant::now();
-        match h.ask(text) {
+        let answer = h.ask(text);
+        // The IBus that answered: it may have started over meanwhile.
+        let now = address().map(|a| a.to_string());
+        match answer {
             // Said once for each IBus (a new one listens at another address).
-            Some(Given::NoField) if key_can_follow && h.typed_at.as_ref() != Some(&at) => {
-                h.typed_at = Some(at);
+            Some(Given::NoField) if key_can_follow && h.typed_at != now => {
+                h.typed_at = now;
                 return Given::NotYet;
             }
             Some(given) => {
                 if given == Given::Typed {
-                    h.typed_at = Some(at);
+                    h.typed_at = now;
                 }
                 return given;
             }
-            // An IBus that does not answer is not asked again (one that started over meanwhile is).
-            None if since.elapsed() > WITHIN && address().map(|a| a.to_string()).as_ref() == Some(&at) => {
-                h.stuck = true;
+            // An IBus that does not answer is not asked again, unless it is another by now; nor
+            // is this text given once more (it may have gone in).
+            None if since.elapsed() > WITHIN => {
+                h.stuck = now.as_ref() == Some(&at);
                 return Given::Not;
             }
             None => {}
@@ -391,15 +395,15 @@ fn still_runs(file: &str) -> bool {
             match (said("cmdline"), said("comm"), program) {
                 // Nothing to tell it by: one that runs is taken.
                 (Err(_), Err(_), Err(_)) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
-                // The program, or what a wrapper starts as its first argument.
-                (line, name, program) => line.iter().flat_map(|l| l.split('\0').take(2)).chain(name.iter().map(String::as_str)).chain(program.iter().map(String::as_str)).any(is_ibus),
+                // The program itself, or the one a loader or wrapper names among its arguments.
+                (line, name, program) => line.iter().flat_map(|l| l.split('\0')).chain(name.iter().map(String::as_str)).chain(program.iter().map(String::as_str)).any(is_ibus),
             }
         })
 }
 
-/// Whether a program of this name or path is IBus (some systems start it under a wrapper's name).
+/// Whether a program of this name or path is IBus (some systems start it as ".ibus-daemon-wrapped").
 fn is_ibus(program: &str) -> bool {
-    program.trim().rsplit('/').next().is_some_and(|name| name.contains("ibus-daemon"))
+    program.trim().rsplit('/').next().is_some_and(|name| name == "ibus-daemon" || name.starts_with(".ibus-daemon"))
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -423,7 +427,8 @@ mod tests {
     fn an_address_file_of_an_ibus_gone_is_passed_over() {
         let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
         assert!(!still_runs(&file(std::process::id())), "its number is another program's now");
-        assert!(is_ibus("/usr/bin/ibus-daemon") && is_ibus("/nix/x/bin/.ibus-daemon-wrapped") && is_ibus(".ibus-daemon-wr\n") && !is_ibus("/usr/libexec/ibus-x11") && !is_ibus("/home/x/ibus-daemon-fix/tail"));
+        assert!(is_ibus("/usr/bin/ibus-daemon") && is_ibus("/nix/x/bin/.ibus-daemon-wrapped") && is_ibus(".ibus-daemon-wr\n"));
+        assert!(!is_ibus("/usr/libexec/ibus-x11") && !is_ibus("ibus-daemon.log") && !is_ibus("/home/x/ibus-daemon-fix/tail"));
         assert!(!still_runs(&file(u32::MAX - 1)));
         assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
     }

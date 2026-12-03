@@ -585,9 +585,8 @@ impl Gnome {
 
     /// Before a click: text typed just before has arrived where it was meant to go.
     fn after_text(&mut self, ev: &Input) {
-        if let (Input::Button { pressed: true, .. }, Some((true, at))) = (ev, self.last_typed) {
-            std::thread::sleep(std::time::Duration::from_millis(25).saturating_sub(at.elapsed()));
-            self.shell_answer_time();
+        if matches!(ev, Input::Button { pressed: true, .. }) && matches!(self.last_typed, Some((true, _))) {
+            self.settle(false);
         }
     }
 
