@@ -1351,10 +1351,6 @@ fn serve_with(
                                     queued.push(ToAgent::KeyState { keysym: k, down });
                                 }
                             }
-                            // Nothing in place of what is selected: it is taken away.
-                            if replace && text.is_empty() {
-                                queued.push(ToAgent::Key { keysym: xk::BACKSPACE, mods: 0 });
-                            }
                             // As written, whatever input method is on there.
                             queued.push(ToAgent::Text(text));
                             ToClient::UiDone { ok: true, text: "typed".into() }
