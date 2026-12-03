@@ -127,14 +127,14 @@ pub(crate) fn list() -> Vec<Project> {
 }
 
 fn read() -> Result<Vec<Project>, String> {
-    Ok(read_from(&Value::Array(raw()?).to_string()))
+    let Some(f) = file() else { return Ok(Vec::new()) };
+    Ok(read_from(&Value::Array(raw(&f)?).to_string()))
 }
 
 /// The file's entries as written, so what this build cannot read is kept as it is; an error when
 /// the file is there but is not a list, so it is not written over.
-fn raw() -> Result<Vec<Value>, String> {
-    let Some(f) = file() else { return Ok(Vec::new()) };
-    match std::fs::read_to_string(&f) {
+fn raw(f: &std::path::Path) -> Result<Vec<Value>, String> {
+    match std::fs::read_to_string(f) {
         Ok(t) => match serde_json::from_str::<Value>(&t) {
             Ok(Value::Array(a)) => Ok(a),
             _ => Err(t!("{} could not be read: correct it or move it away first", f.display())),
@@ -148,17 +148,20 @@ pub(crate) fn get(name: &str) -> Option<Project> {
     list().into_iter().find(|p| p.name == name)
 }
 
-fn write(v: &[Value]) -> Result<(), String> {
-    let f = file().ok_or(t!("no settings folder"))?;
+fn write(f: &std::path::Path, v: &[Value]) -> Result<(), String> {
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    crate::sys::write_whole(&f, text.as_bytes(), false, false).map_err(|e| e.to_string())
+    crate::sys::write_whole(f, text.as_bytes(), false, false).map_err(|e| e.to_string())
 }
 
 /// Keeps `tabs` under `name`, in place of one of that name.
 pub(crate) fn save(name: &str, tabs: Vec<Tree>) -> Result<(), String> {
+    save_in(&file().ok_or(t!("no settings folder"))?, name, tabs)
+}
+
+fn save_in(f: &std::path::Path, name: &str, tabs: Vec<Tree>) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err(t!("A project needs a name").into());
@@ -166,16 +169,20 @@ pub(crate) fn save(name: &str, tabs: Vec<Tree>) -> Result<(), String> {
     if tabs.is_empty() {
         return Err(t!("There are no tabs to keep").into());
     }
-    let mut all = raw()?;
+    let mut all = raw(f)?;
     all.retain(|p| p.get("name").and_then(Value::as_str).map(str::trim) != Some(name));
     all.push(json!({ "name": name, "saved": crate::sys::now_secs(), "tabs": tabs.iter().map(Tree::to_json).collect::<Vec<_>>() }));
-    write(&all)
+    write(f, &all)
 }
 
 pub(crate) fn remove(name: &str) -> Result<(), String> {
-    let mut all = raw()?;
+    remove_in(&file().ok_or(t!("no settings folder"))?, name)
+}
+
+fn remove_in(f: &std::path::Path, name: &str) -> Result<(), String> {
+    let mut all = raw(f)?;
     all.retain(|p| p.get("name").and_then(Value::as_str).map(str::trim) != Some(name));
-    write(&all)
+    write(f, &all)
 }
 
 /// Whether the last session's tabs open with the app (Settings, Connections).
@@ -191,20 +198,23 @@ mod tests {
     /// and a file that is not a list is never written over.
     #[test]
     fn keeping_a_project_leaves_the_rest_of_the_file_alone() {
-        let f = file().unwrap();
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        // Its own file: other tests move the settings folder while this one runs.
+        let dir = std::env::temp_dir().join(format!("sshremote-project-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("projects.json");
+        let mine = || vec![Tree::Leaf(Item::Here { mode: PaneMode::Screen })];
         let odd = json!({ "name": "Later", "tabs": [{ "terminal-of-a-later-build": 1 }] });
         std::fs::write(&f, Value::Array(vec![odd.clone()]).to_string()).unwrap();
-        save("Mine", vec![Tree::Leaf(Item::Here { mode: PaneMode::Screen })]).unwrap();
-        let all = raw().unwrap();
+        save_in(&f, "Mine", mine()).unwrap();
+        let all = raw(&f).unwrap();
         assert_eq!(all[0], odd);
-        assert_eq!(list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
-        remove("Mine").unwrap();
-        assert_eq!(raw().unwrap(), vec![odd]);
+        assert_eq!(read_from(&Value::Array(all).to_string()).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+        remove_in(&f, "Mine").unwrap();
+        assert_eq!(raw(&f).unwrap(), vec![odd]);
         std::fs::write(&f, "{ not a list").unwrap();
-        assert!(save("Mine", vec![Tree::Leaf(Item::Here { mode: PaneMode::Screen })]).is_err());
+        assert!(save_in(&f, "Mine", mine()).is_err());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "{ not a list");
-        std::fs::remove_file(&f).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
