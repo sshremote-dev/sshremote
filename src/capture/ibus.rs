@@ -35,6 +35,22 @@ const WITHIN: Duration = Duration::from_secs(1);
 /// keeps some memory each time (about 5 KB), and each connection that ends is a moment IBus can
 /// trip over (below).
 const HOLD: Duration = Duration::from_secs(30);
+/// When the text in hand must be answered for (the agent waits three times `WITHIN`).
+static UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long IBus may take over the next answer: `WITHIN`, less where the text's time runs out.
+fn left() -> Duration {
+    let until = *UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    until.map_or(WITHIN, |u| u.saturating_duration_since(Instant::now()).min(WITHIN))
+}
+
+/// Whether IBus let the time for an answer pass (the text in hand).
+static SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn answer_by(until: Option<Instant>) {
+    *UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = until;
+}
+
 /// How long IBus says nothing more before a connection ends.
 const QUIET: Duration = Duration::from_millis(100);
 
@@ -53,6 +69,8 @@ pub enum Given {
     NotYet,
     /// Not taken so (no IBus here, or it does not answer).
     Not,
+    /// IBus did not answer in time (only between this and the process that asks it).
+    Stuck,
 }
 
 /// `text` typed into the text field that has the focus. `key_can_follow`: whether the one asking
@@ -64,7 +82,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
     };
     static HOLDER: Mutex<Holder> = Mutex::new(Holder { child: None, stuck: None, typed_at: None });
     let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if h.stuck.as_ref() == Some(&at) {
+    // One that did not answer is left alone for a moment (each text would wait for it).
+    if h.stuck.as_ref().is_some_and(|(stuck, since)| *stuck == at && since.elapsed() < WITHIN * 5) {
         return Given::Not;
     }
     // Once more if the one there just went, as it had been idle long enough.
@@ -79,15 +98,19 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
                 h.typed_at = address().map(|a| a.to_string());
                 return Given::NotYet;
             }
+            Some(Given::Stuck) => {
+                h.stuck = now.map(|at| (at, Instant::now()));
+                return Given::Not;
+            }
             Some(given) => {
                 if given == Given::Typed {
                     h.typed_at = now;
                 }
                 return given;
             }
-            // An IBus that does not answer is not asked again, until another takes its place.
+            // The same for the process that asks it.
             None if since.elapsed() > WITHIN => {
-                h.stuck = now;
+                h.stuck = now.map(|at| (at, Instant::now()));
                 return Given::Not;
             }
             None => {}
@@ -99,7 +122,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
 /// The process holding the name, as the agent knows it.
 struct Holder {
     child: Option<Child>,
-    stuck: Option<String>,
+    /// The IBus that did not answer, and when.
+    stuck: Option<(String, Instant)>,
     /// The address of the IBus that typed here, or was given its chance to.
     typed_at: Option<String>,
 }
@@ -132,8 +156,10 @@ impl Holder {
         let mut answer = [0];
         stdout.read_exact(&mut answer).ok()?;
         Some(match answer[0] {
-            1 => Given::Typed,
+            // Given and not said to have arrived: taken as typed, not typed again another way.
+            1 | 3 => Given::Typed,
             2 => Given::NoField,
+            4 => Given::Stuck,
             _ => Given::Not,
         })
     }
@@ -147,7 +173,8 @@ fn ready(fd: i32, within: Duration) -> bool {
 }
 
 /// The process that does it: texts in (each its length, four bytes, then the text), an answer out
-/// for each (1 typed, 2 no text field has the focus, 0 not); it ends once none came for a while,
+/// for each (1 typed, 2 no text field has the focus, 3 given but IBus did not say it arrived, 4
+/// IBus did not answer, 0 not); it ends once none came for a while,
 /// or the agent is gone.
 pub fn run() -> Result<(), String> {
     // SAFETY: what ends the agent, or stops its service, lets this give the name back.
@@ -170,31 +197,43 @@ pub fn run() -> Result<(), String> {
         let text = String::from_utf8_lossy(&text);
         let mut done = None;
         let began = Instant::now();
+        answer_by(Some(began + WITHIN * 5 / 2));
+        SLOW.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (mut sent, mut gone) = (Sent::No, None);
         for _ in 0..2 {
             if panel.is_none() {
                 at = address();
                 panel = at.as_ref().and_then(Line::panel);
             }
-            let mut sent = false;
             done = panel.as_mut().and_then(|p| p.give(&text, &mut sent));
             if done.is_some() {
                 break;
             }
             // One that failed is given up: it may no longer be the panel.
-            if let Some(p) = panel.take() {
-                p.give_back();
-            }
+            gone = panel.take();
             // Once more only for another IBus, in the agent's wait, the one gone not given it.
-            if sent || began.elapsed() > WITHIN || address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
+            if sent != Sent::No || began.elapsed() > WITHIN || address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
                 break;
+            }
+            if let Some(p) = gone.take() {
+                p.give_back();
             }
         }
         let answer = match done {
             Some(true) => 1,
             Some(false) => 2,
+            None if sent == Sent::Unanswered => 3,
+            None if sent == Sent::No && SLOW.load(std::sync::atomic::Ordering::Relaxed) => 4,
             None => 0,
         };
-        if output.write_all(&[answer]).and_then(|_| output.flush()).is_err() {
+        let told = output.write_all(&[answer]).and_then(|_| output.flush());
+        // The name goes back after the answer, in little of the next text's time.
+        answer_by(Some(Instant::now() + WITHIN / 4));
+        if let Some(p) = gone {
+            p.give_back();
+        }
+        answer_by(None);
+        if told.is_err() {
             break;
         }
     }
@@ -204,12 +243,29 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a text went to IBus, and whether IBus then said whose it took it for.
+#[derive(PartialEq, Clone, Copy)]
+enum Sent {
+    No,
+    Unanswered,
+    Answered,
+}
+
 /// A connection to IBus's bus. (Not zbus's own: that says its whole greeting at once, and GLib's
 /// server, which IBus is, loses what comes along with the first line of it.)
 struct Line(UnixStream, String);
 
 impl Line {
     fn open(address: &Address) -> Option<Line> {
+        let (wait, since) = (left(), Instant::now());
+        let line = Self::greet(address);
+        if line.is_none() && since.elapsed() >= wait {
+            SLOW.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        line
+    }
+
+    fn greet(address: &Address) -> Option<Line> {
         let Transport::Unix(unix) = address.transport() else { return None };
         let mut stream = match unix.path() {
             UnixSocket::File(path) => UnixStream::connect(path),
@@ -217,7 +273,7 @@ impl Line {
             _ => return None,
         }
         .ok()?;
-        stream.set_read_timeout(Some(WITHIN)).ok()?;
+        stream.set_read_timeout(Some(left())).ok()?;
         stream.set_write_timeout(Some(WITHIN)).ok()?;
         let uid = unsafe { libc::getuid() }.to_string();
         stream.write_all(format!("\0AUTH EXTERNAL {}\r\n", crate::sys::hex(uid.as_bytes())).as_bytes()).ok()?;
@@ -241,7 +297,7 @@ impl Line {
     fn panel(address: &Address) -> Option<Line> {
         let mut line = Line::open(address)?;
         line.name::<String>("GetNameOwner", &(EMOJI,))?;
-        let until = Instant::now() + WITHIN;
+        let until = Instant::now() + left();
         // In its place (2) or not at all (4); 1 says it was. Another agent's may hold it a moment.
         while line.name::<u32>("RequestName", &(EMOJI, 2u32 | 4))? != 1 {
             if Instant::now() > until {
@@ -257,16 +313,17 @@ impl Line {
 
     /// `text` given to the text field that has the focus: whether there is one; None if IBus did not
     /// pass it on as this one's.
-    fn give(&mut self, text: &str, sent: &mut bool) -> Option<bool> {
+    fn give(&mut self, text: &str, sent: &mut Sent) -> Option<bool> {
         let field: OwnedVariant = self.call(BUS, "/org/freedesktop/IBus", "org.freedesktop.DBus.Properties", "Get", &(BUS, "CurrentInputContext"))?;
         if OwnedObjectPath::try_from(field).ok()?.as_str() == NOBODY {
             return Some(false);
         }
         let path = "/org/freedesktop/IBus/Panel/Extension/Emoji";
         self.send(&Message::signal(path, "org.freedesktop.IBus.Panel", "CommitText").build(&(ibus_text(text)?,)).ok()?)?;
-        *sent = true;
+        *sent = Sent::Unanswered;
         // Answered after IBus has passed the text on, and still this one's.
         let owner: String = self.name("GetNameOwner", &(EMOJI,))?;
+        *sent = Sent::Answered;
         (owner == self.1).then_some(true)
     }
 
@@ -280,7 +337,7 @@ impl Line {
         if self.0.set_read_timeout(Some(QUIET)).is_err() {
             return;
         }
-        let until = Instant::now() + WITHIN;
+        let until = Instant::now() + left();
         while Instant::now() < until
             && let Some(got) = self.next()
         {
@@ -301,10 +358,23 @@ impl Line {
     /// A method called, and its answer; what IBus asks of the panel meanwhile is answered.
     fn call<R: for<'d> DynamicDeserialize<'d>>(&mut self, to: &str, path: &str, interface: &str, method: &str, body: &(impl Serialize + DynamicType)) -> Option<R> {
         let m = Message::method_call(path, method).destination(to).interface(interface).build(body).ok()?;
-        self.send(&m)?;
-        let until = Instant::now() + WITHIN;
-        while Instant::now() < until {
-            let got = self.next()?;
+        let until = Instant::now() + left();
+        if until > Instant::now() {
+            self.send(&m)?;
+        }
+        loop {
+            // Each wait within what is left: IBus may say other things meanwhile.
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() || self.0.set_read_timeout(Some(wait)).is_err() {
+                break;
+            }
+            let Some(got) = self.next() else {
+                // Gone, or nothing in time.
+                if Instant::now() < until {
+                    return None;
+                }
+                break;
+            };
             match got.message_type() {
                 Type::MethodCall if !got.primary_header().flags().contains(Flags::NO_REPLY_EXPECTED) => {
                     self.send(&Message::method_return(&got.header()).build(&()).ok()?)?;
@@ -315,6 +385,7 @@ impl Line {
                 _ => {}
             }
         }
+        SLOW.store(true, std::sync::atomic::Ordering::Relaxed);
         None
     }
 
