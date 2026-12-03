@@ -55,8 +55,9 @@ pub enum Given {
     Not,
 }
 
-/// `text` typed into the text field that has the focus.
-pub fn type_text(text: &str) -> Given {
+/// `text` typed into the text field that has the focus. `key_can_follow`: whether the one asking
+/// can give the key `NotYet` asks for now (said once, so not where it would go unanswered).
+pub fn type_text(text: &str, key_can_follow: bool) -> Given {
     // No IBus here (another input method, or none).
     let Some(at) = address().map(|a| a.to_string()) else {
         return Given::Not;
@@ -71,7 +72,7 @@ pub fn type_text(text: &str) -> Given {
         let since = Instant::now();
         match h.ask(text) {
             // Said once for each IBus (a new one listens at another address).
-            Some(Given::NoField) if h.typed_at.as_ref() != Some(&at) => {
+            Some(Given::NoField) if key_can_follow && h.typed_at.as_ref() != Some(&at) => {
                 h.typed_at = Some(at);
                 return Given::NotYet;
             }
@@ -380,8 +381,16 @@ fn still_runs(file: &str) -> bool {
     file.lines()
         .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
         .and_then(|p| p.trim().parse::<u32>().ok())
-        // Its number may be another program's by now.
-        .is_none_or(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "ibus-daemon"))
+        .is_none_or(|pid| match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(name) => is_ibus(&name),
+            Err(_) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        })
+}
+
+/// Whether a process of this name can be IBus (its number may be another program's by now; some
+/// systems start it under a wrapper's name, ".ibus-daemon-wr").
+fn is_ibus(name: &str) -> bool {
+    name.contains("ibus")
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -405,6 +414,7 @@ mod tests {
     fn an_address_file_of_an_ibus_gone_is_passed_over() {
         let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
         assert!(!still_runs(&file(std::process::id())), "its number is another program's now");
+        assert!(is_ibus("ibus-daemon\n") && is_ibus(".ibus-daemon-wr\n") && !is_ibus("bash\n"));
         assert!(!still_runs(&file(u32::MAX - 1)));
         assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
     }

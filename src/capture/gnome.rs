@@ -491,7 +491,10 @@ impl Gnome {
             })
             .map_err(|e| format!("GNOME {method}: {e}")),
         };
-        self.pace.given(key, down);
+        // One that failed to go down is not held.
+        if r.is_ok() || !down {
+            self.pace.given(key, down);
+        }
         r
     }
 
@@ -499,12 +502,13 @@ impl Gnome {
     /// key itself goes by keysym.
     fn chord(&mut self, keysym: u32, mods: u8) -> Result<(), String> {
         let held = super::evdev_mods(mods);
-        for &c in &held {
-            self.press(Key::Code(c), true)?;
+        // What went down is let go whatever fails on the way.
+        let mut r = held.iter().try_for_each(|&c| self.press(Key::Code(c), true));
+        if r.is_ok() {
+            r = self.press(Key::Sym(keysym), true).and_then(|_| self.press(Key::Sym(keysym), false));
         }
-        let r = self.press(Key::Sym(keysym), true).and_then(|_| self.press(Key::Sym(keysym), false));
         for &c in held.iter().rev() {
-            self.press(Key::Code(c), false)?;
+            r = self.press(Key::Code(c), false).and(r);
         }
         r
     }
@@ -1273,14 +1277,14 @@ impl Capture for Gnome {
             return false;
         }
         self.settle(true);
-        let mut given = super::ibus::type_text(text);
+        let mut given = super::ibus::type_text(text, !self.pace.holds());
         // An IBus started again (it can abort, see ibus.rs) has no text field until a key goes
         // through it: Ctrl, which types nothing (with a modifier held it would mean something).
-        if given == super::ibus::Given::NotYet && !self.pace.holds() && self.press(Key::Code(29), true).and_then(|_| self.press(Key::Code(29), false)).is_ok() {
+        if given == super::ibus::Given::NotYet && self.press(Key::Code(29), true).and_then(|_| self.press(Key::Code(29), false)).is_ok() {
             self.last_typed = Some((false, std::time::Instant::now()));
             for _ in 0..4 {
                 self.settle(true);
-                given = super::ibus::type_text(text);
+                given = super::ibus::type_text(text, false);
                 if given != super::ibus::Given::NoField {
                     break;
                 }

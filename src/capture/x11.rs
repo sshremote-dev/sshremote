@@ -765,14 +765,16 @@ impl Capture for X11 {
 
     fn commit_text(&mut self, text: &str) -> bool {
         self.settle(true);
-        let mut given = super::ibus::type_text(text);
+        // With Shift, Ctrl, Alt or Super held the key below would mean something.
+        let held = self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok()).is_none_or(|p| u16::from(p.mask) & 0x4d != 0);
+        let mut given = super::ibus::type_text(text, !held);
         // An IBus started again may know of no text field until a key goes through it: Ctrl,
         // which types nothing.
         if given == super::ibus::Given::NotYet && self.key(0xffe3, true).and_then(|_| self.key(0xffe3, false)).is_ok() {
             for _ in 0..4 {
                 let _ = self.conn.sync();
                 std::thread::sleep(std::time::Duration::from_millis(25));
-                given = super::ibus::type_text(text);
+                given = super::ibus::type_text(text, false);
                 if given != super::ibus::Given::NoField {
                     break;
                 }
