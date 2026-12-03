@@ -1,6 +1,7 @@
-Small fixes to typing as written, after 0.33.18.
+Typing through IBus when ibus-daemon is slow or hangs (GNOME, X11 desktops with IBus).
 
-- **Escape, Backspace and line breaks in text an AI types** are pressed as keys also on a computer that still runs 0.33.16, and the answer counts what was typed.
-- **Right after ibus-daemon starts over slowly (GNOME, X11 with IBus):** typing through it is taken up again once another ibus-daemon runs, and a daemon started under a wrapper's name is known for IBus.
+- **A hung ibus-daemon** made every text (Korean, accented letters, emoji, what an AI types) wait two to three seconds; now the first waits about a second and the next ones go another way at once, until it answers again.
+- **A slow ibus-daemon** that took a text but was late to say so could get it a second time by another way; it is now taken as typed.
+- The process that types through IBus keeps to the time the program waits for it, so it is no longer ended in the middle of talking to IBus.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
