@@ -293,10 +293,11 @@ fn rdp_client(port: u16) -> Result<(), String> {
     };
     #[cfg(windows)]
     return spawn("mstsc", &[format!("/v:{at}")]).map_err(|e| format!("mstsc: {e}"));
-    // Microsoft's Windows App (Remote Desktop) takes rdp:// links.
+    // Microsoft's Windows App (Remote Desktop) takes rdp:// links. The address's colons are
+    // written out: with them as they are, macOS takes the link for no URL and opens nothing.
     #[cfg(target_os = "macos")]
     return std::process::Command::new("open")
-        .arg(format!("rdp://full%20address=s:{at}"))
+        .arg(format!("rdp://full%20address=s%3A{}", at.replace(':', "%3A")))
         .status()
         .map_err(|e| e.to_string())
         .and_then(|s| if s.success() { Ok(()) } else { Err(n!("no RDP client found here: install Windows App from the App Store").into()) });
