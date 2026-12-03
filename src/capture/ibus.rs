@@ -75,8 +75,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
         let now = address().map(|a| a.to_string()).filter(|now| *now == at);
         match answer {
             // Said once for each IBus (a new one listens at another address).
-            Some(Given::NoField) if key_can_follow && h.typed_at != now => {
-                h.typed_at = now;
+            Some(Given::NoField) if key_can_follow && (now.is_none() || h.typed_at != now) => {
+                h.typed_at = address().map(|a| a.to_string());
                 return Given::NotYet;
             }
             Some(given) => {
@@ -406,7 +406,10 @@ fn still_runs(file: &str) -> bool {
 /// Whether a program of this name or path is IBus: `own`, the process's own name, may go on
 /// ("ibus-daemon.real"); among arguments only the name itself or a wrapper's (".ibus-daemon-wrapped").
 fn is_ibus(program: &str, own: bool) -> bool {
-    program.trim().rsplit('/').next().is_some_and(|name| name == "ibus-daemon" || name.starts_with(".ibus-daemon") || (own && name.starts_with("ibus-daemon")))
+    use std::os::unix::fs::PermissionsExt;
+    // An argument that only begins so must be a program, not a file about IBus.
+    let runs = || own || (program.starts_with('/') && std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0));
+    program.trim().rsplit('/').next().is_some_and(|name| name == "ibus-daemon" || name.starts_with(".ibus-daemon") || (name.starts_with("ibus-daemon") && runs()))
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
