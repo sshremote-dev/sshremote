@@ -22,13 +22,14 @@ pub struct Pace {
     /// When a key, and when a modifier, was last given.
     key: Option<Instant>,
     modifier: Option<Instant>,
-    /// The modifiers down now.
-    held: Vec<Key>,
+    /// The modifiers down now (as keysyms), and since when.
+    held: Vec<(u32, Instant)>,
 }
 
 impl Pace {
     /// IBus answers within 3 to 6 ms, also with every processor busy.
     const THROUGH: Duration = Duration::from_millis(20);
+    const HELD: Duration = Duration::from_secs(30);
 
     /// For GNOME Shell `version` ("42.9").
     pub fn new(version: &str) -> Pace {
@@ -54,9 +55,10 @@ impl Pace {
     pub fn given(&mut self, key: Key, down: bool) {
         if is_modifier(key) {
             self.modifier = Some(Instant::now());
-            self.held.retain(|k| *k != key);
+            let sym = modifier_sym(key);
+            self.held.retain(|(k, _)| *k != sym);
             if down {
-                self.held.push(key);
+                self.held.push((sym, Instant::now()));
             }
         } else if down {
             self.key = Some(Instant::now());
@@ -65,7 +67,8 @@ impl Pace {
 
     /// Whether a modifier is held down.
     pub fn holds(&self) -> bool {
-        !self.held.is_empty()
+        // One whose letting go never came is not held for ever.
+        self.held.iter().any(|(_, since)| since.elapsed() < Self::HELD)
     }
 
     /// Before a click or a scroll: what is held for it must have arrived.
@@ -77,6 +80,23 @@ impl Pace {
 fn wait(since: Option<Instant>) {
     if let Some(left) = since.and_then(|t| Pace::THROUGH.checked_sub(t.elapsed())) {
         std::thread::sleep(left);
+    }
+}
+
+/// A modifier by its keysym, however it was given.
+fn modifier_sym(key: Key) -> u32 {
+    match key {
+        Key::Sym(k) => k,
+        Key::Code(c) => match c {
+            29 => 0xffe3,
+            97 => 0xffe4,
+            42 => xk::SHIFT_L,
+            54 => 0xffe2,
+            56 => 0xffe9,
+            100 => 0xffea,
+            125 => 0xffeb,
+            _ => 0xffec,
+        },
     }
 }
 

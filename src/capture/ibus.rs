@@ -171,7 +171,8 @@ pub fn run() -> Result<(), String> {
                 at = address();
                 panel = at.as_ref().and_then(Line::panel);
             }
-            done = panel.as_mut().and_then(|p| p.give(&text));
+            let mut sent = false;
+            done = panel.as_mut().and_then(|p| p.give(&text, &mut sent));
             if done.is_some() {
                 break;
             }
@@ -179,8 +180,8 @@ pub fn run() -> Result<(), String> {
             if let Some(p) = panel.take() {
                 p.give_back();
             }
-            // Once more only where another IBus listens by now: the one gone typed nothing.
-            if address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
+            // Once more only where another IBus listens by now, and the one gone was not given it.
+            if sent || address().map(|a| a.to_string()) == at.as_ref().map(|a| a.to_string()) {
                 break;
             }
         }
@@ -252,13 +253,14 @@ impl Line {
 
     /// `text` given to the text field that has the focus: whether there is one; None if IBus did not
     /// pass it on as this one's.
-    fn give(&mut self, text: &str) -> Option<bool> {
+    fn give(&mut self, text: &str, sent: &mut bool) -> Option<bool> {
         let field: OwnedVariant = self.call(BUS, "/org/freedesktop/IBus", "org.freedesktop.DBus.Properties", "Get", &(BUS, "CurrentInputContext"))?;
         if OwnedObjectPath::try_from(field).ok()?.as_str() == NOBODY {
             return Some(false);
         }
         let path = "/org/freedesktop/IBus/Panel/Extension/Emoji";
         self.send(&Message::signal(path, "org.freedesktop.IBus.Panel", "CommitText").build(&(ibus_text(text)?,)).ok()?)?;
+        *sent = true;
         // Answered after IBus has passed the text on, and still this one's.
         let owner: String = self.name("GetNameOwner", &(EMOJI,))?;
         (owner == self.1).then_some(true)
@@ -381,16 +383,16 @@ fn still_runs(file: &str) -> bool {
     file.lines()
         .find_map(|l| l.strip_prefix("IBUS_DAEMON_PID="))
         .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_none_or(|pid| match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(name) => is_ibus(&name),
+        .is_none_or(|pid| match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(line) => is_ibus(&String::from_utf8_lossy(&line)),
             Err(_) => std::path::Path::new(&format!("/proc/{pid}")).exists(),
         })
 }
 
-/// Whether a process of this name can be IBus (its number may be another program's by now; some
-/// systems start it under a wrapper's name, ".ibus-daemon-wr").
-fn is_ibus(name: &str) -> bool {
-    name.contains("ibus")
+/// Whether a process started by this command line is IBus (the number may be another program's by
+/// now); some systems start it through a wrapper or under another name, with its own after.
+fn is_ibus(line: &str) -> bool {
+    line.contains("ibus-daemon")
 }
 
 /// An X display ("host:number.screen") as IBus names its address file after it: "host-number",
@@ -414,7 +416,7 @@ mod tests {
     fn an_address_file_of_an_ibus_gone_is_passed_over() {
         let file = |pid: u32| format!("IBUS_ADDRESS=unix:path=/tmp/x\nIBUS_DAEMON_PID={pid}\n");
         assert!(!still_runs(&file(std::process::id())), "its number is another program's now");
-        assert!(is_ibus("ibus-daemon\n") && is_ibus(".ibus-daemon-wr\n") && !is_ibus("bash\n"));
+        assert!(is_ibus("/usr/bin/ibus-daemon\0--panel\0disable\0") && is_ibus("/lib/ld.so\0/nix/x/bin/.ibus-daemon-wrapped\0") && !is_ibus("/usr/libexec/ibus-x11\0") && !is_ibus("bash\0"));
         assert!(!still_runs(&file(u32::MAX - 1)));
         assert!(still_runs("IBUS_ADDRESS=unix:path=/tmp/x\n"), "one that does not say is taken");
     }

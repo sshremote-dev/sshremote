@@ -741,14 +741,15 @@ impl Capture for X11 {
                 if mods & MOD_SHIFT != 0 || shifted {
                     held.push(0xffe1);
                 }
-                for k in &held {
-                    self.key(*k, true)?;
+                // What went down is let go whatever fails on the way.
+                let mut r = held.iter().try_for_each(|k| self.key(*k, true));
+                if r.is_ok() {
+                    r = self.key(keysym, true).and_then(|_| self.key(keysym, false));
                 }
-                self.key(keysym, true)?;
-                self.key(keysym, false)?;
                 for k in held.iter().rev() {
-                    self.key(*k, false)?;
+                    r = self.key(*k, false).and(r);
                 }
+                r?;
             }
             Input::SecureAttention => {}
             // A window shared: out of it, where the viewer cannot see.
@@ -765,21 +766,7 @@ impl Capture for X11 {
 
     fn commit_text(&mut self, text: &str) -> bool {
         self.settle(true);
-        // With Shift, Ctrl, Alt or Super held the key below would mean something.
-        let held = self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok()).is_none_or(|p| u16::from(p.mask) & 0x4d != 0);
-        let mut given = super::ibus::type_text(text, !held);
-        // An IBus started again may know of no text field until a key goes through it: Ctrl,
-        // which types nothing.
-        if given == super::ibus::Given::NotYet && self.key(0xffe3, true).and_then(|_| self.key(0xffe3, false)).is_ok() {
-            for _ in 0..4 {
-                let _ = self.conn.sync();
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                given = super::ibus::type_text(text, false);
-                if given != super::ibus::Given::NoField {
-                    break;
-                }
-            }
-        }
+        let given = super::ibus::type_text(text, false);
         let done = given == super::ibus::Given::Typed;
         if done {
             self.last_typed = Some((true, std::time::Instant::now()));
