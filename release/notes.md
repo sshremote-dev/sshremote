@@ -1,9 +1,8 @@
-Faster uploads on a straight path, and what a review of 0.33.26 found.
+What a review of 0.33.27 found, and slow links.
 
-- **Uploads on a straight path** (files to the computer, a tunnel's upload) over a long connection are several times faster: what is sent is now spread over the round trip. Sent all at once, some of it was lost at the other computer and the speed collapsed (measured at 200 ms round trip: 2 to 4 MB/s before, 10 to 11 MB/s now).
-- **`sshremote tunnel 123456789 ...`** finds the computer's saved password and goes through the relay set here; stopped, it closes its ssh forwards on macOS too; it says what ssh said when a forward cannot open.
-- **Tunnels with a 0.33.25 computer or viewer**: a connection that ended well is no longer closed with a reset, which could cut its last data.
-- More than sixteen connections that back up at once through a tunnel no longer lose one.
-- French, Estonian and Urdu: the message that the other computer's SSH Remote is older no longer reads as if it were this computer's.
+- **The pacing of 0.33.27** no longer uses up its allowance while nothing is sent (a frame or a key after a quiet moment could go out a packet a millisecond), and keeps its rate on a system whose timers are coarse (Windows).
+- **`sshremote tunnel`** started with `nohup` stays up when the terminal closes; it takes an ID of any length and an address as the window writes it; stopped, a tunnel by ID is closed at the other computer before the command ends.
+- **On a slow link**, the person at the computer is told what a connection that only forwards does from the start: its first word is waited for longer (up to a second and a half; other connections say theirs at once and wait no longer than before).
+- A viewer that says it counts what is written is held to its window by the computer too.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
