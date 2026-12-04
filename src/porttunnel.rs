@@ -76,6 +76,43 @@ struct Parts {
 #[cfg(test)]
 static OPENED: AtomicUsize = AtomicUsize::new(0);
 
+/// The computers known to take a viewer that says at the door that it only forwards
+/// (`CAN_SHARED`), by address: kept in the settings folder as each says what it can.
+static DOORS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+fn doors(known: &mut Option<Vec<String>>) -> &mut Vec<String> {
+    known.get_or_insert_with(|| {
+        let text = crate::hosts::config_dir().and_then(|d| std::fs::read_to_string(d.join("ports-only.json")).ok());
+        text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    })
+}
+
+/// Whether the computer at `address` said, some time, that it takes it.
+fn takes_door(address: &str) -> bool {
+    doors(&mut DOORS.lock().unwrap_or_else(|e| e.into_inner())).iter().any(|a| a == address)
+}
+
+/// Keeps whether the computer at `address` takes it, as it just said (or did not take it).
+pub fn learn_door(address: &str, takes: bool) {
+    // (Not for a gateway's visitors: their computers are not this one's.)
+    if crate::transport::FOR_OTHERS.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut known = DOORS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = doors(&mut known);
+    if list.iter().any(|a| a == address) == takes {
+        return;
+    }
+    list.retain(|a| a != address);
+    if takes {
+        list.push(address.into());
+    }
+    if let (Some(dir), Ok(text)) = (crate::hosts::config_dir(), serde_json::to_string(list)) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("ports-only.json"), text);
+    }
+}
+
 /// The connections up now, for a forward to the same computer to join.
 static LINKS: Mutex<Vec<std::sync::Weak<Link>>> = Mutex::new(Vec::new());
 
@@ -398,7 +435,21 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
             }
         }
         all(Status::Starting);
-        let (mut sess, net) = match Session::open(&link.target, true) {
+        // Said at the door to a computer known to take it: it opens no screen at all.
+        let door = match &link.target {
+            crate::transport::Target::Direct { addr, password } => Some((crate::access::address(&addr.id, &addr.relay), addr, password)).filter(|(a, ..)| takes_door(a)),
+            _ => None,
+        };
+        let opened = match &door {
+            Some((_, addr, password)) => Session::open(&crate::transport::Target::Direct { addr: (*addr).clone(), password: format!("{}{password}", crate::net::PORTS_MARK) }, true),
+            None => Session::open(&link.target, true),
+        };
+        let (mut sess, net) = match opened {
+            // (Not taken after all, an older version put back there say: as before, at once.)
+            Err(e) if door.is_some() && !for_good(&e) && crate::net::Refusal::of(&e).is_none() => {
+                learn_door(&door.as_ref().map(|d| d.0.clone()).unwrap_or_default(), false);
+                continue;
+            }
             Ok((s, _, net)) => {
                 #[cfg(test)]
                 OPENED.fetch_add(1, Ordering::Relaxed);
@@ -605,7 +656,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
     };
     // An agent that carries one forward is told of it as older viewers told it.
     if !shared {
-        let Some(p) = link.parts().into_iter().next() else { return None };
+        let p = link.parts().into_iter().next()?;
         if half {
             let (kind, host, port) = told(&p);
             let _ = sess.send(ToAgent::Tunnel { kind, host, port });

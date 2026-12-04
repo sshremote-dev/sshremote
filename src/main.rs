@@ -647,6 +647,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(String::as_str);
             let pipe = get("--pipe");
             // Started for a viewer who came by this computer's ID: the person at the screen is told.
+            if args.iter().any(|a| a == "--ports-only") {
+                agent::mark_ports_only();
+            }
             if args.iter().any(|a| a == "--by-id") {
                 agent::mark_by_id(get("--grant").and_then(|g| g.parse().ok()).unwrap_or(grant::ALL), args.iter().any(|a| a == "--cameras"));
                 if let Some(c) = get("--code") {

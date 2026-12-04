@@ -67,7 +67,7 @@ impl Drop for Link {
 
 /// This process connects for others (the web gateway's visitors): what this person keeps (the
 /// tokens of devices computers trust, where computers were found) is not theirs to use.
-static FOR_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FOR_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// This process connects for others (a web gateway's visitors): nothing of its own person's goes.
 pub fn for_others() -> bool {

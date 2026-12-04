@@ -413,6 +413,18 @@ fn most() -> u8 {
     CAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The viewer said as it came that it only forwards ports: no screen is opened, and nothing
+/// but ports is done for it.
+static PORTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_ports_only() {
+    PORTS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ports_only() -> bool {
+    PORTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn mark_by_id(grant: u8, cameras: bool) {
     BY_ID.store(true, std::sync::atomic::Ordering::Relaxed);
     GRANT.store(grant, std::sync::atomic::Ordering::Relaxed);
@@ -596,7 +608,8 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
         }
     }
     // A screen that cannot be shared leaves the rest of the session: terminals, files, clipboard.
-    let mut cap = match capture::open(backend) {
+    let opened = if ports_only() { Ok(Box::new(capture::NoScreen(String::new())) as Box<dyn capture::Capture>) } else { capture::open(backend) };
+    let mut cap = match opened {
         Ok(c) => c,
         // Locked, where root's remote access shows the lock screen (Linux): this connection
         // ends and the viewer, connecting again, comes to the lock screen there.
@@ -610,7 +623,7 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
         }
     };
     // The cameras after the monitors, where the viewer may look at them.
-    let cams = if cameras_allowed() { capture::camera::list() } else { Vec::new() };
+    let cams = if cameras_allowed() && !ports_only() { capture::camera::list() } else { Vec::new() };
     if !cams.is_empty() {
         cap = Box::new(capture::camera::WithCameras::new(cap, cams));
     }
@@ -703,7 +716,7 @@ fn serve_with(
     }
     // Awake, the screen on, for as long as someone looks at it.
     let _awake = crate::sys::keep_awake();
-    let mut _plain = (by_id() && PLAIN.load(std::sync::atomic::Ordering::Relaxed)).then(crate::sys::plain_desktop);
+    let mut _plain = (by_id() && !ports_only() && PLAIN.load(std::sync::atomic::Ordering::Relaxed)).then(crate::sys::plain_desktop);
     // Remote access run in the app without administrator rights (Windows): the viewer may ask the
     // person here for them.
     #[cfg(windows)]
@@ -863,6 +876,9 @@ fn serve_with(
     let (mut port_use, mut more_than_ports, mut told_uses): (Option<String>, bool, Option<String>) = (None, false, None);
     // What the viewer said the connection is for (`ToAgent::Tunnel`).
     let mut tunnel: Option<u8> = None;
+    if ports_only() {
+        (tunnel, screen.paused) = (Some(crate::proto::TUNNEL_LOCAL), true);
+    }
     // The forwards a viewer that carries several on this connection has said (`TunnelMore`).
     let mut declared: Vec<(u8, String)> = Vec::new();
     let mut call: Option<Call> = None;
@@ -885,7 +901,7 @@ fn serve_with(
         enc.flush().map_err(io_err)?;
         // (Every viewer says something as soon as it has the hello: the wait ends with that,
         // and is long only for a link that slow.)
-        let until = Instant::now() + Duration::from_millis(1500);
+        let until = Instant::now() + Duration::from_millis(if ports_only() { 5000 } else { 1500 });
         loop {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Heard::Msg(m, n)) => {

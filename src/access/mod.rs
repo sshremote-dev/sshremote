@@ -1099,6 +1099,10 @@ fn serve_viewer(
     if cfg.plain_wallpaper {
         cmd.arg("--plain-wallpaper");
     }
+    // A viewer that said at the door that it only forwards: no screen is opened for it.
+    if w.ports_only() {
+        cmd.arg("--ports-only");
+    }
     // A team's policy caps what the person at the screen may give, too.
     if let Some(p) = crate::team::client::policy() {
         cmd.args(["--cap", &(p.rights & crate::grant::ALL).to_string()]);

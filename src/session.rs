@@ -280,6 +280,11 @@ impl Session {
         let rx_bytes = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
         let rx = Events { rx, gate: Arc::new(Gate::default()) };
+        // What a computer by ID can do is kept for the tunnels to it (`porttunnel::takes_door`).
+        let door = match target {
+            Target::Direct { addr, .. } => Some(crate::access::address(&addr.id, &addr.relay)),
+            _ => None,
+        };
         let waker: Waker = Arc::new(Mutex::new(None));
         {
             let (tx, n, waker, gate) = (tx.clone(), rx_bytes.clone(), waker.clone(), Arc::downgrade(&rx.gate));
@@ -295,7 +300,12 @@ impl Session {
                     let (msg, size) = match read_msg(&mut dec) {
                         Ok(Some((k, p))) => {
                             let m = match ToClient::decode(k, &p) {
-                                Ok(m) => Ok(m),
+                                Ok(m) => {
+                                    if let (ToClient::Can(bits), Some(door)) = (&m, &door) {
+                                        crate::porttunnel::learn_door(door, bits & crate::proto::CAN_SHARED != 0);
+                                    }
+                                    Ok(m)
+                                }
                                 // A newer agent's message: it carries its length, so the rest
                                 // still reads; said once per kind.
                                 Err(e) if crate::proto::is_unknown(&e) => {

@@ -155,6 +155,7 @@ const MOVED_IN: u8 = 2;
 struct Line {
     out: Mutex<Out>,
     viewer: bool,
+    ports_only: bool,
     tcp: TcpStream,
     udp: Mutex<Option<crate::udp::Stream>>,
     /// A straight TCP path through the routers (`tcppunch`), once one came up.
@@ -484,6 +485,11 @@ impl SealedWriter {
         }
         self.buf.clear();
         r
+    }
+
+    /// The viewer said as it came that it only forwards ports.
+    pub fn ports_only(&self) -> bool {
+        self.line.ports_only
     }
 
     /// Ends the stream from elsewhere, and tells which way it runs.
@@ -906,6 +912,11 @@ const REQUEST: u16 = 0x4000;
 /// The bit that says a team ticket comes first (its length in the bits below), and the password
 /// exchange is made with its tag.
 const TEAM: u16 = 0x2000;
+/// The bit that says the viewer only forwards ports: the computer opens no screen for it. Only
+/// to a computer known to take it (`CAN_SHARED`): an older one reads it as part of the length.
+const PORTS: u16 = 0x1000;
+/// Before a password, for a connection that only forwards (`PORTS`).
+pub const PORTS_MARK: char = '\u{2}';
 /// The longest ticket.
 const TICKET_MOST: usize = 0x0fff;
 const REQUEST_WORDS: &str = "sshremote request";
@@ -1040,13 +1051,15 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         Side::Viewer { .. } => None,
     };
     // A viewer may be given the two-step code with the password.
-    let (password, code) = match side {
+    let (password, code, ports_asked) = match side {
         Side::Viewer { password: p, .. } => {
             let given = Given::of(p);
-            (given.password, given.second)
+            (given.password.trim_start_matches(PORTS_MARK), given.second, given.password.starts_with(PORTS_MARK))
         }
-        Side::Agent { .. } => ("", None),
+        Side::Agent { .. } => ("", None, false),
     };
+    // Whether the viewer said that it only forwards (the agent's side).
+    let mut ports_only = false;
     let (a, b) = (Identity::new(b"sshremote viewer"), Identity::new(b"sshremote agent"));
     let mut s = stream;
     s.set_nodelay(true)?;
@@ -1127,7 +1140,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
                 s.write_all(&(COMMIT as u16 | flag).to_le_bytes())?;
                 s.write_all(&commitment(&msg))?;
             } else {
-                s.write_all(&(msg.len() as u16 | flag).to_le_bytes())?;
+                s.write_all(&(msg.len() as u16 | flag | if ports_asked { PORTS } else { 0 }).to_le_bytes())?;
                 s.write_all(&msg)?;
             }
             let mut len = [0u8; 2];
@@ -1203,6 +1216,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
             let mut len = [0u8; 2];
             s.read_exact(&mut len)?;
             let len = u16::from_le_bytes(len);
+            ports_only = len & PORTS != 0;
+            let len = len & !PORTS;
             let (once, request) = (len & ONE_TIME != 0, len & REQUEST != 0 && len & ONE_TIME == 0);
             // Its team's people alone come in: the viewer hears so, and how to.
             if permanent.is_none() && one_time.is_none() && requests.is_none() && team.is_some() {
@@ -1296,6 +1311,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
         straight: Mutex::new(None),
         moved: AtomicU8::new(0),
         cut: AtomicBool::new(false),
+        ports_only,
         punch,
         answer: Mutex::new(None),
         tried: AtomicU8::new(0),
@@ -2045,6 +2061,23 @@ mod tests {
         drop(stall);
         for h in agent.join().unwrap() {
             let _ = h.join();
+        }
+    }
+
+    /// A viewer that only forwards says so with its first word, and the agent's side knows it
+    /// once they are through; one that does not say so is not taken for one.
+    #[test]
+    fn a_viewer_says_at_the_door_that_it_only_forwards() {
+        for (given, ports) in [(format!("{PORTS_MARK}door password 1"), true), ("door password 1".to_string(), false)] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            let agent = thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                handshake(s, "door password 1", false, &now).map(|(_r, w)| w.ports_only())
+            });
+            let viewer = handshake(TcpStream::connect(at).unwrap(), &given, true, &now);
+            assert!(viewer.is_ok(), "{:?}", viewer.err());
+            assert_eq!(agent.join().unwrap().unwrap(), ports);
         }
     }
 
