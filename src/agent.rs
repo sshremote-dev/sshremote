@@ -245,6 +245,9 @@ pub fn helper_words() -> String {
     if PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
         s += " plain";
     }
+    if ports_only() {
+        s += " ports";
+    }
     if most() != crate::grant::ALL {
         s += &format!(" cap={}", most());
     }
@@ -263,6 +266,7 @@ pub fn helper_args(words: &[&str]) -> Result<String, String> {
             Some(("who", hf)) if hf.len() <= 1024 && hf.split('.').count() == 2 && hf.split('.').all(|x| crate::sys::unhex(x).is_some()) => s += &format!(" --who-hex {hf}"),
             Some(("relays", list)) if list.split(',').all(relay_word) => s += &format!(" --relays {list}"),
             None if *w == "plain" => s += " --plain-wallpaper",
+            None if *w == "ports" => s += " --ports-only",
             Some(("cap", n)) if n.len() <= 3 && n.parse::<u8>().is_ok() => s += &format!(" --cap {n}"),
             _ => return Err("bad request".into()),
         }
@@ -357,9 +361,14 @@ fn nobody_signed_in(cap: &dyn crate::capture::Capture) -> bool {
     let _ = cap;
     #[cfg(target_os = "macos")]
     return mac_signed_out();
+    // (Also where no screen was opened for a viewer that only forwards.)
     #[cfg(not(target_os = "macos"))]
-    return cap.name() == "kms";
+    return cap.name() == "kms" || AT_LOGIN.load(std::sync::atomic::Ordering::Relaxed);
 }
+
+/// The agent was started for a login or lock screen (`serve`).
+#[cfg(not(target_os = "macos"))]
+static AT_LOGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The viewer came by this computer's remote access ID (rather than over ssh as its owner).
 static BY_ID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -608,6 +617,8 @@ fn serve(enc: &mut Wire, input: Box<dyn Read + Send>, backend: &str) -> Result<(
         }
     }
     // A screen that cannot be shared leaves the rest of the session: terminals, files, clipboard.
+    #[cfg(not(target_os = "macos"))]
+    AT_LOGIN.store(backend == "kms", std::sync::atomic::Ordering::Relaxed);
     let opened = if ports_only() { Ok(Box::new(capture::NoScreen(String::new())) as Box<dyn capture::Capture>) } else { capture::open(backend) };
     let mut cap = match opened {
         Ok(c) => c,
@@ -2527,7 +2538,7 @@ mod tests {
     #[test]
     fn helper_words_come_back_as_arguments() {
         let hf = format!("{}.{}", crate::sys::hex("with a password".as_bytes()), crate::sys::hex(b"203.0.113.7"));
-        assert_eq!(helper_args(&["way=12", &format!("who={hf}"), "plain"]).unwrap(), format!(" --clip-way 1 --files-way 2 --who-hex {hf} --plain-wallpaper"));
+        assert_eq!(helper_args(&["way=12", &format!("who={hf}"), "plain", "ports"]).unwrap(), format!(" --clip-way 1 --files-way 2 --who-hex {hf} --plain-wallpaper --ports-only"));
         for bad in ["way=3", "way=1", "who=zz.00", "who=\"x\"", "plain=1", "--grant"] {
             assert!(helper_args(&[bad]).is_err(), "{bad}");
         }

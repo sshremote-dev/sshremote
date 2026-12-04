@@ -124,7 +124,7 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
         let trust = crate::vault::trust_name(&crate::access::address(&addr.id, &addr.relay));
         // Only with a password: a request gives none, and the token is never handed to whoever
         // answers one.
-        let asked = crate::net::Given::of(password).password.is_empty();
+        let asked = crate::net::Given::of(password).password.trim_start_matches(crate::net::PORTS_MARK).is_empty();
         let token = (own && !asked).then(|| crate::vault::get(&trust)).flatten().filter(|t| !t.trim().is_empty());
         let given = match &token {
             Some(t) => crate::net::Given::trusted(crate::net::Given::of(password).password, t),

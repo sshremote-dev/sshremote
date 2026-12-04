@@ -156,8 +156,11 @@ impl Part {
 }
 
 impl Link {
+    /// Its forwards now (one closed while it was being moved here is dropped).
     fn parts(&self) -> Vec<Arc<Part>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).parts.clone()
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.parts.retain(|p| !p.stop.load(Ordering::Relaxed));
+        st.parts.clone()
     }
 
     /// A connection of its own for `parts`, with the thread that keeps it.
@@ -218,7 +221,7 @@ enum Event {
 const CHUNK: usize = 32 << 10;
 /// Connections open at once through one session, and the viewer's pieces that wait to be
 /// written on one (a few MB).
-const MOST_OPEN: usize = 256;
+const MOST_OPEN: usize = 512;
 const WAITING: usize = 128;
 /// The largest piece the other side sends (it sends `CHUNK`s), and all of a session's waiting
 /// to be written at the agent.
@@ -424,11 +427,14 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
     // Connections are numbered on through every session: what is still heard of one of an
     // earlier session is not taken for a new one's.
     let (mut session, mut next) = (0u32, 1u32);
+    // The next try is made without the word at the door.
+    let mut plain = false;
     let all = |s: Status| link.parts().iter().for_each(|p| p.set(s.clone()));
     let lost = loop {
         {
             // The last forward closed: so does this, and one opened later starts anew.
             let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.parts.retain(|p| !p.stop.load(Ordering::Relaxed));
             if st.parts.is_empty() {
                 st.closed = true;
                 return;
@@ -437,17 +443,22 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
         all(Status::Starting);
         // Said at the door to a computer known to take it: it opens no screen at all.
         let door = match &link.target {
-            crate::transport::Target::Direct { addr, password } => Some((crate::access::address(&addr.id, &addr.relay), addr, password)).filter(|(a, ..)| takes_door(a)),
+            // (With a password of its own: a team ticket and a request are made otherwise.)
+            crate::transport::Target::Direct { addr, password } if !plain && !password.trim().is_empty() && !password.starts_with(crate::net::TEAM_MARK) => {
+                Some((crate::access::address(&addr.id, &addr.relay), addr, password)).filter(|(a, ..)| takes_door(a))
+            }
             _ => None,
         };
+        plain = false;
         let opened = match &door {
             Some((_, addr, password)) => Session::open(&crate::transport::Target::Direct { addr: (*addr).clone(), password: format!("{}{password}", crate::net::PORTS_MARK) }, true),
             None => Session::open(&link.target, true),
         };
         let (mut sess, net) = match opened {
-            // (Not taken after all, an older version put back there say: as before, at once.)
+            // (Not taken after all, an older version put back there say: once more as before,
+            // and what the computer then says it can do is kept.)
             Err(e) if door.is_some() && !for_good(&e) && crate::net::Refusal::of(&e).is_none() => {
-                learn_door(&door.as_ref().map(|d| d.0.clone()).unwrap_or_default(), false);
+                plain = true;
                 continue;
             }
             Ok((s, _, net)) => {
@@ -574,7 +585,14 @@ fn for_good(why: &str) -> bool {
 /// meanwhile are turned away.
 fn pause(wait: Duration, link: &Link, rx: &Receiver<Event>) {
     let until = Instant::now() + wait;
-    while Instant::now() < until && !link.parts().is_empty() {
+    let were = link.parts();
+    // (A forward that joins is not kept waiting for the others' turn.)
+    let joined = |now: &[Arc<Part>]| now.iter().any(|p| !were.iter().any(|w| Arc::ptr_eq(w, p)));
+    loop {
+        let now = link.parts();
+        if Instant::now() >= until || now.is_empty() || joined(&now) {
+            return;
+        }
         while rx.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -619,7 +637,9 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
     // asked for again.
     let mut known: Vec<Arc<Part>> = Vec::new();
     let mut retry: HashMap<usize, Instant> = HashMap::new();
-    // Those the agent took (a port there that it would not open is not taken back).
+    // Those the agent was asked for and has not refused (taken back when they leave), and
+    // those it said it took.
+    let mut asked: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut up: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let counts = if counted { crate::proto::TUNNEL_COUNTS } else { 0 };
     let told = |p: &Part| match &p.way {
@@ -679,30 +699,39 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
                 return None;
             }
             let mut ok = true;
-            if shared {
-                for p in now.iter().filter(|p| !known.iter().any(|k| Arc::ptr_eq(k, p))) {
-                    let (kind, host, port) = told(p);
-                    ok &= sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_ok();
-                    if !matches!(p.way, Way::Remote(..)) {
-                        p.set(Status::On);
-                        up.insert(who(p));
-                    }
-                }
-            }
+            // Those gone first: one that takes a gone one's port there finds it free.
             for p in known.iter().filter(|k| !now.iter().any(|p| Arc::ptr_eq(k, p))) {
                 let me = who(p);
-                if shared && up.remove(&me) {
+                up.remove(&me);
+                retry.remove(&me);
+                if shared && asked.remove(&me) {
                     let (kind, host, port) = told(p);
                     ok &= sess.send(ToAgent::TunnelMore { add: false, kind, host, port }).is_ok();
                 }
-                retry.remove(&me);
                 for id in owner.iter().filter(|(_, o)| **o == me).map(|(id, _)| *id).collect::<Vec<_>>() {
                     owner.remove(&id);
-                    asking.remove(&id);
                     ended_here.remove(&id);
                     ended_there.remove(&id);
-                    if writers.remove(&id).is_some() {
+                    // (Also one the computer is still reaching for.)
+                    if writers.remove(&id).is_some() | asking.remove(&id).is_some() {
                         ok &= sess.send(ToAgent::PortClose { id }).is_ok();
+                    }
+                }
+            }
+            if shared {
+                for p in now.iter().filter(|p| !known.iter().any(|k| Arc::ptr_eq(k, p))) {
+                    // (A port there is opened once through one connection.)
+                    let twice = |o: &&Arc<Part>| !Arc::ptr_eq(o, p) && matches!(o.way, Way::Remote(..)) && o.port == p.port && asked.contains(&who(o));
+                    if matches!(p.way, Way::Remote(..)) && now.iter().any(|o| twice(&o)) {
+                        p.set(Status::Failed(format!("127.0.0.1:{}: already opened through this connection", p.port)));
+                        continue;
+                    }
+                    let (kind, host, port) = told(p);
+                    ok &= sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_ok();
+                    asked.insert(who(p));
+                    if !matches!(p.way, Way::Remote(..)) {
+                        p.set(Status::On);
+                        up.insert(who(p));
                     }
                 }
             }
@@ -727,6 +756,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
         for p in &known {
             if retry.get(&who(p)).is_some_and(|at| Instant::now() >= *at) {
                 retry.remove(&who(p));
+                asked.insert(who(p));
                 let (kind, host, port) = told(p);
                 if sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_err() {
                     return Some(last_words(rx, session));
@@ -835,6 +865,8 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
                         sess.send(ToAgent::PortClose { id })
                     }
                 }
+                // (Of a forward that left meanwhile: let go of there too.)
+                None if !writers.contains_key(&id) => sess.send(ToAgent::PortClose { id }),
                 None => Ok(()),
             },
             Event::Net(_, Ev::Net(ToClient::PortClosed { id } | ToClient::PortOpened { id, ok: false, .. })) => {
@@ -855,7 +887,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
             Event::Net(_, Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(if for_good(&text) { Lost::Ended(text) } else { Lost::Refused(text) }),
             Event::Net(_, Ev::Net(ToClient::PortListening2 { port, ok, text })) => {
                 // (Of those of that port, the one that waits for the answer.)
-                let waits = |p: &&Arc<Part>| matches!(p.way, Way::Remote(..)) && p.port == port && !up.contains(&who(p)) && !retry.contains_key(&who(p));
+                let waits = |p: &&Arc<Part>| matches!(p.way, Way::Remote(..)) && p.port == port && asked.contains(&who(p)) && !up.contains(&who(p));
                 if let Some(p) = known.iter().find(waits) {
                     if ok {
                         p.set(Status::On);
@@ -863,6 +895,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
                     } else {
                         // Asked for again in a while: what holds it there may let it go.
                         p.set(Status::Failed(text));
+                        asked.remove(&who(p));
                         retry.insert(who(p), Instant::now() + AGAIN / 2);
                     }
                 }
@@ -1142,7 +1175,7 @@ impl Drop for Listening {
 }
 
 /// Ports one session may open on the agent's computer.
-const MOST_LISTENING: usize = 8;
+const MOST_LISTENING: usize = 32;
 /// The numbers of connections made to them: apart from those the viewer numbers.
 const ACCEPTED: u32 = 1 << 31;
 
@@ -1334,7 +1367,7 @@ impl Ports {
         // A piece larger than the viewer sends, or more than the session may have waiting.
         // Where both sides count, a connection is held to its window (and a piece more: one
         // may be on its way as the window fills), and many may each fill theirs.
-        let most = if self.counted { MOST_OPEN * WINDOW } else { MOST_WRITING };
+        let most = if self.counted { MOST_OPEN * WINDOW / 2 } else { MOST_WRITING };
         let over = self.counted && w.waiting.load(Ordering::Relaxed) + data.len() > WINDOW + MOST_PIECE;
         if over || data.len() > MOST_PIECE || self.writing.load(Ordering::Relaxed) + data.len() > most {
             self.open.remove(&id);
@@ -1499,6 +1532,8 @@ mod tests {
         // one's end is its end.
         std::thread::sleep(Duration::from_millis(600));
         let before = OPENED.load(Ordering::Relaxed);
+        // (An agent older than the sharing takes a session for each: SSHR_OLD_AGENT says so.)
+        let shares = std::env::var_os("SSHR_OLD_AGENT").is_none();
         let (a, b, far2) = (free(), free(), free());
         let one = open_to(target(), a, Way::Local("127.0.0.1".into(), there)).unwrap();
         on(&one);
@@ -1506,7 +1541,7 @@ mod tests {
         let three = open_to(target(), far2, Way::Remote("127.0.0.1".into(), there)).unwrap();
         on(&two);
         on(&three);
-        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 1, "one session for the three");
+        assert!(!shares || OPENED.load(Ordering::Relaxed) - before == 1, "one session for the three");
         echoes(TcpStream::connect(("127.0.0.1", a)).unwrap());
         echoes(TcpStream::connect(("127.0.0.1", far2)).unwrap());
         // One that leaves takes its port there along; the others go on.
@@ -1527,12 +1562,12 @@ mod tests {
         c.read_exact(&mut said).unwrap();
         assert_eq!((said[1], said[3]), (0, 0), "the proxy went on");
         echoes(c);
-        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 1, "still the one session");
+        assert!(!shares || OPENED.load(Ordering::Relaxed) - before == 1, "still the one session");
         drop(two);
         std::thread::sleep(Duration::from_millis(900));
         let again = open_to(target(), free(), Way::Socks).unwrap();
         on(&again);
-        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 2, "a new session after the last one left");
+        assert!(!shares || OPENED.load(Ordering::Relaxed) - before == 2, "a new session after the last one left");
         drop(again);
         // A side slow to take what comes makes the other wait: nothing is lost, either way.
         let slow = TcpListener::bind("127.0.0.1:0").unwrap();
