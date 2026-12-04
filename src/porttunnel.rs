@@ -36,21 +36,106 @@ pub enum Status {
 
 /// A forward open now; it closes when dropped.
 pub struct Forward {
-    stop: Arc<AtomicBool>,
-    status: Arc<Mutex<Status>>,
+    part: Arc<Part>,
+}
+
+/// One forward, as the connection that carries it holds it.
+struct Part {
+    way: Way,
+    /// Its port: here, or for `Way::Remote` on the computer.
+    port: u16,
+    status: Mutex<Status>,
+    stop: AtomicBool,
+    over: AtomicBool,
     /// The port it listens on here, if it does.
     here: Option<u16>,
-    over: Arc<AtomicBool>,
+    /// The connection that carries it now, and where its thread sends who connected.
+    link: Mutex<std::sync::Weak<Link>>,
+    tx: Mutex<Option<Sender<Event>>>,
 }
+
+/// The connection to one computer, which its forwards share where the computer carries
+/// several on one (`CAN_SHARED`): they come and go while it is up, and it ends with the last.
+struct Link {
+    target: crate::transport::Target,
+    key: String,
+    tx: Sender<Event>,
+    state: Mutex<Parts>,
+}
+
+#[derive(Default)]
+struct Parts {
+    parts: Vec<Arc<Part>>,
+    /// Its thread has ended: a forward opened now starts another.
+    closed: bool,
+    /// The computer carries one forward a connection: nothing joins this one.
+    solo: bool,
+}
+
+/// Sessions opened so far, for a test to count.
+#[cfg(test)]
+static OPENED: AtomicUsize = AtomicUsize::new(0);
+
+/// The connections up now, for a forward to the same computer to join.
+static LINKS: Mutex<Vec<std::sync::Weak<Link>>> = Mutex::new(Vec::new());
 
 impl Forward {
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.part.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The person at the computer ended it: it is not tried again (its status says why).
     pub fn over(&self) -> bool {
-        self.over.load(Ordering::Relaxed)
+        self.part.over.load(Ordering::Relaxed)
+    }
+}
+
+impl Part {
+    fn set(&self, s: Status) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// Its thread that waits for connections here ends, and the port is given back.
+    fn close(&self) {
+        // (One closed already gave its port back.)
+        if !self.stop.swap(true, Ordering::Relaxed)
+            && let Some(port) = self.here
+        {
+            wake(port);
+            *CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some((port, Instant::now()));
+        }
+    }
+
+    /// Ended for good, for why.
+    fn end(&self, why: &str) {
+        self.set(Status::Failed(why.into()));
+        self.over.store(true, Ordering::Relaxed);
+        self.close();
+    }
+
+    fn send(&self, e: Event) -> bool {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(e).is_ok())
+    }
+}
+
+impl Link {
+    fn parts(&self) -> Vec<Arc<Part>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).parts.clone()
+    }
+
+    /// A connection of its own for `parts`, with the thread that keeps it.
+    fn start(target: crate::transport::Target, key: String, parts: Vec<Arc<Part>>, solo: bool) -> Arc<Link> {
+        let (tx, rx) = mpsc::channel();
+        for p in &parts {
+            *p.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+        }
+        let link = Arc::new(Link { target, key, tx, state: Mutex::new(Parts { parts, closed: false, solo }) });
+        for p in link.parts() {
+            *p.link.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&link);
+        }
+        let own = link.clone();
+        std::thread::spawn(move || run(&own, rx));
+        link
     }
 }
 
@@ -61,12 +146,11 @@ fn wake(port: u16) {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        // (One that ended by itself gave its port back already.)
-        if !self.stop.swap(true, Ordering::Relaxed)
-            && let Some(port) = self.here
-        {
-            wake(port);
-            *CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some((port, Instant::now()));
+        self.part.close();
+        let link = self.part.link.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(link) = link {
+            link.state.lock().unwrap_or_else(|e| e.into_inner()).parts.retain(|p| !Arc::ptr_eq(p, &self.part));
+            let _ = link.tx.send(Event::Changed);
         }
     }
 }
@@ -75,13 +159,15 @@ impl Drop for Forward {
 /// opened on it at once waits for.
 static CLOSED: Mutex<Option<(u16, Instant)>> = Mutex::new(None);
 
-/// What the forward's own thread hears: from the computer, or from the connections here.
+/// What a connection's own thread hears: from the computer, or from the connections here.
 enum Event {
     /// (Of the session with this number: one before it may still have something to say.)
     Net(u32, Ev),
-    Accepted(TcpStream),
+    /// A forward joined or left.
+    Changed,
+    Accepted(Arc<Part>, TcpStream),
     /// A connection to the proxy here asked for HOST:PORT (`socks::Asked` says how).
-    Asked(TcpStream, socks::Asked, String, u16),
+    Asked(Arc<Part>, TcpStream, socks::Asked, String, u16),
     /// What a connection here sent, with the session it was carried in (as the two below).
     Data(u32, u32, Vec<u8>),
     /// A connection here sends no more, but may still be sent to.
@@ -227,11 +313,9 @@ pub fn open(address: &str, password: String, port: u16, way: Way) -> Result<Forw
 
 /// `open` through any way of reaching an agent.
 fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forward, String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let status = Arc::new(Mutex::new(Status::Starting));
-    let (tx, rx) = mpsc::channel();
-    let over = Arc::new(AtomicBool::new(false));
     let here = (!matches!(way, Way::Remote(..))).then_some(port);
+    let proxy = way == Way::Socks;
+    let part = Arc::new(Part { way, port, status: Mutex::new(Status::Starting), stop: AtomicBool::new(false), over: AtomicBool::new(false), here, link: Mutex::new(std::sync::Weak::new()), tx: Mutex::new(None) });
     if here.is_some() {
         let just_closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(p, at)| p == port && at.elapsed() < Duration::from_secs(1));
         let since = Instant::now();
@@ -242,12 +326,11 @@ fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forw
                 Err(_) => return Err("that port is already taken; pick another".to_string()),
             }
         };
-        let (stop, tx) = (stop.clone(), tx.clone());
-        let proxy = way == Way::Socks;
+        let part = part.clone();
         std::thread::spawn(move || {
             for s in listener.incoming() {
                 // (Woken by a connection of the forward's own as it closes.)
-                if stop.load(Ordering::Relaxed) {
+                if part.stop.load(Ordering::Relaxed) {
                     return;
                 }
                 let Ok(s) = s else {
@@ -259,40 +342,43 @@ fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forw
                 let _ = s.set_nodelay(true);
                 if proxy {
                     // Where it wants to go is heard out on a thread of its own.
-                    let tx = tx.clone();
+                    let part = part.clone();
                     std::thread::spawn(move || {
                         let mut s = s;
                         if let Some((asked, host, port)) = socks::ask(&mut s) {
-                            let _ = tx.send(Event::Asked(s, asked, host, port));
+                            part.send(Event::Asked(part.clone(), s, asked, host, port));
                         }
                     });
-                } else if tx.send(Event::Accepted(s)).is_err() {
-                    return;
+                } else {
+                    // (Turned away while no connection carries the forward.)
+                    part.send(Event::Accepted(part.clone(), s));
                 }
             }
         });
     }
-    {
-        let (stop, status, over) = (stop.clone(), status.clone(), over.clone());
-        std::thread::spawn(move || {
-            run(target, (way, port), &stop, &status, tx, rx);
-            // Ended for good: said so, and the port here is given back.
-            if !stop.swap(true, Ordering::Relaxed) {
-                over.store(true, Ordering::Relaxed);
-                here.into_iter().for_each(wake);
-            }
-        });
+    // On the connection to that computer that is up, or one of its own.
+    let key = format!("{target:?}");
+    let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    links.retain(|l| l.strong_count() > 0);
+    for link in links.iter().filter_map(std::sync::Weak::upgrade).filter(|l| l.key == key) {
+        let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed && !st.solo {
+            *part.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(link.tx.clone());
+            *part.link.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&link);
+            st.parts.push(part.clone());
+            drop(st);
+            let _ = link.tx.send(Event::Changed);
+            return Ok(Forward { part });
+        }
     }
-    Ok(Forward { stop, status, here, over })
+    links.push(Arc::downgrade(&Link::start(target, key, vec![part.clone()], false)));
+    Ok(Forward { part })
 }
 
-fn set(status: &Mutex<Status>, s: Status) {
-    *status.lock().unwrap_or_else(|e| e.into_inner()) = s;
-}
-
-/// The session, kept up while the forward is open: connections here wait for it and go through
-/// it. Returns when the forward closed, or when the person at the computer ended it.
-fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicBool, status: &Mutex<Status>, tx: Sender<Event>, rx: Receiver<Event>) {
+/// The session with one computer, kept up while it has forwards: connections here wait for it
+/// and go through it. Ends when the last forward closed, or when the person at the computer
+/// ended it (its forwards are over then).
+fn run(link: &Arc<Link>, rx: Receiver<Event>) {
     let mut wait = Duration::from_secs(2);
     let mut again = AGAIN;
     // Tries soon after a session that held was lost: the agent of that session may still hold
@@ -301,32 +387,42 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
     // Connections are numbered on through every session: what is still heard of one of an
     // earlier session is not taken for a new one's.
     let (mut session, mut next) = (0u32, 1u32);
-    while !stop.load(Ordering::Relaxed) {
-        set(status, Status::Starting);
-        let (mut sess, net) = match Session::open(&target, true) {
-            Ok((s, _, net)) => (s, net),
-            // Trying again would not help, and each try is one more wrong password or one
-            // more question to the person there.
-            Err(e) if for_good(&e) => {
-                set(status, Status::Failed(e));
+    let all = |s: Status| link.parts().iter().for_each(|p| p.set(s.clone()));
+    let lost = loop {
+        {
+            // The last forward closed: so does this, and one opened later starts anew.
+            let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.parts.is_empty() {
+                st.closed = true;
                 return;
             }
+        }
+        all(Status::Starting);
+        let (mut sess, net) = match Session::open(&link.target, true) {
+            Ok((s, _, net)) => {
+                #[cfg(test)]
+                OPENED.fetch_add(1, Ordering::Relaxed);
+                (s, net)
+            }
+            // Trying again would not help, and each try is one more wrong password or one
+            // more question to the person there.
+            Err(e) if for_good(&e) => break e,
             Err(e) => {
-                set(status, Status::Failed(e));
-                pause(wait, stop, &rx);
+                all(Status::Failed(e));
+                pause(wait, link, &rx);
                 wait = (wait * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
-        // Only the port is used: the agent is told what for, so it sends no screen here and the
+        // Only ports are used: the agent is told what for, so it sends no screen here and the
         // person there is told as much (an older agent is only told to send no screen).
         let until = Instant::now() + Duration::from_secs(3);
         let said = loop {
             match net.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Ev::Net(ToClient::Can(bits))) => break Ok((bits & crate::proto::CAN_TUNNELS != 0, bits & crate::proto::CAN_WINDOWS != 0)),
+                Ok(Ev::Net(ToClient::Can(bits))) => break Ok(bits),
                 Ok(Ev::Net(ToClient::Error(why)) | Ev::Closed(why)) => break Err(why),
                 Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => break Ok((false, false)),
+                Err(mpsc::RecvTimeoutError::Timeout) => break Ok(0),
                 Err(_) => break Err("the connection was lost".into()),
             }
         };
@@ -334,28 +430,24 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
         let lost = match said {
             Err(why) if for_good(&why) => Some(Lost::Ended(why)),
             Err(why) => Some(Lost::Gone(why)),
-            Ok((false, _)) if matches!(way, Way::Remote(..)) => Some(Lost::Refused(n!("the SSH Remote on that computer is older and opens no port there; update it").into())),
-            Ok((said, counted)) => {
-                let counted = said && counted;
-                if said {
-                    // Both sides count what is written, where the agent does (`Credit`): said
-                    // with what the connection is for, before the agent takes any.
-                    let counts = if counted { crate::proto::TUNNEL_COUNTS } else { 0 };
-                    let _ = sess.send(match &way {
-                        Way::Local(host, dport) => ToAgent::Tunnel { kind: TUNNEL_LOCAL | counts, host: host.clone(), port: *dport },
-                        Way::Remote(..) => ToAgent::Tunnel { kind: TUNNEL_REMOTE | counts, host: String::new(), port },
-                        Way::Socks => ToAgent::Tunnel { kind: TUNNEL_SOCKS | counts, host: String::new(), port: 0 },
-                    });
-                }
-                let _ = sess.send(ToAgent::Pause(true));
-                // A port there is open once the agent says so.
-                if !matches!(way, Way::Remote(..)) {
-                    set(status, Status::On);
+            Ok(can) => {
+                let has = |bit: u32| can & bit != 0;
+                let (said, counted, shared) = (has(crate::proto::CAN_TUNNELS), has(crate::proto::CAN_TUNNELS) && has(crate::proto::CAN_WINDOWS), has(crate::proto::CAN_SHARED));
+                if !shared {
+                    // One forward a connection there: the others get connections of their own.
+                    let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.solo = true;
+                    let rest: Vec<Arc<Part>> = if st.parts.len() > 1 { st.parts.drain(1..).collect() } else { Vec::new() };
+                    drop(st);
+                    let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+                    for p in rest {
+                        links.push(Arc::downgrade(&Link::start(link.target.clone(), link.key.clone(), vec![p], true)));
+                    }
                 }
                 session += 1;
                 let alive = Arc::new(AtomicBool::new(true));
                 {
-                    let (tx, alive) = (tx.clone(), alive.clone());
+                    let (tx, alive) = (link.tx.clone(), alive.clone());
                     std::thread::spawn(move || {
                         while alive.load(Ordering::Relaxed) {
                             match net.recv_timeout(Duration::from_millis(500)) {
@@ -371,7 +463,7 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
                         }
                     });
                 }
-                let lost = serve(&mut sess, &way, (session, said, counted), &mut next, stop, status, &tx, &rx);
+                let lost = serve(&mut sess, link, Caps { session, said, counted, shared }, &mut next, &rx);
                 alive.store(false, Ordering::Relaxed);
                 lost
             }
@@ -379,30 +471,27 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
         // (Not held while waiting to try again: someone there is shown each one that is.)
         drop(sess);
         match lost {
-            Some(Lost::Ended(why)) => {
-                set(status, Status::Failed(why));
-                return;
-            }
+            Some(Lost::Ended(why)) => break why,
             Some(Lost::Refused(why)) => {
-                set(status, Status::Failed(why));
+                all(Status::Failed(why));
                 // (One that held before it was refused starts from the short wait again.)
                 if began.elapsed() > Duration::from_secs(10) {
                     again = AGAIN;
                 }
                 if soon > 0 {
-                    pause(Duration::from_secs(if soon == 2 { 10 } else { 125 }), stop, &rx);
+                    pause(Duration::from_secs(if soon == 2 { 10 } else { 125 }), link, &rx);
                     soon -= 1;
                 } else {
-                    pause(again, stop, &rx);
+                    pause(again, link, &rx);
                     again = (again * 2).min(MOST_AGAIN);
                 }
             }
             // Opened again at once after one that held; after one that did not, later each time.
             Some(Lost::Gone(why)) => {
-                set(status, Status::Failed(why));
+                all(Status::Failed(why));
                 again = AGAIN;
                 if began.elapsed() < Duration::from_secs(10) {
-                    pause(wait, stop, &rx);
+                    pause(wait, link, &rx);
                     wait = (wait * 2).min(Duration::from_secs(60));
                 } else {
                     wait = Duration::from_secs(2);
@@ -411,7 +500,11 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
             }
             None => {}
         }
-    }
+    };
+    // Ended for good: said so by each forward, whose port here is given back.
+    let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.closed = true;
+    st.parts.iter().for_each(|p| p.end(&lost));
 }
 
 /// Whether what the computer said ends the forward for good: its person ended the connection,
@@ -426,10 +519,11 @@ fn for_good(why: &str) -> bool {
         || matches!(Refusal::of(why), Some(Refusal::WrongPassword | Refusal::WrongCode | Refusal::CodeWanted | Refusal::NoRequests | Refusal::NotFromHere))
 }
 
-/// Waits before the computer is tried again; connections made meanwhile are turned away.
-fn pause(wait: Duration, stop: &AtomicBool, rx: &Receiver<Event>) {
+/// Waits before the computer is tried again, or until no forward is left; connections made
+/// meanwhile are turned away.
+fn pause(wait: Duration, link: &Link, rx: &Receiver<Event>) {
     let until = Instant::now() + wait;
-    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+    while Instant::now() < until && !link.parts().is_empty() {
         while rx.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -443,17 +537,45 @@ enum Lost {
     Ended(String),
 }
 
-/// Carries connections through the session numbered `session` until the forward closes (None)
-/// or the session is lost. `half`: the agent closes one way of a connection alone (`PortEof`).
-#[allow(clippy::too_many_arguments)]
-fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bool), next: &mut u32, stop: &AtomicBool, status: &Mutex<Status>, tx: &Sender<Event>, rx: &Receiver<Event>) -> Option<Lost> {
+/// What the agent of a session takes, and the session's number.
+#[derive(Clone, Copy)]
+struct Caps {
+    session: u32,
+    /// It is told what a connection is for (`Tunnel`), and ends one way of one alone (`PortEof`).
+    said: bool,
+    /// Both sides count what is written (`Credit`).
+    counted: bool,
+    /// It carries several forwards (`TunnelMore`).
+    shared: bool,
+}
+
+/// Carries the link's forwards through one session until none is left (None) or the session
+/// is lost.
+fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Receiver<Event>) -> Option<Lost> {
+    let Caps { session, said: half, counted, shared } = caps;
+    let tx = &link.tx;
     let mut writers: HashMap<u32, Conn<Vec<u8>>> = HashMap::new();
+    // Whose each connection is, for a forward that leaves to take its own along.
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    let who = |p: &Arc<Part>| Arc::as_ptr(p) as usize;
     // Connections to the proxy here, until the computer reached where they asked.
     let mut asking: HashMap<u32, (TcpStream, socks::Asked)> = HashMap::new();
     // Connections that send no more from here, and those that are sent no more from there:
     // one is closed when both are so.
     let (mut ended_here, mut ended_there) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let mut pinged = Instant::now();
+    // The forwards the agent was told of, and when a port there that it would not open is
+    // asked for again.
+    let mut known: Vec<Arc<Part>> = Vec::new();
+    let mut retry: HashMap<usize, Instant> = HashMap::new();
+    // Those the agent took (a port there that it would not open is not taken back).
+    let mut up: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let counts = if counted { crate::proto::TUNNEL_COUNTS } else { 0 };
+    let told = |p: &Part| match &p.way {
+        Way::Local(host, port) => (TUNNEL_LOCAL | counts, host.clone(), *port),
+        Way::Remote(..) => (TUNNEL_REMOTE | counts, String::new(), p.port),
+        Way::Socks => (TUNNEL_SOCKS | counts, String::new(), 0),
+    };
     // What is written to a connection here is told to the agent, which counts it; one that
     // takes no more is closed.
     let wrote = |id: u32| {
@@ -481,9 +603,68 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
         std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
         true
     };
+    // An agent that carries one forward is told of it as older viewers told it.
+    if !shared {
+        let Some(p) = link.parts().into_iter().next() else { return None };
+        if half {
+            let (kind, host, port) = told(&p);
+            let _ = sess.send(ToAgent::Tunnel { kind, host, port });
+        } else if matches!(p.way, Way::Remote(..)) {
+            return Some(Lost::Refused(n!("the SSH Remote on that computer is older and opens no port there; update it").into()));
+        }
+        // A port there is open once the agent says so.
+        if !matches!(p.way, Way::Remote(..)) {
+            p.set(Status::On);
+        }
+        known.push(p);
+    }
+    let (mut synced, mut paused) = (false, false);
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return None;
+        // The forwards as they are now: those new are said to the agent, those gone taken back
+        // with their connections.
+        if !std::mem::replace(&mut synced, true) {
+            let now = link.parts();
+            if now.is_empty() {
+                return None;
+            }
+            let mut ok = true;
+            if shared {
+                for p in now.iter().filter(|p| !known.iter().any(|k| Arc::ptr_eq(k, p))) {
+                    let (kind, host, port) = told(p);
+                    ok &= sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_ok();
+                    if !matches!(p.way, Way::Remote(..)) {
+                        p.set(Status::On);
+                        up.insert(who(p));
+                    }
+                }
+            }
+            for p in known.iter().filter(|k| !now.iter().any(|p| Arc::ptr_eq(k, p))) {
+                let me = who(p);
+                if shared && up.remove(&me) {
+                    let (kind, host, port) = told(p);
+                    ok &= sess.send(ToAgent::TunnelMore { add: false, kind, host, port }).is_ok();
+                }
+                retry.remove(&me);
+                for id in owner.iter().filter(|(_, o)| **o == me).map(|(id, _)| *id).collect::<Vec<_>>() {
+                    owner.remove(&id);
+                    asking.remove(&id);
+                    ended_here.remove(&id);
+                    ended_there.remove(&id);
+                    if writers.remove(&id).is_some() {
+                        ok &= sess.send(ToAgent::PortClose { id }).is_ok();
+                    }
+                }
+            }
+            // (No screen here: said after what the connection is for, the agent's first word.)
+            if !std::mem::replace(&mut paused, true) {
+                ok &= sess.send(ToAgent::Pause(true)).is_ok();
+            }
+            if shared {
+                known = now;
+            }
+            if !ok {
+                return Some(last_words(rx, session));
+            }
         }
         if pinged.elapsed() > PING {
             pinged = Instant::now();
@@ -491,29 +672,52 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
                 return Some(last_words(rx, session));
             }
         }
+        // A port there that was not opened is asked for again.
+        for p in &known {
+            if retry.get(&who(p)).is_some_and(|at| Instant::now() >= *at) {
+                retry.remove(&who(p));
+                let (kind, host, port) = told(p);
+                if sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_err() {
+                    return Some(last_words(rx, session));
+                }
+            }
+        }
         let e = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(e) => e,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // (Looked at now and then also without word of a change.)
+                synced = false;
+                continue;
+            }
             Err(_) => return None,
         };
         let sent = match e {
-            Event::Accepted(s) => {
-                let Way::Local(host, port) = way else { continue };
+            Event::Changed => {
+                synced = false;
+                Ok(())
+            }
+            Event::Accepted(p, s) => {
+                let Way::Local(host, port) = &p.way else { continue };
+                if !known.iter().any(|k| Arc::ptr_eq(k, &p)) {
+                    continue;
+                }
                 let id = *next;
                 *next = next.wrapping_add(1) & !ACCEPTED;
                 if !carry(id, s, &mut writers) {
                     continue;
                 }
+                owner.insert(id, who(&p));
                 sess.send(ToAgent::PortOpen { id, host: host.clone(), port: *port })
             }
-            Event::Asked(mut s, asked, host, port) => {
-                if writers.len() + asking.len() >= MOST_OPEN {
+            Event::Asked(p, mut s, asked, host, port) => {
+                if writers.len() + asking.len() >= MOST_OPEN || !known.iter().any(|k| Arc::ptr_eq(k, &p)) {
                     socks::answer(&mut s, asked, false);
                     continue;
                 }
                 let id = *next;
                 *next = next.wrapping_add(1) & !ACCEPTED;
                 asking.insert(id, (s, asked));
+                owner.insert(id, who(&p));
                 sess.send(ToAgent::PortOpen { id, host, port })
             }
             // (Of a connection an earlier session carried, whose number may be used again.)
@@ -535,11 +739,13 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
             Event::Eof(_, id) if half && writers.contains_key(&id) => {
                 // (The other way had ended: all of it is over, said in that order.)
                 writers.remove(&id);
+                owner.remove(&id);
                 ended_here.remove(&id);
                 sess.send(ToAgent::PortEof { id }).and_then(|()| sess.send(ToAgent::PortClose { id }))
             }
             Event::Eof(_, id) | Event::Closed(_, id) => {
                 writers.remove(&id);
+                owner.remove(&id);
                 ended_here.remove(&id);
                 ended_there.remove(&id);
                 sess.send(ToAgent::PortClose { id })
@@ -551,6 +757,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
                     ended_there.insert(id);
                     Ok(())
                 } else if writers.remove(&id).is_some() {
+                    owner.remove(&id);
                     sess.send(ToAgent::PortClose { id })
                 } else {
                     Ok(())
@@ -560,6 +767,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
                 Some(w) if data.len() <= MOST_PIECE && w.try_send(data).is_ok() => Ok(()),
                 Some(_) => {
                     writers.remove(&id);
+                    owner.remove(&id);
                     ended_here.remove(&id);
                     ended_there.remove(&id);
                     sess.send(ToAgent::PortClose { id })
@@ -572,6 +780,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
                     if socks::answer(&mut s, asked, true) && carry(id, s, &mut writers) {
                         Ok(())
                     } else {
+                        owner.remove(&id);
                         sess.send(ToAgent::PortClose { id })
                     }
                 }
@@ -579,6 +788,7 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
             },
             Event::Net(_, Ev::Net(ToClient::PortClosed { id } | ToClient::PortOpened { id, ok: false, .. })) => {
                 writers.remove(&id);
+                owner.remove(&id);
                 ended_here.remove(&id);
                 ended_there.remove(&id);
                 if let Some((mut s, asked)) = asking.remove(&id) {
@@ -586,35 +796,59 @@ fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bo
                 }
                 Ok(())
             }
+            // (Said for the one forward of an agent that carries one; refused for all else.)
             Event::Net(_, Ev::Net(ToClient::PortListening { ok: true, .. })) => {
-                set(status, Status::On);
+                known.iter().for_each(|p| p.set(Status::On));
                 Ok(())
             }
             Event::Net(_, Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(if for_good(&text) { Lost::Ended(text) } else { Lost::Refused(text) }),
-            Event::Net(_, Ev::Net(ToClient::Error(why))) if for_good(&why) => return Some(Lost::Ended(why)),
-            // Someone connected to the port there: a connection from here to where it leads.
-            Event::Net(_, Ev::Net(ToClient::PortAccepted { id })) => {
-                let Way::Remote(host, port) = way else { continue };
-                if writers.len() >= MOST_OPEN {
-                    sess.send(ToAgent::PortClose { id })
-                } else {
-                    let (conn, wrx) = Conn::new(counted);
-                    let (credit, wrote) = (conn.credit.clone(), wrote(id));
-                    let resets = half.then(|| conn.ended.clone());
-                    writers.insert(id, conn);
-                    let (host, port, tx) = (host.clone(), *port, tx.clone());
-                    // What comes for it meanwhile waits for the connection to be made.
-                    std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
-                        Some((reading, s)) => {
-                            std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
-                            write_out(s, wrx, resets, wrote);
-                        }
-                        None => {
-                            let _ = tx.send(Event::Closed(session, id));
-                        }
-                    });
-                    Ok(())
+            Event::Net(_, Ev::Net(ToClient::PortListening2 { port, ok, text })) => {
+                // (Of those of that port, the one that waits for the answer.)
+                let waits = |p: &&Arc<Part>| matches!(p.way, Way::Remote(..)) && p.port == port && !up.contains(&who(p)) && !retry.contains_key(&who(p));
+                if let Some(p) = known.iter().find(waits) {
+                    if ok {
+                        p.set(Status::On);
+                        up.insert(who(p));
+                    } else {
+                        // Asked for again in a while: what holds it there may let it go.
+                        p.set(Status::Failed(text));
+                        retry.insert(who(p), Instant::now() + AGAIN / 2);
+                    }
                 }
+                Ok(())
+            }
+            Event::Net(_, Ev::Net(ToClient::Error(why))) if for_good(&why) => return Some(Lost::Ended(why)),
+            // Someone connected to a port there: a connection from here to where it leads.
+            Event::Net(_, Ev::Net(ToClient::PortAccepted2 { id, .. } | ToClient::PortAccepted { id })) if writers.len() >= MOST_OPEN => sess.send(ToAgent::PortClose { id }),
+            Event::Net(_, Ev::Net(m @ (ToClient::PortAccepted2 { .. } | ToClient::PortAccepted { .. }))) => {
+                let (id, of) = match m {
+                    ToClient::PortAccepted2 { id, port } => (id, known.iter().find(|p| matches!(p.way, Way::Remote(..)) && p.port == port)),
+                    ToClient::PortAccepted { id } => (id, known.iter().find(|p| matches!(p.way, Way::Remote(..)))),
+                    _ => continue,
+                };
+                let Some((p, Way::Remote(host, port))) = of.map(|p| (p, &p.way)) else {
+                    if sess.send(ToAgent::PortClose { id }).is_err() {
+                        return Some(last_words(rx, session));
+                    }
+                    continue;
+                };
+                let (conn, wrx) = Conn::new(counted);
+                let (credit, wrote) = (conn.credit.clone(), wrote(id));
+                let resets = half.then(|| conn.ended.clone());
+                writers.insert(id, conn);
+                owner.insert(id, who(p));
+                let (host, port, tx) = (host.clone(), *port, tx.clone());
+                // What comes for it meanwhile waits for the connection to be made.
+                std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
+                    Some((reading, s)) => {
+                        std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
+                        write_out(s, wrx, resets, wrote);
+                    }
+                    None => {
+                        let _ = tx.send(Event::Closed(session, id));
+                    }
+                });
+                Ok(())
             }
             Event::Net(_, Ev::Net(_)) => Ok(()),
             Event::Net(_, Ev::Closed(why)) => return Some(Lost::Gone(why)),
@@ -835,7 +1069,9 @@ pub struct Ports {
     /// Ports opened here for the viewer (closed with this), and who connected to them since
     /// the last pump.
     listening: Vec<Listening>,
-    accepted: Option<(mpsc::SyncSender<TcpStream>, Receiver<TcpStream>)>,
+    accepted: Option<(mpsc::SyncSender<(u16, TcpStream)>, Receiver<(u16, TcpStream)>)>,
+    /// The viewer carries several forwards here: who connected is told with the port (`PortAccepted2`).
+    shared: bool,
     /// How many connected to them so far: each one's number comes from it.
     came: u32,
     /// The viewer takes the end of one way of a connection alone (`ToClient::PortEof`).
@@ -1006,7 +1242,7 @@ impl Ports {
                         continue;
                     };
                     // (More than wait to be seen to are turned away.)
-                    match tx.try_send(s) {
+                    match tx.try_send((port, s)) {
                         Err(mpsc::TrySendError::Disconnected(_)) => return,
                         _ => wake.iter().for_each(|w| w()),
                     }
@@ -1018,7 +1254,7 @@ impl Ports {
     }
 
     /// Someone connected to a port opened here: carried as a connection of its own number.
-    fn accept(&mut self, s: TcpStream) -> Option<ToClient> {
+    fn accept(&mut self, port: u16, s: TcpStream) -> Option<ToClient> {
         if self.full() {
             return None;
         }
@@ -1037,7 +1273,7 @@ impl Ports {
             })
             .ok()?;
         self.open.insert(id, conn);
-        Some(ToClient::PortAccepted { id })
+        Some(if self.shared { ToClient::PortAccepted2 { id, port } } else { ToClient::PortAccepted { id } })
     }
 
     /// What the viewer sent on `id`, for its connection here; the connection's end, to tell the
@@ -1086,6 +1322,16 @@ impl Ports {
         }
     }
 
+    /// Closes `port`, opened here for the viewer (who connected to it stays connected).
+    pub fn unlisten(&mut self, port: u16) {
+        self.listening.retain(|l| l.1 != port);
+    }
+
+    /// The viewer carries several forwards on this connection, from now on.
+    pub fn shares(&mut self) {
+        self.shared = true;
+    }
+
     /// The viewer counts what is written, as this side does, on connections made from now on.
     pub fn counts(&mut self) {
         self.counted = true;
@@ -1099,9 +1345,9 @@ impl Ports {
     /// What the connections read, up to about `most` bytes this turn, so the screen keeps its share.
     pub fn pump(&mut self, most: usize) -> Vec<ToClient> {
         self.more = false;
-        let came: Vec<TcpStream> = self.accepted.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
+        let came: Vec<(u16, TcpStream)> = self.accepted.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
         // Told of before anything it sent.
-        let mut out: Vec<ToClient> = came.into_iter().filter_map(|s| self.accept(s)).collect();
+        let mut out: Vec<ToClient> = came.into_iter().filter_map(|(port, s)| self.accept(port, s)).collect();
         let Some((_, rx)) = self.events.as_ref() else { return out };
         let mut size = 0;
         while size < most {
@@ -1198,6 +1444,45 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");
             std::thread::sleep(Duration::from_millis(200));
         }
+        // Forwards to one computer share one session: they come and go on it, and the last
+        // one's end is its end.
+        std::thread::sleep(Duration::from_millis(600));
+        let before = OPENED.load(Ordering::Relaxed);
+        let (a, b, far2) = (free(), free(), free());
+        let one = open_to(target(), a, Way::Local("127.0.0.1".into(), there)).unwrap();
+        on(&one);
+        let two = open_to(target(), b, Way::Socks).unwrap();
+        let three = open_to(target(), far2, Way::Remote("127.0.0.1".into(), there)).unwrap();
+        on(&two);
+        on(&three);
+        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 1, "one session for the three");
+        echoes(TcpStream::connect(("127.0.0.1", a)).unwrap());
+        echoes(TcpStream::connect(("127.0.0.1", far2)).unwrap());
+        // One that leaves takes its port there along; the others go on.
+        drop(three);
+        let since = Instant::now();
+        while TcpStream::connect(("127.0.0.1", far2)).is_ok() {
+            assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(one);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(TcpStream::connect(("127.0.0.1", a)).is_err(), "the port here stayed open");
+        let mut c = TcpStream::connect(("127.0.0.1", b)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1]).unwrap();
+        c.write_all(&there.to_be_bytes()).unwrap();
+        let mut said = [0u8; 12];
+        c.read_exact(&mut said).unwrap();
+        assert_eq!((said[1], said[3]), (0, 0), "the proxy went on");
+        echoes(c);
+        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 1, "still the one session");
+        drop(two);
+        std::thread::sleep(Duration::from_millis(900));
+        let again = open_to(target(), free(), Way::Socks).unwrap();
+        on(&again);
+        assert_eq!(OPENED.load(Ordering::Relaxed) - before, 2, "a new session after the last one left");
+        drop(again);
         // A side slow to take what comes makes the other wait: nothing is lost, either way.
         let slow = TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_port = slow.local_addr().unwrap().port();

@@ -83,7 +83,7 @@ pub fn needed(m: &ToAgent) -> Option<u8> {
         ToAgent::Audio(true) | ToAgent::Call(true) | ToAgent::Voice(_) => SOUND,
         ToAgent::TermOpen { .. } | ToAgent::TermInput { .. } | ToAgent::TermResize { .. } => TERMINAL,
         ToAgent::Host { act, .. } if *act != crate::hostctl::QUERY => POWER,
-        ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::Tunnel { .. } => PORTS,
+        ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } => PORTS,
         _ => return None,
     })
 }

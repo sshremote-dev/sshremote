@@ -83,6 +83,9 @@ pub const CAN_TUNNELS: u32 = 64;
 /// It counts what is written on a forwarded connection (`PortWindow`), so that a side slow to
 /// take what comes makes the other wait, not lose the connection.
 pub const CAN_WINDOWS: u32 = 128;
+/// It carries several forwards on one connection (`ToAgent::TunnelMore`), and takes a viewer
+/// that says at the door that it only forwards (no screen is opened for it).
+pub const CAN_SHARED: u32 = 256;
 
 /// `ToAgent::Tunnel`'s kinds: a port at the viewer that leads to `host`:`port` there, a port
 /// `port` there that leads to the viewer's, and a SOCKS proxy at the viewer that goes out there.
@@ -332,6 +335,15 @@ pub enum ToAgent {
     PortWindow {
         id: u32,
         add: u32,
+    },
+    /// One more forward on this connection, or one fewer (`add` false): as `Tunnel`, for an
+    /// agent with `CAN_SHARED`. A port opened there is answered with `PortListening2`, and its
+    /// connections come as `PortAccepted2`.
+    TunnelMore {
+        add: bool,
+        kind: u8,
+        host: String,
+        port: u16,
     },
     /// This connection only forwards (`TUNNEL_*`): no screen is sent on it, and the person at
     /// the computer is told what it does. `TUNNEL_REMOTE` also opens `port` on the computer
@@ -714,6 +726,17 @@ pub enum ToClient {
     PortWindow {
         id: u32,
         add: u32,
+    },
+    /// Whether `port`, asked for with `ToAgent::TunnelMore`, was opened on the computer.
+    PortListening2 {
+        port: u16,
+        ok: bool,
+        text: String,
+    },
+    /// Someone connected to `port`, opened with `ToAgent::TunnelMore`: as `PortAccepted`.
+    PortAccepted2 {
+        id: u32,
+        port: u16,
     },
     /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
     PortListening {
@@ -1103,6 +1126,13 @@ impl ToAgent {
                 b.extend_from_slice(&add.to_le_bytes());
                 68
             }
+            ToAgent::TunnelMore { add, kind, host, port } => {
+                b.push(*add as u8);
+                b.push(*kind);
+                b.extend_from_slice(&port.to_le_bytes());
+                b.extend_from_slice(host.as_bytes());
+                69
+            }
             ToAgent::Tunnel { kind, host, port } => {
                 b.push(*kind);
                 b.extend_from_slice(&port.to_le_bytes());
@@ -1226,6 +1256,7 @@ impl ToAgent {
             42 => ToAgent::PortClose { id: c.u32()? },
             67 => ToAgent::PortEof { id: c.u32()? },
             68 => ToAgent::PortWindow { id: c.u32()?, add: c.u32()? },
+            69 => ToAgent::TunnelMore { add: c.u8()? != 0, kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             66 => ToAgent::Tunnel { kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             39 => {
                 let batch = c.str()?;
@@ -1578,6 +1609,17 @@ impl ToClient {
                 b.extend_from_slice(&add.to_le_bytes());
                 153
             }
+            ToClient::PortListening2 { port, ok, text } => {
+                b.extend_from_slice(&port.to_le_bytes());
+                b.push(*ok as u8);
+                b.extend_from_slice(text.as_bytes());
+                154
+            }
+            ToClient::PortAccepted2 { id, port } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                b.extend_from_slice(&port.to_le_bytes());
+                155
+            }
             ToClient::PortListening { ok, text } => {
                 b.push(*ok as u8);
                 b.extend_from_slice(text.as_bytes());
@@ -1828,6 +1870,8 @@ impl ToClient {
             132 => ToClient::PortClosed { id: c.u32()? },
             152 => ToClient::PortEof { id: c.u32()? },
             153 => ToClient::PortWindow { id: c.u32()?, add: c.u32()? },
+            154 => ToClient::PortListening2 { port: c.u16()?, ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
+            155 => ToClient::PortAccepted2 { id: c.u32()?, port: c.u16()? },
             151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             150 => ToClient::PortAccepted { id: c.u32()? },
             129 => {
@@ -1959,6 +2003,7 @@ mod tests {
             ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: "localhost".into(), port: 8080 },
             ToAgent::PortEof { id: 2 },
             ToAgent::PortWindow { id: 2, add: 4096 },
+            ToAgent::TunnelMore { add: true, kind: TUNNEL_REMOTE | TUNNEL_COUNTS, host: String::new(), port: 8081 },
             ToAgent::PasteFiles { batch: "3".into(), names: vec!["a.txt".into(), "photos".into()] },
         ]
     }
@@ -2031,6 +2076,8 @@ mod tests {
             ToClient::PortAccepted { id: 0x8000_0001 },
             ToClient::PortEof { id: 2 },
             ToClient::PortWindow { id: 2, add: 4096 },
+            ToClient::PortListening2 { port: 8081, ok: false, text: "taken".into() },
+            ToClient::PortAccepted2 { id: 0x8000_0002, port: 8081 },
             ToClient::ClipFiles(vec![ClipFile { path: "C:/a.txt".into(), size: 5, dir: false }, ClipFile { path: "/home/x/photos".into(), size: 1 << 33, dir: true }]),
             ToClient::Monitors {
                 list: vec![

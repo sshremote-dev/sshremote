@@ -299,6 +299,22 @@ fn shown_dest(host: &str, port: u16) -> String {
     format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
 }
 
+/// What the forwards a viewer said it carries are, for the person at the screen: the network
+/// when one is a proxy, else where the first few lead.
+fn uses_of(declared: &[(u8, String)]) -> Option<String> {
+    if declared.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
+        return Some(crate::chat::NETWORK.into());
+    }
+    let mut dests: Vec<&str> = Vec::new();
+    for (_, d) in declared {
+        if !dests.contains(&d.as_str()) {
+            dests.push(d);
+        }
+    }
+    let more = if dests.len() > 3 { ", \u{2026}" } else { "" };
+    (!dests.is_empty()).then(|| format!("{}{more}", dests[..dests.len().min(3)].join(", ")))
+}
+
 /// What a request refused for `why` is answered with.
 fn refused(m: &ToAgent, why: &str) -> Vec<ToClient> {
     let why = why.to_string();
@@ -314,7 +330,7 @@ fn refused(m: &ToAgent, why: &str) -> Vec<ToClient> {
         ToAgent::FileStart { id, .. } | ToAgent::FileResume { id, .. } | ToAgent::FileEnd { id } => vec![ToClient::FileDone { id: *id, ok: false, text: why }],
         ToAgent::FileOp { .. } => vec![ToClient::OpDone { ok: false, text: why }],
         ToAgent::PortOpen { id, .. } => vec![ToClient::PortOpened { id: *id, ok: false, text: why }],
-        ToAgent::Tunnel { .. } => vec![ToClient::PortListening { ok: false, text: why }],
+        ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } => vec![ToClient::PortListening { ok: false, text: why }],
         _ => Vec::new(),
     }
 }
@@ -664,6 +680,7 @@ fn serve_with(
         | crate::proto::CAN_TEXT
         | crate::proto::CAN_TUNNELS
         | crate::proto::CAN_WINDOWS
+        | crate::proto::CAN_SHARED
         | if screens.adds() { crate::proto::CAN_SCREENS } else { 0 }
         | if screens.adds_with_helper() { crate::proto::CAN_SCREENS_WITH_HELPER } else { 0 }
         | if printer { crate::proto::CAN_PRINT } else { 0 }
@@ -846,6 +863,8 @@ fn serve_with(
     let (mut port_use, mut more_than_ports, mut told_uses): (Option<String>, bool, Option<String>) = (None, false, None);
     // What the viewer said the connection is for (`ToAgent::Tunnel`).
     let mut tunnel: Option<u8> = None;
+    // The forwards a viewer that carries several on this connection has said (`TunnelMore`).
+    let mut declared: Vec<(u8, String)> = Vec::new();
     let mut call: Option<Call> = None;
     let mut typed = Typed::default();
     // A program started for the viewer, until its window is found and shown alone: one this
@@ -986,7 +1005,7 @@ fn serve_with(
                 }
                 _ => None,
             };
-            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::PortWindow { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::PortWindow { .. } | ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
                 // A connection that said it only forwards gave the screen up: nothing else is
                 // done for it (but ending it, which the computer's side asks).
                 if tunnel.is_some() && !matches!(m, ToAgent::End(_)) {
@@ -994,7 +1013,7 @@ fn serve_with(
                 }
                 more_than_ports = true;
             }
-            if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. }) {
+            if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. }) {
                 let _ = chat.notice(allowed);
             }
             match m {
@@ -1068,7 +1087,7 @@ fn serve_with(
                     let dest = shown_dest(&host, port);
                     let refused = ports.open(id, host, port);
                     // (Through a proxy it is the network, wherever each connection goes.)
-                    if refused.is_none() && tunnel != Some(crate::proto::TUNNEL_SOCKS) {
+                    if refused.is_none() && tunnel != Some(crate::proto::TUNNEL_SOCKS) && declared.is_empty() {
                         port_use = Some(dest);
                     }
                     if let Some(m) = refused {
@@ -1087,6 +1106,46 @@ fn serve_with(
                     }
                 }
                 ToAgent::PortWindow { id, add } => ports.window(id, add),
+                ToAgent::TunnelMore { add, kind, host, port } => {
+                    if kind & crate::proto::TUNNEL_COUNTS != 0 {
+                        ports.counts();
+                    }
+                    let kind = kind & !crate::proto::TUNNEL_COUNTS;
+                    let shown = match kind {
+                        crate::proto::TUNNEL_LOCAL => shown_dest(&host, port),
+                        crate::proto::TUNNEL_SOCKS => crate::chat::NETWORK.to_string(),
+                        crate::proto::TUNNEL_REMOTE => shown_dest("localhost", port),
+                        _ => continue,
+                    };
+                    // Only forwards on it from now on, as after `Tunnel`.
+                    tunnel = Some(kind);
+                    ports.halves();
+                    ports.shares();
+                    screen.paused = true;
+                    _plain = None;
+                    if cap.name() != "none" {
+                        held.release(cap.as_mut());
+                        *cap = Box::new(capture::NoScreen(String::new()));
+                    }
+                    let at = declared.iter().position(|d| d.0 == kind && d.1 == shown);
+                    if !add {
+                        if kind == crate::proto::TUNNEL_REMOTE {
+                            ports.unlisten(port);
+                        }
+                        at.map(|i| declared.remove(i));
+                    } else if kind == crate::proto::TUNNEL_REMOTE && at.is_some() {
+                        send(enc, &ToClient::PortListening2 { port, ok: false, text: format!("127.0.0.1:{port}: already opened through this connection") }).map_err(io_err)?;
+                    } else if declared.len() < 64 {
+                        let opened = if kind == crate::proto::TUNNEL_REMOTE { ports.listen(port) } else { Ok(()) };
+                        if kind == crate::proto::TUNNEL_REMOTE {
+                            send(enc, &ToClient::PortListening2 { port, ok: opened.is_ok(), text: opened.clone().err().unwrap_or_default() }).map_err(io_err)?;
+                        }
+                        if opened.is_ok() {
+                            declared.push((kind, shown));
+                        }
+                    }
+                    port_use = uses_of(&declared);
+                }
                 ToAgent::Tunnel { kind, host, port } => {
                     if kind & crate::proto::TUNNEL_COUNTS != 0 {
                         ports.counts();
@@ -1620,6 +1679,7 @@ fn serve_with(
                     // viewer closes it for good (until it is started anew).
                     if tunnel.take().is_some() {
                         port_use = None;
+                        declared.clear();
                         let why = crate::grant::refusal(crate::grant::PORTS);
                         send(enc, &ToClient::PortListening { ok: false, text: why }).map_err(io_err)?;
                     }
