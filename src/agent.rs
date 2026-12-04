@@ -864,7 +864,9 @@ fn serve_with(
     let mut gone_early = false;
     if chat.to_tell {
         enc.flush().map_err(io_err)?;
-        let until = Instant::now() + Duration::from_millis(500);
+        // (Every viewer says something as soon as it has the hello: the wait ends with that,
+        // and is long only for a link that slow.)
+        let until = Instant::now() + Duration::from_millis(1500);
         loop {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Heard::Msg(m, n)) => {

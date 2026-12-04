@@ -159,6 +159,9 @@ struct Conn<T> {
     /// The other side said that it sends no more (also when the empty piece that says so to
     /// the writer found no room): what is closed after that ended well.
     ended: Arc<AtomicBool>,
+    /// Bytes handed to its writer and not yet written (kept at the agent, which holds a
+    /// viewer to its window by it).
+    waiting: Arc<AtomicUsize>,
 }
 
 impl<T> Conn<T> {
@@ -167,7 +170,7 @@ impl<T> Conn<T> {
         // What waits to be written is bounded: a connection that takes nothing is closed,
         // where the other side does not wait for it.
         let (w, rx) = mpsc::sync_channel(if counted { WINDOW / LEAST + 8 } else { WAITING });
-        (Conn { w, credit: Credit::new(counted), ended: Arc::default() }, rx)
+        (Conn { w, credit: Credit::new(counted), ended: Arc::default(), waiting: Arc::default() }, rx)
     }
 
     fn try_send(&self, piece: T) -> Result<(), mpsc::TrySendError<T>> {
@@ -920,11 +923,12 @@ impl Ports {
     }
 
     /// What is written to connection `id` here, told to a viewer that counts it.
-    fn wrote(&mut self, id: u32) -> impl FnMut(Option<usize>) + Send + 'static + use<> {
+    fn wrote(&mut self, id: u32, waiting: Arc<AtomicUsize>) -> impl FnMut(Option<usize>) + Send + 'static + use<> {
         let counted = self.counted;
         let (tx, mut sum) = (self.teller(), 0);
         move |n: Option<usize>| match n {
             Some(n) => {
+                waiting.fetch_sub(n.min(waiting.load(Ordering::Relaxed)), Ordering::Relaxed);
                 sum += n.max(LEAST);
                 if counted && sum >= WINDOW / 4 {
                     let _ = tx(ToClient::PortWindow { id, add: std::mem::take(&mut sum) as u32 });
@@ -948,7 +952,7 @@ impl Ports {
             return Some(ToClient::PortOpened { id, ok: false, text: n!("too many connections at once").into() });
         }
         let (conn, wrx) = Conn::new(self.counted);
-        let (credit, wrote) = (conn.credit.clone(), self.wrote(id));
+        let (credit, wrote) = (conn.credit.clone(), self.wrote(id, conn.waiting.clone()));
         // (A viewer that counts says when a way ends before it closes: one that does not may
         // close what ended well without a word.)
         let resets = self.counted.then(|| conn.ended.clone());
@@ -1021,7 +1025,7 @@ impl Ports {
         self.came = self.came.wrapping_add(1);
         let id = ACCEPTED | self.came;
         let (conn, wrx) = Conn::new(self.counted);
-        let (credit, wrote) = (conn.credit.clone(), self.wrote(id));
+        let (credit, wrote) = (conn.credit.clone(), self.wrote(id, conn.waiting.clone()));
         let resets = self.counted.then(|| conn.ended.clone());
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
@@ -1041,13 +1045,16 @@ impl Ports {
     pub fn data(&mut self, id: u32, data: Vec<u8>) -> Option<ToClient> {
         let w = self.open.get(&id)?;
         // A piece larger than the viewer sends, or more than the session may have waiting.
-        // (Where both sides count, each connection's window bounds it.)
-        let most = if self.counted { MOST_OPEN * WINDOW } else { MOST_WRITING };
-        if data.len() > MOST_PIECE || self.writing.load(Ordering::Relaxed) + data.len() > most {
+        // Where both sides count, a connection is held to its window (and a piece more: one
+        // may be on its way as the window fills), and many may each fill theirs.
+        let most = if self.counted { MOST_WRITING * 4 } else { MOST_WRITING };
+        let over = self.counted && w.waiting.load(Ordering::Relaxed) + data.len() > WINDOW + MOST_PIECE;
+        if over || data.len() > MOST_PIECE || self.writing.load(Ordering::Relaxed) + data.len() > most {
             self.open.remove(&id);
             return Some(ToClient::PortClosed { id });
         }
         self.writing.fetch_add(data.len(), Ordering::Relaxed);
+        w.waiting.fetch_add(data.len(), Ordering::Relaxed);
         // One that takes nothing, or whose writing ended (it closed after it sent no more).
         match w.try_send(Piece(data, self.writing.clone())) {
             Err(_) => {

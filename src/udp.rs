@@ -388,22 +388,31 @@ impl Inner {
         // little faster, so the window stays the limit).
         let rate = st.srtt.filter(|_| st.cwnd > BURST).map(|rtt| st.cwnd * 1.25 / rtt.as_secs_f64().max(1e-4));
         st.tokens = match rate {
-            Some(r) => ((st.tokens.0 + r * now.duration_since(st.tokens.1).as_secs_f64()).min(BURST), now),
+            // (A timer that woke late, as a system with coarse ticks does, sends what the time
+            // since earned: more than a burst, never much more.)
+            Some(r) => {
+                let earned = r * now.duration_since(st.tokens.1).as_secs_f64();
+                ((st.tokens.0 + earned).min(BURST.max(earned.min(BURST * 4.0))), now)
+            }
             None => (BURST, now),
         };
-        st.pace_due = None;
+        let was_due = st.pace_due.take();
         while st.flight.len().saturating_sub(st.lost.len()) < limit {
+            if st.lost.is_empty() && st.queue.is_empty() {
+                break;
+            }
             if let Some(r) = rate
                 && st.tokens.0 < 1.0
             {
-                if st.lost.is_empty() && st.queue.is_empty() {
-                    break;
+                // The timers send on when the next may go (woken if they sleep past it).
+                let due = now + Duration::from_secs_f64((1.0 - st.tokens.0) / r);
+                st.pace_due = Some(due);
+                if was_due.is_none_or(|was| due < was) {
+                    self.timer.notify_all();
                 }
-                // The timers send on when the next may go.
-                st.pace_due = Some(now + Duration::from_secs_f64((1.0 - st.tokens.0) / r));
-                self.timer.notify_all();
                 break;
             }
+            // (Taken only for a packet that goes out.)
             st.tokens.0 -= 1.0;
             if let Some(seq) = st.lost.pop_first() {
                 if let Some(data) = st.flight.get(&seq).map(|s| s.data.clone()) {

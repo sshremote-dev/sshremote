@@ -172,20 +172,22 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let address = address.filter(|_| !tunnels.is_empty()).ok_or(USAGE)?;
     // An ID alone is the computer by that ID, through the usual relay.
     let digits: String = address.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
-    let address = if digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()) { by_id(&digits) } else { address };
+    // (As long as an ID may be; one given with a relay is written as the window writes it.)
+    let address = if (6..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        by_id(&digits)
+    } else if let Some(rest) = address.strip_prefix("sshremote://") {
+        if rest.contains('@') { crate::computers::canonical(&address) } else { by_id(rest.trim_end_matches('/')) }
+    } else {
+        address
+    };
     // (As the window hands a password over: not on a command line others can read.)
     if let Some(p) = std::env::var_os(crate::PASSWORD_VAR) {
         GIVEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| p.to_string_lossy().into_owned());
         // SAFETY: read and removed while the command line is read, before other threads start.
         unsafe { std::env::remove_var(crate::PASSWORD_VAR) };
     }
-    for t in &tunnels {
-        if let Err(e) = start(&address, ssh_port, t) {
-            stop_others(&address, &[]);
-            return Err(e);
-        }
-    }
-    // Stopped from outside, the forwards are closed first (their ssh would go on without it).
+    // Stopped from outside, the forwards are closed first (their ssh would go on without it);
+    // a signal the command was started to ignore (nohup) stays ignored.
     #[cfg(unix)]
     {
         extern "C" fn stopped(_: libc::c_int) {
@@ -193,13 +195,30 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: the handler only stores to an atomic.
-            unsafe { libc::signal(sig, stopped as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+            unsafe {
+                if libc::signal(sig, stopped as extern "C" fn(libc::c_int) as libc::sighandler_t) == libc::SIG_IGN {
+                    libc::signal(sig, libc::SIG_IGN);
+                }
+            }
+        }
+    }
+    // (One by ID says that it ends as its thread sees it closed: given the moment for it.)
+    let close = |address: &str| {
+        stop_others(address, &[]);
+        if address.starts_with("sshremote://") {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+    };
+    for t in &tunnels {
+        if let Err(e) = start(&address, ssh_port, t) {
+            close(&address);
+            return Err(e);
         }
     }
     let mut said: Vec<Option<(State, bool)>> = vec![None; tunnels.len()];
     loop {
         if STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
-            stop_others(&address, &[]);
+            close(&address);
             return Ok(());
         }
         let mut left = false;
@@ -209,6 +228,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if matches!(now, State::Failed(_)) && was.as_ref().is_none_or(|w| !matches!(w.0, State::Failed(_))) {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 now = state(&address, t);
+            }
+            // (Stopped meanwhile: ssh ended with it, which is no failure to tell of.)
+            if STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
             }
             // One through ssh that failed has ended; one by ID tries again unless it is over.
             let again = tries_again(&address, t);
@@ -227,8 +250,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 *was = Some((now, again));
             }
         }
+        if STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
         if !left {
-            stop_others(&address, &[]);
+            close(&address);
             return Err("no tunnel is left open".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
