@@ -157,6 +157,10 @@ usage: sshremote                       open the window: connect screen, recent h
        sshremote here                  how others reach this computer: its name, addresses and ID
        sshremote find                  computers on this network with remote access on
        sshremote wake MAC|ADDRESS      wake a computer by its network card (Wake-on-LAN)
+       sshremote tunnel ADDRESS [-p SSH-PORT] [--password P] -L PORT:HOST:PORT | -R PORT:HOST:PORT | -D PORT ...
+                                  port forwards through an SSH computer or one reached by its ID, until
+                                  stopped: a port here that leads there (-L), one there that leads here
+                                  (-R), a SOCKS proxy here (-D); by ID with its saved password or P
        sshremote web [--listen ADDR] [--password-file F] [--relay HOST] [--id-only]
                                   terminals in a browser: this computer and its ~/.ssh/config hosts,
                                   and computers by ID (--id-only: those alone, no SSH or sign-in)
@@ -620,6 +624,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "tunnel" => tunnels::cli(&args[1..]),
         "wake" => {
             let what = args.get(1).ok_or("usage: sshremote wake MAC | ADDRESS")?;
             let mac = if lan::parse_mac(what).is_some() { what.clone() } else { computers::get(what).map(|c| c.mac).filter(|m| !m.is_empty()).ok_or("no hardware address is known for it")? };

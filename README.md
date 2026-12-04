@@ -528,6 +528,8 @@ sshremote sshremote://ID --password ""           # ask to come in, without a pas
 sshremote sshremote://ID --password P [--code C]
 sshremote find                     # computers nearby with remote access on
 sshremote wake MAC|ADDRESS         # Wake-on-LAN
+sshremote tunnel HOST -L 8080:localhost:80        # a port here that leads there (-R: there to here, -D PORT: SOCKS)
+sshremote tunnel 123456789 -L 13389:localhost:3389 # the same through a computer by its ID (saved password, or --password)
 ```
 
 Viewers give the lasting password, a **one-time password** (as `k7qp-2mz9`, shown beside it), or

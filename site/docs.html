@@ -115,7 +115,9 @@ sshremote remote-access proxy socks5://HOST:1080   # reach the relay through a p
 sshremote remote-access service stop # the service, kept installed
 sshremote sshremote://ID --password P [--code C]
 sshremote find                       # computers nearby with remote access on
-sshremote wake 3c:52:82:1a:2b:3c     # Wake-on-LAN</code></pre>
+sshremote wake 3c:52:82:1a:2b:3c     # Wake-on-LAN
+sshremote tunnel web1 -L 8080:localhost:80   # a port here that leads there; -R there to here, -D a SOCKS proxy
+sshremote tunnel 123456789 -D 1080   # the same through a computer by its ID</code></pre>
   <h3>Your own relay</h3>
   <p>The relay is a small program of its own, <a href="https://github.com/sshremote-dev/sshremote-relay">sshremote-relay</a>, listening on TCP 7071, and on UDP 7071 to tell computers where it sees them from (for straight paths; open both in a firewall). To run your own and keep its IDs in a file:</p>
   <pre class="cmd"><code>sshremote-relay --listen 0.0.0.0:7071 --store /var/lib/sshremote/ids.json</code></pre>

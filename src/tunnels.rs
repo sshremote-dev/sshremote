@@ -133,6 +133,74 @@ struct Run {
 
 static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
 
+/// The password given on the command line for a computer reached by its ID (`cli`), used
+/// before a saved one.
+static GIVEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// `sshremote tunnel ADDRESS ...`: the forwards asked for, kept open and their state said as it
+/// changes, until the program is stopped or none of them can come back.
+pub fn cli(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: sshremote tunnel ADDRESS [-p SSH-PORT] [--password P] -L PORT:HOST:PORT | -R PORT:HOST:PORT | -D PORT ...";
+    let (mut address, mut ssh_port, mut tunnels) = (None, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().ok_or(USAGE);
+        match a.as_str() {
+            "-p" => ssh_port = Some(value()?.parse::<u16>().map_err(|_| USAGE)?),
+            "--password" => *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(value()?.clone()),
+            "-L" | "-R" => {
+                let (port, dest) = value()?.split_once(':').ok_or(USAGE)?;
+                let kind = if a == "-L" { Kind::Local } else { Kind::Remote };
+                tunnels.push(Tunnel { kind, port: port.parse().map_err(|_| USAGE)?, dest: dest.into(), start_with_app: false });
+            }
+            "-D" => tunnels.push(Tunnel { kind: Kind::Socks, port: value()?.parse().map_err(|_| USAGE)?, dest: String::new(), start_with_app: false }),
+            _ if address.is_none() && !a.starts_with('-') => address = Some(a.clone()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let address = address.filter(|_| !tunnels.is_empty()).ok_or(USAGE)?;
+    // An ID alone is the computer by that ID, through the usual relay.
+    let digits: String = address.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+    let address = if digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()) { format!("sshremote://{digits}") } else { address };
+    // (As the window hands a password over: not on a command line others can read.)
+    if let Some(p) = std::env::var_os(crate::PASSWORD_VAR) {
+        GIVEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| p.to_string_lossy().into_owned());
+        // SAFETY: read and removed while the command line is read, before other threads start.
+        unsafe { std::env::remove_var(crate::PASSWORD_VAR) };
+    }
+    for t in &tunnels {
+        start(&address, ssh_port, t)?;
+    }
+    let mut said: Vec<Option<State>> = vec![None; tunnels.len()];
+    loop {
+        let mut left = false;
+        for (t, was) in tunnels.iter().zip(said.iter_mut()) {
+            let now = state(&address, t);
+            // One through ssh that failed has ended; one by ID tries again unless it is over.
+            let over = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.address == address && same(&r.tunnel, t) && r.over());
+            left |= match &now {
+                State::On | State::Starting => true,
+                State::Failed(_) => address.starts_with("sshremote://") && !over,
+                State::Off => false,
+            };
+            if was.as_ref() != Some(&now) {
+                match &now {
+                    State::Starting => println!("{}: opening", t.label()),
+                    State::On => println!("{}: open", t.label()),
+                    State::Failed(why) => println!("{}: {}{}", t.label(), crate::lang::tr_msg(why), if over || !address.starts_with("sshremote://") { "" } else { " (trying again)" }),
+                    State::Off => println!("{}: closed", t.label()),
+                }
+                *was = Some(now);
+            }
+        }
+        if !left {
+            stop_all();
+            return Err("no tunnel is left open".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
 /// The same forward, whatever its start setting.
 fn same(a: &Tunnel, b: &Tunnel) -> bool {
     (a.kind, a.port, &a.dest) == (b.kind, b.port, &b.dest)
@@ -243,7 +311,8 @@ impl Run {
 #[cfg(feature = "remote")]
 fn start_by_id(runs: &mut Vec<Run>, address: &str, t: &Tunnel) -> Result<(), String> {
     use crate::porttunnel::Way;
-    let password = crate::vault::get(address).ok_or(n!("Save its password first: a tunnel has nobody to ask for it."))?;
+    let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let password = given.or_else(|| crate::vault::get(address)).ok_or(n!("Save its password first: a tunnel has nobody to ask for it."))?;
     let way = match t.kind {
         Kind::Socks => Way::Socks,
         kind => {
@@ -497,5 +566,15 @@ mod tests {
         assert!(why.contains("could not be reached"), "{why}");
         stop(address, &t);
         assert_eq!(state(address, &t), State::Off);
+    }
+
+    #[test]
+    fn the_command_wants_a_computer_and_a_forward() {
+        let run = |a: &[&str]| cli(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for bad in [&[][..], &["host"], &["-L", "8080:localhost:80"], &["host", "-L", "8080"], &["host", "-D", "x"], &["host", "-L", "8080:localhost:80", "--what"]] {
+            assert!(run(bad).is_err_and(|e| e.starts_with("usage:")), "{bad:?}");
+        }
+        // What ssh would take for an option is refused before anything is started.
+        assert!(run(&["host", "-L", "8080:-oProxyCommand=x:1"]).is_err_and(|e| !e.starts_with("usage:")));
     }
 }
