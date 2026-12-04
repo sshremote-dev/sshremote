@@ -1,11 +1,10 @@
-Tunnels through a computer reached by its ID, and Remote Desktop.
+Tunnels: a command for them, and what a review of 0.33.25 found.
 
-- **There to here, and SOCKS, by ID**: a tunnel through a computer reached by its ID can now also be a port there that leads to this computer, or a SOCKS proxy here (versions 4, 4a and 5) that goes out from there; before, only a port here led there. A port there needs this version on that computer too.
-- **Told as it is from the start**: the person at that computer is told what a connection that only forwards does as soon as it comes (a port and which, or the network through their computer); before, they were told the screen was seen until the first connection went through the tunnel.
-- **Ended there stays ended**: a tunnel by ID that the person at the computer ended (also from its list of viewers) or did not let in, that sat idle longer than the computer allows, or whose saved password is not the computer's, is not opened again by itself; before, it was back a second later. One whose port right is taken away is told so and closes.
-- **The screen is let go of** by a connection that only forwards, so GNOME no longer marks the screen as shared for it.
-- **Tunnels by ID carry more**: a program that says it sends no more and then reads the answer gets it; `localhost` is tried at each of its addresses; a connection through a tunnel no longer waits up to a tenth of a second to be taken; after a reconnect, an old connection's end no longer closes a new one.
-- **Remote Desktop on a Mac** opens in Windows App: macOS took the link it was given for no URL, so nothing opened.
-- The message that Remote Desktop opened no longer stands under the title "On this network".
+- **Tunnels from the command line**: `sshremote tunnel ADDRESS -L PORT:HOST:PORT | -R PORT:HOST:PORT | -D PORT` keeps forwards open through an SSH computer or one reached by its ID (with its saved password or `--password`), saying their state as it changes.
+- **A slow side no longer breaks a connection**: when a program takes what comes through a tunnel more slowly than it arrives (a browser that pauses a film, an upload to a slow server), the sender now waits; before, the connection was closed once 4 MB waited. A large upload no longer piles up in memory. Both computers need this version for it.
+- **A port there comes back sooner** after the connection was lost: it is asked for again after ten seconds, and once more after two minutes, where it waited one to three minutes.
+- **A tunnel to a computer at its login or lock screen** keeps trying until someone signs in; it was taken for refused by the person there and ended.
+- **Someone who connects and leaves within half a second** is made known to the person at the computer all the same.
+- Start on a tunnel that waits to try again starts it at once; a tunnel that ended no longer keeps the window in the notification area as if it were up; the row of one that failed shows when it is up again.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
