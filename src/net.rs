@@ -917,6 +917,9 @@ const TEAM: u16 = 0x2000;
 const PORTS: u16 = 0x1000;
 /// Before a password, for a connection that only forwards (`PORTS`).
 pub const PORTS_MARK: char = '\u{2}';
+/// Why such a connection did not get in: the computer hung up at its first word (an older one
+/// reads the bit as part of the length and turns the exchange away).
+pub const PORTS_REFUSED: &str = "the computer hung up at a connection that only forwards";
 /// The longest ticket.
 const TICKET_MOST: usize = 0x0fff;
 const REQUEST_WORDS: &str = "sshremote request";
@@ -1148,6 +1151,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
                 // A computer that will not check a password now hangs up before the exchange.
                 return Err(if e.kind() == io::ErrorKind::UnexpectedEof && request {
                     io::Error::new(io::ErrorKind::PermissionDenied, NO_REQUESTS_OR_OLD)
+                } else if ports_asked && matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) {
+                    io::Error::new(io::ErrorKind::ConnectionRefused, PORTS_REFUSED)
                 } else if e.kind() == io::ErrorKind::UnexpectedEof {
                     io::Error::new(io::ErrorKind::ConnectionRefused, "the computer turned the call away: it is busy, or it stopped taking passwords after too many wrong ones")
                 } else {
@@ -2062,6 +2067,23 @@ mod tests {
         for h in agent.join().unwrap() {
             let _ = h.join();
         }
+    }
+
+    /// A computer older than the word at the door hangs up at it (it reads the bit as part of
+    /// the length): the viewer says so in words it can tell apart, to come again without it.
+    #[test]
+    fn a_hang_up_at_the_door_is_told_apart() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let old = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut len = [0u8; 2];
+            s.read_exact(&mut len).unwrap();
+            u16::from_le_bytes(len) & PORTS != 0
+        });
+        let e = handshake(TcpStream::connect(at).unwrap(), &format!("{PORTS_MARK}door password 1"), true, &now).err().unwrap();
+        assert!(old.join().unwrap(), "the bit was sent");
+        assert!(e.to_string().contains(PORTS_REFUSED), "{e}");
     }
 
     /// A viewer that only forwards says so with its first word, and the agent's side knows it

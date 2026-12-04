@@ -76,20 +76,32 @@ struct Parts {
 #[cfg(test)]
 static OPENED: AtomicUsize = AtomicUsize::new(0);
 
-/// The computers known to take a viewer that says at the door that it only forwards
-/// (`CAN_SHARED`), by address: kept in the settings folder as each says what it can.
-static DOORS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// Whether each computer takes a viewer that says at the door that it only forwards
+/// (`CAN_SHARED`), by address, as it last said and when: kept in the settings folder.
+static DOORS: Mutex<Option<HashMap<String, (bool, u64)>>> = Mutex::new(None);
 
-fn doors(known: &mut Option<Vec<String>>) -> &mut Vec<String> {
+/// How long a computer that did not take it is not asked again: it may be updated meanwhile
+/// (asking an older one costs a moment, it hangs up at once).
+const NOT_AGAIN_FOR: u64 = 24 * 3600;
+
+fn doors(known: &mut Option<HashMap<String, (bool, u64)>>) -> &mut HashMap<String, (bool, u64)> {
     known.get_or_insert_with(|| {
-        let text = crate::hosts::config_dir().and_then(|d| std::fs::read_to_string(d.join("ports-only.json")).ok());
-        text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let text = crate::hosts::config_dir().and_then(|d| std::fs::read_to_string(d.join("ports-only.json")).ok()).unwrap_or_default();
+        // (0.33.30-0.33.32 kept only those that take it, as a list.)
+        serde_json::from_str(&text).ok().or_else(|| serde_json::from_str::<Vec<String>>(&text).ok().map(|l| l.into_iter().map(|a| (a, (true, 0))).collect())).unwrap_or_default()
     })
 }
 
-/// Whether the computer at `address` said, some time, that it takes it.
-fn takes_door(address: &str) -> bool {
-    doors(&mut DOORS.lock().unwrap_or_else(|e| e.into_inner())).iter().any(|a| a == address)
+/// Whether the computer at `address` takes it, as it last said; None if it has not said yet,
+/// or said no a while ago.
+fn takes_door(address: &str) -> Option<bool> {
+    let said = doors(&mut DOORS.lock().unwrap_or_else(|e| e.into_inner())).get(address).copied();
+    door_verdict(said, crate::sys::now_secs())
+}
+
+fn door_verdict(said: Option<(bool, u64)>, now: u64) -> Option<bool> {
+    let (takes, at) = said?;
+    (takes || now.saturating_sub(at) < NOT_AGAIN_FOR).then_some(takes)
 }
 
 /// Keeps whether the computer at `address` takes it, as it just said (or did not take it).
@@ -100,13 +112,11 @@ pub fn learn_door(address: &str, takes: bool) {
     }
     let mut known = DOORS.lock().unwrap_or_else(|e| e.into_inner());
     let list = doors(&mut known);
-    if list.iter().any(|a| a == address) == takes {
+    // (A yes is kept as it is; a no again starts its time anew.)
+    if list.get(address).is_some_and(|k| k.0 && takes) {
         return;
     }
-    list.retain(|a| a != address);
-    if takes {
-        list.push(address.into());
-    }
+    list.insert(address.into(), (takes, crate::sys::now_secs()));
     if let (Some(dir), Ok(text)) = (crate::hosts::config_dir(), serde_json::to_string(list)) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("ports-only.json"), text);
@@ -450,11 +460,12 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
             }
         }
         all(Status::Starting);
-        // Said at the door to a computer known to take it: it opens no screen at all.
+        // Said at the door to a computer that takes it, or has not said yet whether it does:
+        // it opens no screen at all. An older one hangs up at once (no wrong password to it).
         let door = match &link.target {
             // (With a password of its own: a team ticket and a request are made otherwise.)
             crate::transport::Target::Direct { addr, password } if !plain && !password.trim().is_empty() && !password.starts_with(crate::net::TEAM_MARK) => {
-                Some((crate::access::address(&addr.id, &addr.relay), addr, password)).filter(|(a, ..)| takes_door(a))
+                Some((crate::access::address(&addr.id, &addr.relay), addr, password)).filter(|(a, ..)| takes_door(a) != Some(false))
             }
             _ => None,
         };
@@ -464,9 +475,9 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
             None => Session::open(&link.target, true),
         };
         let (mut sess, net) = match opened {
-            // (Not taken after all, an older version put back there say: once more as before,
-            // and what the computer then says it can do is kept.)
-            Err(e) if door.is_some() && !for_good(&e) && crate::net::Refusal::of(&e).is_none() => {
+            // Not taken (an older version there): at once as before, and what the computer then
+            // says it can do is kept.
+            Err(e) if door.is_some() && e.contains(crate::net::PORTS_REFUSED) => {
                 plain = true;
                 continue;
             }
@@ -1816,5 +1827,16 @@ mod tests {
         let c = Credit::new(false);
         (0..100_000).for_each(|_| c.took(CHUNK));
         assert_eq!(c.wait(CHUNK), CHUNK);
+    }
+
+    /// A computer that took the word at the door is asked with it always; one that did not, for
+    /// a day; one not heard of yet, at once.
+    #[test]
+    fn a_no_at_the_door_is_kept_a_day() {
+        let now = 10 * NOT_AGAIN_FOR;
+        assert_eq!(door_verdict(None, now), None);
+        assert_eq!(door_verdict(Some((true, 0)), now), Some(true));
+        assert_eq!(door_verdict(Some((false, now - 60)), now), Some(false));
+        assert_eq!(door_verdict(Some((false, now - NOT_AGAIN_FOR - 1)), now), None);
     }
 }
