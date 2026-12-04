@@ -388,11 +388,11 @@ impl Inner {
         // little faster, so the window stays the limit).
         let rate = st.srtt.filter(|_| st.cwnd > BURST).map(|rtt| st.cwnd * 1.25 / rtt.as_secs_f64().max(1e-4));
         st.tokens = match rate {
-            // (A timer that woke late, as a system with coarse ticks does, sends what the time
-            // since earned: more than a burst, never much more.)
             Some(r) => {
                 let earned = r * now.duration_since(st.tokens.1).as_secs_f64();
-                ((st.tokens.0 + earned).min(BURST.max(earned.min(BURST * 4.0))), now)
+                // (More than a burst only for a timer that woke late, on coarse system ticks.)
+                let late = st.pace_due.is_some_and(|due| now > due);
+                ((st.tokens.0 + earned).min(if late { earned.clamp(BURST, BURST * 4.0) } else { BURST }), now)
             }
             None => (BURST, now),
         };

@@ -172,13 +172,19 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let address = address.filter(|_| !tunnels.is_empty()).ok_or(USAGE)?;
     // An ID alone is the computer by that ID, through the usual relay.
     let digits: String = address.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
-    // (As long as an ID may be; one given with a relay is written as the window writes it.)
-    let address = if (6..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
-        by_id(&digits)
-    } else if let Some(rest) = address.strip_prefix("sshremote://") {
-        if rest.contains('@') { crate::computers::canonical(&address) } else { by_id(rest.trim_end_matches('/')) }
-    } else {
-        address
+    // (A name that is a computer here, an SSH alias made of digits say, is that computer.)
+    let known = crate::computers::get(&address).is_some();
+    let id = |s: &str| -> Option<String> {
+        let d: String = s.trim_end_matches('/').chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+        ((6..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())).then_some(d)
+    };
+    let address = match address.strip_prefix("sshremote://").map(|rest| rest.split_once('@')) {
+        // With its relay, as the window writes it; without, through the usual relay, as typed.
+        Some(Some((i, relay))) => crate::computers::canonical(&format!("sshremote://{}@{}", id(i).unwrap_or_else(|| i.into()), relay.trim_end_matches('/'))),
+        Some(None) => format!("sshremote://{}", id(&address["sshremote://".len()..]).ok_or(USAGE)?),
+        // (Written apart only as the window shows an ID: in threes.)
+        None if !known && id(&digits).is_some() && (address == digits || address.split([' ', '-']).all(|g| g.len() == 3)) => by_id(&digits),
+        None => address,
     };
     // (As the window hands a password over: not on a command line others can read.)
     if let Some(p) = std::env::var_os(crate::PASSWORD_VAR) {
@@ -194,18 +200,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: the handler only stores to an atomic.
+            // SAFETY: the handler only stores to an atomic; `old` is written by sigaction.
             unsafe {
-                if libc::signal(sig, stopped as extern "C" fn(libc::c_int) as libc::sighandler_t) == libc::SIG_IGN {
-                    libc::signal(sig, libc::SIG_IGN);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction != libc::SIG_IGN {
+                    libc::signal(sig, stopped as extern "C" fn(libc::c_int) as libc::sighandler_t);
                 }
             }
         }
     }
     // (One by ID says that it ends as its thread sees it closed: given the moment for it.)
     let close = |address: &str| {
+        let any = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.address == address && r.through_id());
         stop_others(address, &[]);
-        if address.starts_with("sshremote://") {
+        if any {
             std::thread::sleep(std::time::Duration::from_millis(600));
         }
     };

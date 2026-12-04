@@ -1047,7 +1047,7 @@ impl Ports {
         // A piece larger than the viewer sends, or more than the session may have waiting.
         // Where both sides count, a connection is held to its window (and a piece more: one
         // may be on its way as the window fills), and many may each fill theirs.
-        let most = if self.counted { MOST_WRITING * 4 } else { MOST_WRITING };
+        let most = if self.counted { MOST_OPEN * WINDOW } else { MOST_WRITING };
         let over = self.counted && w.waiting.load(Ordering::Relaxed) + data.len() > WINDOW + MOST_PIECE;
         if over || data.len() > MOST_PIECE || self.writing.load(Ordering::Relaxed) + data.len() > most {
             self.open.remove(&id);
