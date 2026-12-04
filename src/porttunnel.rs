@@ -400,6 +400,15 @@ fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forw
     let key = format!("{target:?}");
     let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
     links.retain(|l| l.strong_count() > 0);
+    // A port there is one forward's: a second on it would be refused there anyway.
+    if matches!(part.way, Way::Remote(..)) {
+        let taken = links.iter().filter_map(std::sync::Weak::upgrade).filter(|l| l.key == key).any(|l| {
+            l.state.lock().unwrap_or_else(|e| e.into_inner()).parts.iter().any(|o| matches!(o.way, Way::Remote(..)) && o.port == port && !o.stop.load(Ordering::Relaxed))
+        });
+        if taken {
+            return Err(format!("port {port} there is already forwarded by another tunnel"));
+        }
+    }
     for link in links.iter().filter_map(std::sync::Weak::upgrade).filter(|l| l.key == key) {
         let mut st = link.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.closed && !st.solo {
@@ -471,8 +480,9 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
             Err(e) if for_good(&e) => break e,
             Err(e) => {
                 all(Status::Failed(e));
-                pause(wait, link, &rx);
-                wait = (wait * 2).min(Duration::from_secs(60));
+                if pause(wait, link, &rx) {
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
                 continue;
             }
         };
@@ -541,11 +551,12 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
                     again = AGAIN;
                 }
                 if soon > 0 {
-                    pause(Duration::from_secs(if soon == 2 { 10 } else { 125 }), link, &rx);
+                    let _ = pause(Duration::from_secs(if soon == 2 { 10 } else { 125 }), link, &rx);
                     soon -= 1;
                 } else {
-                    pause(again, link, &rx);
-                    again = (again * 2).min(MOST_AGAIN);
+                    if pause(again, link, &rx) {
+                        again = (again * 2).min(MOST_AGAIN);
+                    }
                 }
             }
             // Opened again at once after one that held; after one that did not, later each time.
@@ -583,15 +594,19 @@ fn for_good(why: &str) -> bool {
 
 /// Waits before the computer is tried again, or until no forward is left; connections made
 /// meanwhile are turned away.
-fn pause(wait: Duration, link: &Link, rx: &Receiver<Event>) {
+/// Whether it waited its whole time (cut short, the wait is not made longer for the next).
+fn pause(wait: Duration, link: &Link, rx: &Receiver<Event>) -> bool {
     let until = Instant::now() + wait;
     let were = link.parts();
     // (A forward that joins is not kept waiting for the others' turn.)
     let joined = |now: &[Arc<Part>]| now.iter().any(|p| !were.iter().any(|w| Arc::ptr_eq(w, p)));
     loop {
         let now = link.parts();
-        if Instant::now() >= until || now.is_empty() || joined(&now) {
-            return;
+        if Instant::now() >= until {
+            return true;
+        }
+        if now.is_empty() || joined(&now) {
+            return false;
         }
         while rx.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(200));
@@ -640,6 +655,9 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
     // Those the agent was asked for and has not refused (taken back when they leave), and
     // those it said it took.
     let mut asked: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Who asked for each port there, in order: the agent answers in that order (also for one
+    // that has left since, whose answer is then passed over).
+    let mut pending: HashMap<u16, std::collections::VecDeque<usize>> = HashMap::new();
     let mut up: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let counts = if counted { crate::proto::TUNNEL_COUNTS } else { 0 };
     let told = |p: &Part| match &p.way {
@@ -720,15 +738,12 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
             }
             if shared {
                 for p in now.iter().filter(|p| !known.iter().any(|k| Arc::ptr_eq(k, p))) {
-                    // (A port there is opened once through one connection.)
-                    let twice = |o: &&Arc<Part>| !Arc::ptr_eq(o, p) && matches!(o.way, Way::Remote(..)) && o.port == p.port && asked.contains(&who(o));
-                    if matches!(p.way, Way::Remote(..)) && now.iter().any(|o| twice(&o)) {
-                        p.set(Status::Failed(format!("127.0.0.1:{}: already opened through this connection", p.port)));
-                        continue;
-                    }
                     let (kind, host, port) = told(p);
                     ok &= sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_ok();
                     asked.insert(who(p));
+                    if matches!(p.way, Way::Remote(..)) {
+                        pending.entry(p.port).or_default().push_back(who(p));
+                    }
                     if !matches!(p.way, Way::Remote(..)) {
                         p.set(Status::On);
                         up.insert(who(p));
@@ -757,6 +772,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
             if retry.get(&who(p)).is_some_and(|at| Instant::now() >= *at) {
                 retry.remove(&who(p));
                 asked.insert(who(p));
+                pending.entry(p.port).or_default().push_back(who(p));
                 let (kind, host, port) = told(p);
                 if sess.send(ToAgent::TunnelMore { add: true, kind, host, port }).is_err() {
                     return Some(last_words(rx, session));
@@ -886,9 +902,9 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
             }
             Event::Net(_, Ev::Net(ToClient::PortListening { ok: false, text })) => return Some(if for_good(&text) { Lost::Ended(text) } else { Lost::Refused(text) }),
             Event::Net(_, Ev::Net(ToClient::PortListening2 { port, ok, text })) => {
-                // (Of those of that port, the one that waits for the answer.)
-                let waits = |p: &&Arc<Part>| matches!(p.way, Way::Remote(..)) && p.port == port && asked.contains(&who(p)) && !up.contains(&who(p));
-                if let Some(p) = known.iter().find(waits) {
+                // (For the one that asked first and has not been answered.)
+                let first = pending.get_mut(&port).and_then(std::collections::VecDeque::pop_front);
+                if let Some(p) = first.and_then(|f| known.iter().find(|p| who(p) == f && asked.contains(&f))) {
                     if ok {
                         p.set(Status::On);
                         up.insert(who(p));
@@ -906,7 +922,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
             Event::Net(_, Ev::Net(ToClient::PortAccepted2 { id, .. } | ToClient::PortAccepted { id })) if writers.len() >= MOST_OPEN => sess.send(ToAgent::PortClose { id }),
             Event::Net(_, Ev::Net(m @ (ToClient::PortAccepted2 { .. } | ToClient::PortAccepted { .. }))) => {
                 let (id, of) = match m {
-                    ToClient::PortAccepted2 { id, port } => (id, known.iter().find(|p| matches!(p.way, Way::Remote(..)) && p.port == port)),
+                    ToClient::PortAccepted2 { id, port } => (id, known.iter().find(|p| matches!(p.way, Way::Remote(..)) && p.port == port && up.contains(&who(p)))),
                     ToClient::PortAccepted { id } => (id, known.iter().find(|p| matches!(p.way, Way::Remote(..)))),
                     _ => continue,
                 };
@@ -1162,6 +1178,8 @@ pub struct Ports {
     half: Arc<AtomicBool>,
     /// The viewer counts what is written, as this side does (`PortWindow`).
     counted: bool,
+    /// The port opened here that was let go of last, and when (`unlisten`).
+    let_go: Option<(u16, Instant)>,
 }
 
 /// A port open here; its thread ends once this is dropped.
@@ -1309,7 +1327,16 @@ impl Ports {
         if port < 1024 {
             return Err(format!("127.0.0.1:{port}: ports below 1024 are not opened"));
         }
-        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
+        // (One let go of a moment ago is closed by its own thread: given that moment.)
+        let just = self.let_go.is_some_and(|(p, at)| p == port && at.elapsed() < Duration::from_secs(1));
+        let since = Instant::now();
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(_) if just && since.elapsed() < Duration::from_millis(400) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(format!("127.0.0.1:{port}: {e}")),
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let tx = self.accepted.get_or_insert_with(|| mpsc::sync_channel(16)).0.clone();
         let wake = self.wake.clone();
@@ -1367,7 +1394,9 @@ impl Ports {
         // A piece larger than the viewer sends, or more than the session may have waiting.
         // Where both sides count, a connection is held to its window (and a piece more: one
         // may be on its way as the window fills), and many may each fill theirs.
-        let most = if self.counted { MOST_OPEN * WINDOW / 2 } else { MOST_WRITING };
+        // (Below what a 32-bit program may hold.)
+        let all = if cfg!(target_pointer_width = "32") { 512 << 20 } else { MOST_OPEN * (WINDOW + MOST_PIECE) };
+        let most = if self.counted { all } else { MOST_WRITING };
         let over = self.counted && w.waiting.load(Ordering::Relaxed) + data.len() > WINDOW + MOST_PIECE;
         if over || data.len() > MOST_PIECE || self.writing.load(Ordering::Relaxed) + data.len() > most {
             self.open.remove(&id);
@@ -1409,6 +1438,7 @@ impl Ports {
     /// Closes `port`, opened here for the viewer (who connected to it stays connected).
     pub fn unlisten(&mut self, port: u16) {
         self.listening.retain(|l| l.1 != port);
+        self.let_go = Some((port, Instant::now()));
     }
 
     /// The viewer carries several forwards on this connection, from now on.
@@ -1515,14 +1545,16 @@ mod tests {
         let mut c = TcpStream::connect(("127.0.0.1", dead)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         assert_eq!(c.read(&mut [0u8; 8]).unwrap_or(0), 0);
-        // A port there that is taken is refused, and said.
-        let taken = open_to(target(), far, Way::Remote("127.0.0.1".into(), there)).unwrap();
+        // A port there that another program holds is refused, and said.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let taken = open_to(target(), busy, Way::Remote("127.0.0.1".into(), there)).unwrap();
         let since = Instant::now();
         while !matches!(taken.status(), Status::Failed(_)) && since.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(matches!(taken.status(), Status::Failed(ref why) if why.contains(&far.to_string())), "{:?}", taken.status());
-        drop((fwd, none, taken));
+        assert!(matches!(taken.status(), Status::Failed(ref why) if why.contains(&busy.to_string())), "{:?}", taken.status());
+        drop((fwd, none, taken, held));
         let since = Instant::now();
         while TcpStream::connect(("127.0.0.1", far)).is_ok() {
             assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");
@@ -1544,8 +1576,18 @@ mod tests {
         assert!(!shares || OPENED.load(Ordering::Relaxed) - before == 1, "one session for the three");
         echoes(TcpStream::connect(("127.0.0.1", a)).unwrap());
         echoes(TcpStream::connect(("127.0.0.1", far2)).unwrap());
+        // A port there is one forward's; one that takes it over at once from a closed one gets it.
+        if shares {
+            assert!(open_to(target(), far2, Way::Remote("127.0.0.1".into(), there)).is_err(), "a second forward of one port there");
+            drop(three);
+            let three = open_to(target(), far2, Way::Remote("127.0.0.1".into(), there)).unwrap();
+            on(&three);
+            echoes(TcpStream::connect(("127.0.0.1", far2)).unwrap());
+            drop(three);
+        } else {
+            drop(three);
+        }
         // One that leaves takes its port there along; the others go on.
-        drop(three);
         let since = Instant::now();
         while TcpStream::connect(("127.0.0.1", far2)).is_ok() {
             assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");

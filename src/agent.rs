@@ -864,7 +864,7 @@ fn serve_with(
     // A viewer kept from some things is told what it may do.
     if allowed != crate::grant::ALL {
         send(enc, &ToClient::Allowed(allowed)).map_err(io_err)?;
-        let told = if cap.name() == "kms" {
+        let told = if nobody_signed_in(cap.as_ref()) {
             // Root's remote access on a Linux login or lock screen: nobody chose this.
             NOBODY.to_string()
         } else {
