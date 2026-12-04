@@ -512,9 +512,9 @@ impl App {
                                 }
                             }
                             // (One that failed may come back by itself: looked at again, less often.)
-                            match state {
+                            match &state {
                                 Some((State::Starting | State::On, _)) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)),
-                                Some((State::Failed(_), _)) => ui.ctx().request_repaint_after(std::time::Duration::from_secs(2)),
+                                Some((State::Failed(_), k)) if crate::tunnels::tries_again(&address, k) => ui.ctx().request_repaint_after(std::time::Duration::from_secs(2)),
                                 _ => {}
                             }
                         });

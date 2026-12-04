@@ -177,17 +177,17 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         for (t, was) in tunnels.iter().zip(said.iter_mut()) {
             let now = state(&address, t);
             // One through ssh that failed has ended; one by ID tries again unless it is over.
-            let over = RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.address == address && same(&r.tunnel, t) && r.over());
+            let again = tries_again(&address, t);
             left |= match &now {
                 State::On | State::Starting => true,
-                State::Failed(_) => address.starts_with("sshremote://") && !over,
+                State::Failed(_) => again,
                 State::Off => false,
             };
             if was.as_ref() != Some(&now) {
                 match &now {
                     State::Starting => println!("{}: opening", t.label()),
                     State::On => println!("{}: open", t.label()),
-                    State::Failed(why) => println!("{}: {}{}", t.label(), crate::lang::tr_msg(why), if over || !address.starts_with("sshremote://") { "" } else { " (trying again)" }),
+                    State::Failed(why) => println!("{}: {}{}", t.label(), crate::lang::tr_msg(why), if again { " (trying again)" } else { "" }),
                     State::Off => println!("{}: closed", t.label()),
                 }
                 *was = Some(now);
@@ -455,6 +455,12 @@ pub fn state(address: &str, t: &Tunnel) -> State {
         }
         (None, None) => State::Off,
     }
+}
+
+/// Whether `t` of the computer at `address`, failed now, will try again by itself (one through
+/// a computer by its ID that has not ended for good).
+pub fn tries_again(address: &str, t: &Tunnel) -> bool {
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.address == address && same(&r.tunnel, t) && r.through_id() && !r.over())
 }
 
 /// Closes every tunnel of the computer at `address` but those in `keep`.

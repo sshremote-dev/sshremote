@@ -89,6 +89,8 @@ pub const CAN_WINDOWS: u32 = 128;
 pub const TUNNEL_LOCAL: u8 = 0;
 pub const TUNNEL_REMOTE: u8 = 1;
 pub const TUNNEL_SOCKS: u8 = 2;
+/// Added to the kind by a viewer that counts what is written (to an agent with `CAN_WINDOWS`).
+pub const TUNNEL_COUNTS: u8 = 0x80;
 
 pub struct Preset {
     pub name: &'static str,
@@ -326,7 +328,7 @@ pub enum ToAgent {
         id: u32,
     },
     /// So much more of what the computer sent on a forwarded connection was written out at the
-    /// viewer; `id` 0 with nothing says that the viewer counts (to an agent with `CAN_WINDOWS`).
+    /// viewer (one that said it counts, `TUNNEL_COUNTS`).
     PortWindow {
         id: u32,
         add: u32,

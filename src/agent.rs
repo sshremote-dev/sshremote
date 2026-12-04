@@ -933,6 +933,8 @@ fn serve_with(
             // (One that came and went at once is made known all the same.)
             if chat.to_tell {
                 let _ = chat.notice(allowed);
+                // (Long enough to be seen: it goes with this process.)
+                thread::sleep(Duration::from_secs(4));
             }
             if let Ok(why) = why.try_recv() {
                 let _ = send(enc, &ToClient::Error(why));
@@ -1084,6 +1086,10 @@ fn serve_with(
                 }
                 ToAgent::PortWindow { id, add } => ports.window(id, add),
                 ToAgent::Tunnel { kind, host, port } => {
+                    if kind & crate::proto::TUNNEL_COUNTS != 0 {
+                        ports.counts();
+                    }
+                    let kind = kind & !crate::proto::TUNNEL_COUNTS;
                     match kind {
                         crate::proto::TUNNEL_LOCAL => port_use = Some(shown_dest(&host, port)),
                         crate::proto::TUNNEL_SOCKS => port_use = Some(crate::chat::NETWORK.into()),
