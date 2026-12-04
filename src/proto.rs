@@ -80,6 +80,9 @@ pub const CAN_TEXT: u32 = 32;
 /// It takes `ToAgent::Tunnel`: a connection that says it only forwards, and ports opened on its
 /// computer that lead to the viewer's.
 pub const CAN_TUNNELS: u32 = 64;
+/// It counts what is written on a forwarded connection (`PortWindow`), so that a side slow to
+/// take what comes makes the other wait, not lose the connection.
+pub const CAN_WINDOWS: u32 = 128;
 
 /// `ToAgent::Tunnel`'s kinds: a port at the viewer that leads to `host`:`port` there, a port
 /// `port` there that leads to the viewer's, and a SOCKS proxy at the viewer that goes out there.
@@ -321,6 +324,12 @@ pub enum ToAgent {
     /// sends is taken until `PortClose` (only to an agent that says `CAN_TUNNELS`).
     PortEof {
         id: u32,
+    },
+    /// So much more of what the computer sent on a forwarded connection was written out at the
+    /// viewer; `id` 0 with nothing says that the viewer counts (to an agent with `CAN_WINDOWS`).
+    PortWindow {
+        id: u32,
+        add: u32,
     },
     /// This connection only forwards (`TUNNEL_*`): no screen is sent on it, and the person at
     /// the computer is told what it does. `TUNNEL_REMOTE` also opens `port` on the computer
@@ -697,6 +706,12 @@ pub enum ToClient {
     /// is taken until it closes the connection (only to a viewer that sent `ToAgent::Tunnel`).
     PortEof {
         id: u32,
+    },
+    /// So much more of what the viewer sent on a forwarded connection was written out at the
+    /// computer (to a viewer that said it counts).
+    PortWindow {
+        id: u32,
+        add: u32,
     },
     /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
     PortListening {
@@ -1081,6 +1096,11 @@ impl ToAgent {
                 b.extend_from_slice(&id.to_le_bytes());
                 67
             }
+            ToAgent::PortWindow { id, add } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                b.extend_from_slice(&add.to_le_bytes());
+                68
+            }
             ToAgent::Tunnel { kind, host, port } => {
                 b.push(*kind);
                 b.extend_from_slice(&port.to_le_bytes());
@@ -1203,6 +1223,7 @@ impl ToAgent {
             41 => ToAgent::PortData { id: c.u32()?, data: c.rest().to_vec() },
             42 => ToAgent::PortClose { id: c.u32()? },
             67 => ToAgent::PortEof { id: c.u32()? },
+            68 => ToAgent::PortWindow { id: c.u32()?, add: c.u32()? },
             66 => ToAgent::Tunnel { kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             39 => {
                 let batch = c.str()?;
@@ -1550,6 +1571,11 @@ impl ToClient {
                 b.extend_from_slice(&id.to_le_bytes());
                 152
             }
+            ToClient::PortWindow { id, add } => {
+                b.extend_from_slice(&id.to_le_bytes());
+                b.extend_from_slice(&add.to_le_bytes());
+                153
+            }
             ToClient::PortListening { ok, text } => {
                 b.push(*ok as u8);
                 b.extend_from_slice(text.as_bytes());
@@ -1799,6 +1825,7 @@ impl ToClient {
             131 => ToClient::PortData { id: c.u32()?, data: c.rest().to_vec() },
             132 => ToClient::PortClosed { id: c.u32()? },
             152 => ToClient::PortEof { id: c.u32()? },
+            153 => ToClient::PortWindow { id: c.u32()?, add: c.u32()? },
             151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             150 => ToClient::PortAccepted { id: c.u32()? },
             129 => {
@@ -1929,6 +1956,7 @@ mod tests {
             ToAgent::PortClose { id: 2 },
             ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: "localhost".into(), port: 8080 },
             ToAgent::PortEof { id: 2 },
+            ToAgent::PortWindow { id: 2, add: 4096 },
             ToAgent::PasteFiles { batch: "3".into(), names: vec!["a.txt".into(), "photos".into()] },
         ]
     }
@@ -2000,6 +2028,7 @@ mod tests {
             ToClient::PortListening { ok: false, text: "taken".into() },
             ToClient::PortAccepted { id: 0x8000_0001 },
             ToClient::PortEof { id: 2 },
+            ToClient::PortWindow { id: 2, add: 4096 },
             ToClient::ClipFiles(vec![ClipFile { path: "C:/a.txt".into(), size: 5, dir: false }, ClipFile { path: "/home/x/photos".into(), size: 1 << 33, dir: true }]),
             ToClient::Monitors {
                 list: vec![

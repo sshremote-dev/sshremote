@@ -663,6 +663,7 @@ fn serve_with(
     let can = crate::proto::CAN_RESUME
         | crate::proto::CAN_TEXT
         | crate::proto::CAN_TUNNELS
+        | crate::proto::CAN_WINDOWS
         | if screens.adds() { crate::proto::CAN_SCREENS } else { 0 }
         | if screens.adds_with_helper() { crate::proto::CAN_SCREENS_WITH_HELPER } else { 0 }
         | if printer { crate::proto::CAN_PRINT } else { 0 }
@@ -929,6 +930,10 @@ fn serve_with(
         }
         ending |= gone;
         if ending && msgs.is_empty() && queued.is_empty() {
+            // (One that came and went at once is made known all the same.)
+            if chat.to_tell {
+                let _ = chat.notice(allowed);
+            }
             if let Ok(why) = why.try_recv() {
                 let _ = send(enc, &ToClient::Error(why));
                 let _ = enc.flush();
@@ -977,7 +982,7 @@ fn serve_with(
                 }
                 _ => None,
             };
-            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::PortWindow { .. } | ToAgent::Tunnel { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
                 // A connection that said it only forwards gave the screen up: nothing else is
                 // done for it (but ending it, which the computer's side asks).
                 if tunnel.is_some() && !matches!(m, ToAgent::End(_)) {
@@ -1077,6 +1082,7 @@ fn serve_with(
                         send(enc, &m).map_err(io_err)?;
                     }
                 }
+                ToAgent::PortWindow { id, add } => ports.window(id, add),
                 ToAgent::Tunnel { kind, host, port } => {
                     match kind {
                         crate::proto::TUNNEL_LOCAL => port_use = Some(shown_dest(&host, port)),
@@ -1603,7 +1609,7 @@ fn serve_with(
                 if taken & crate::grant::PORTS != 0 {
                     ports = crate::porttunnel::Ports::waking(poke.clone());
                     // A connection that only forwards is told that it no longer may: its
-                    // viewer closes it (and asks again later).
+                    // viewer closes it for good (until it is started anew).
                     if tunnel.take().is_some() {
                         port_use = None;
                         let why = crate::grant::refusal(crate::grant::PORTS);
@@ -1764,7 +1770,8 @@ fn gate(enc: &mut Wire, m: &ToAgent, allowed: u8, told_off: &mut u8, cap: &dyn c
     if let Some(need) = crate::grant::needed(m)
         && allowed & need == 0
     {
-        let why = crate::grant::refusal(need);
+        // (Ports at a login or lock screen: nobody chose that, and a tunnel tries again later.)
+        let why = if need == crate::grant::PORTS && nobody_signed_in(cap) { NOBODY.to_string() } else { crate::grant::refusal(need) };
         // A file's end follows its refused start: one answer is enough.
         if !matches!(m, ToAgent::FileEnd { .. }) {
             for r in refused(m, &why) {

@@ -79,6 +79,8 @@ enum Event {
     Data(u32, u32, Vec<u8>),
     /// A connection here sends no more, but may still be sent to.
     Eof(u32, u32),
+    /// So much of what came for a connection here was written to it.
+    Wrote(u32, u32, usize),
     Closed(u32, u32),
 }
 
@@ -92,6 +94,81 @@ const WAITING: usize = 128;
 /// to be written at the agent.
 const MOST_PIECE: usize = 1 << 20;
 const MOST_WRITING: usize = 64 << 20;
+
+/// What one side may have on its way on one connection that the other has not written out
+/// yet (`PortWindow`), where both sides count; a piece counts for at least `LEAST`, so those
+/// waiting are never more than `WINDOW / LEAST`.
+const WINDOW: usize = 1 << 20;
+const LEAST: usize = 1 << 10;
+
+/// What a connection's reader may still pass on: it waits here when the other side, slow to
+/// write, has not said that it took more (the one who sends to it waits in turn, and so on to
+/// the program that sends).
+struct Credit(Mutex<usize>, std::sync::Condvar);
+
+impl Credit {
+    /// `counted`: both sides count; else the reader never waits.
+    fn new(counted: bool) -> Arc<Credit> {
+        Arc::new(Credit(Mutex::new(if counted { WINDOW } else { usize::MAX }), std::sync::Condvar::new()))
+    }
+
+    /// Waits until some may be passed on: how much, at most `most`.
+    fn wait(&self, most: usize) -> usize {
+        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *left < LEAST {
+            left = self.1.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+        most.min(*left)
+    }
+
+    fn took(&self, n: usize) {
+        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *left != usize::MAX {
+            *left = left.saturating_sub(n.max(LEAST));
+        }
+    }
+
+    fn add(&self, n: usize) {
+        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *left != usize::MAX {
+            *left = (*left + n).min(WINDOW);
+        }
+        self.1.notify_all();
+    }
+
+    /// The connection is over: its reader waits no more (and finds it closed).
+    fn free(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = usize::MAX;
+        self.1.notify_all();
+    }
+}
+
+/// One connection as the loop that carries it holds it: where what comes for it goes to be
+/// written, and what its reader may still pass on.
+struct Conn<T> {
+    w: mpsc::SyncSender<T>,
+    credit: Arc<Credit>,
+}
+
+impl<T> Conn<T> {
+    /// With what its writer takes from; `counted`: both sides count (`Credit`).
+    fn new(counted: bool) -> (Conn<T>, Receiver<T>) {
+        // What waits to be written is bounded: a connection that takes nothing is closed,
+        // where the other side does not wait for it.
+        let (w, rx) = mpsc::sync_channel(if counted { WINDOW / LEAST + 8 } else { WAITING });
+        (Conn { w, credit: Credit::new(counted) }, rx)
+    }
+
+    fn try_send(&self, piece: T) -> Result<(), mpsc::TrySendError<T>> {
+        self.w.try_send(piece)
+    }
+}
+
+impl<T> Drop for Conn<T> {
+    fn drop(&mut self) {
+        self.credit.free();
+    }
+}
 
 /// A piece waiting to be written on a connection at the agent, counted among all of its
 /// session's while it waits (written or dropped).
@@ -135,7 +212,15 @@ fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forw
     let over = Arc::new(AtomicBool::new(false));
     let here = (!matches!(way, Way::Remote(..))).then_some(port);
     if here.is_some() {
-        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "that port is already taken; pick another".to_string())?;
+        // (A forward of the same port just closed may take a moment to give it back.)
+        let since = Instant::now();
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(_) if since.elapsed() < Duration::from_millis(400) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => return Err("that port is already taken; pick another".to_string()),
+            }
+        };
         let (stop, tx) = (stop.clone(), tx.clone());
         let proxy = way == Way::Socks;
         std::thread::spawn(move || {
@@ -189,6 +274,9 @@ fn set(status: &Mutex<Status>, s: Status) {
 fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicBool, status: &Mutex<Status>, tx: Sender<Event>, rx: Receiver<Event>) {
     let mut wait = Duration::from_secs(2);
     let mut again = AGAIN;
+    // Tries soon after a session that held was lost: the agent of that session may still hold
+    // the port there, until the computer finds it gone (two minutes at most).
+    let mut soon = 0u8;
     // Connections are numbered on through every session: what is still heard of one of an
     // earlier session is not taken for a new one's.
     let (mut session, mut next) = (0u32, 1u32);
@@ -214,10 +302,10 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
         let until = Instant::now() + Duration::from_secs(3);
         let said = loop {
             match net.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Ev::Net(ToClient::Can(bits))) => break Ok(bits & crate::proto::CAN_TUNNELS != 0),
+                Ok(Ev::Net(ToClient::Can(bits))) => break Ok((bits & crate::proto::CAN_TUNNELS != 0, bits & crate::proto::CAN_WINDOWS != 0)),
                 Ok(Ev::Net(ToClient::Error(why)) | Ev::Closed(why)) => break Err(why),
                 Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => break Ok(false),
+                Err(mpsc::RecvTimeoutError::Timeout) => break Ok((false, false)),
                 Err(_) => break Err("the connection was lost".into()),
             }
         };
@@ -225,14 +313,18 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
         let lost = match said {
             Err(why) if for_good(&why) => Some(Lost::Ended(why)),
             Err(why) => Some(Lost::Gone(why)),
-            Ok(false) if matches!(way, Way::Remote(..)) => Some(Lost::Refused(n!("the SSH Remote on that computer is older and opens no port there; update it").into())),
-            Ok(said) => {
+            Ok((false, _)) if matches!(way, Way::Remote(..)) => Some(Lost::Refused(n!("the SSH Remote on that computer is older and opens no port there; update it").into())),
+            Ok((said, counted)) => {
                 if said {
                     let _ = sess.send(match &way {
                         Way::Local(host, dport) => ToAgent::Tunnel { kind: TUNNEL_LOCAL, host: host.clone(), port: *dport },
                         Way::Remote(..) => ToAgent::Tunnel { kind: TUNNEL_REMOTE, host: String::new(), port },
                         Way::Socks => ToAgent::Tunnel { kind: TUNNEL_SOCKS, host: String::new(), port: 0 },
                     });
+                }
+                // Both sides count what is written, where the agent does (`Credit`).
+                if counted {
+                    let _ = sess.send(ToAgent::PortWindow { id: 0, add: 0 });
                 }
                 let _ = sess.send(ToAgent::Pause(true));
                 // A port there is open once the agent says so.
@@ -258,7 +350,7 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
                         }
                     });
                 }
-                let lost = serve(&mut sess, &way, (session, said), &mut next, stop, status, &tx, &rx);
+                let lost = serve(&mut sess, &way, (session, said, counted), &mut next, stop, status, &tx, &rx);
                 alive.store(false, Ordering::Relaxed);
                 lost
             }
@@ -276,8 +368,13 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
                 if began.elapsed() > Duration::from_secs(10) {
                     again = AGAIN;
                 }
-                pause(again, stop, &rx);
-                again = (again * 2).min(MOST_AGAIN);
+                if soon > 0 {
+                    pause(Duration::from_secs(if soon == 2 { 10 } else { 125 }), stop, &rx);
+                    soon -= 1;
+                } else {
+                    pause(again, stop, &rx);
+                    again = (again * 2).min(MOST_AGAIN);
+                }
             }
             // Opened again at once after one that held; after one that did not, later each time.
             Some(Lost::Gone(why)) => {
@@ -288,6 +385,7 @@ fn run(target: crate::transport::Target, (way, port): (Way, u16), stop: &AtomicB
                     wait = (wait * 2).min(Duration::from_secs(60));
                 } else {
                     wait = Duration::from_secs(2);
+                    soon = 2;
                 }
             }
             None => {}
@@ -327,8 +425,8 @@ enum Lost {
 /// Carries connections through the session numbered `session` until the forward closes (None)
 /// or the session is lost. `half`: the agent closes one way of a connection alone (`PortEof`).
 #[allow(clippy::too_many_arguments)]
-fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut u32, stop: &AtomicBool, status: &Mutex<Status>, tx: &Sender<Event>, rx: &Receiver<Event>) -> Option<Lost> {
-    let mut writers: HashMap<u32, mpsc::SyncSender<Vec<u8>>> = HashMap::new();
+fn serve(sess: &mut Session, way: &Way, (session, half, counted): (u32, bool, bool), next: &mut u32, stop: &AtomicBool, status: &Mutex<Status>, tx: &Sender<Event>, rx: &Receiver<Event>) -> Option<Lost> {
+    let mut writers: HashMap<u32, Conn<Vec<u8>>> = HashMap::new();
     // Connections to the proxy here, until the computer reached where they asked.
     let mut asking: HashMap<u32, (TcpStream, socks::Asked)> = HashMap::new();
     // Connections that send no more from here, and those that are sent no more from there:
@@ -336,14 +434,23 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
     let (mut ended_here, mut ended_there) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let mut pinged = Instant::now();
     // A connection here, read and written by threads of its own from now on.
-    let carry = |id: u32, s: TcpStream, writers: &mut HashMap<u32, mpsc::SyncSender<Vec<u8>>>| {
+    // What is written to a connection here is told to the agent, which counts it.
+    let wrote = |id: u32| {
+        let (tx, mut sum) = (tx.clone(), 0);
+        move |n: usize| {
+            sum += n.max(LEAST);
+            if counted && sum >= WINDOW / 4 {
+                let _ = tx.send(Event::Wrote(session, id, std::mem::take(&mut sum)));
+            }
+        }
+    };
+    let carry = |id: u32, s: TcpStream, writers: &mut HashMap<u32, Conn<Vec<u8>>>| {
         let Ok(reading) = s.try_clone() else { return false };
-        // Bounded, as at the agent: a connection here that takes nothing is closed.
-        let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
-        writers.insert(id, wtx);
-        std::thread::spawn(move || write_out(s, wrx));
-        let tx = tx.clone();
-        std::thread::spawn(move || read_in((session, id), reading, tx));
+        let (conn, wrx) = Conn::new(counted);
+        let (credit, tx, wrote) = (conn.credit.clone(), tx.clone(), wrote(id));
+        writers.insert(id, conn);
+        std::thread::spawn(move || write_out(s, wrx, wrote));
+        std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
         true
     };
     loop {
@@ -382,8 +489,15 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
                 sess.send(ToAgent::PortOpen { id, host, port })
             }
             // (Of a connection an earlier session carried, whose number may be used again.)
-            Event::Data(of, ..) | Event::Eof(of, _) | Event::Closed(of, _) | Event::Net(of, _) if of != session => Ok(()),
+            Event::Data(of, ..) | Event::Eof(of, _) | Event::Closed(of, _) | Event::Wrote(of, ..) | Event::Net(of, _) if of != session => Ok(()),
             Event::Data(_, id, data) => sess.send(ToAgent::PortData { id, data }),
+            Event::Wrote(_, id, add) => sess.send(ToAgent::PortWindow { id, add: add as u32 }),
+            Event::Net(_, Ev::Net(ToClient::PortWindow { id, add })) => {
+                if let Some(c) = writers.get(&id) {
+                    c.credit.add(add as usize);
+                }
+                Ok(())
+            }
             // It sends no more: said alone while the other way may still have something, and
             // closed once that has ended too.
             Event::Eof(_, id) if half && writers.contains_key(&id) && !ended_there.remove(&id) => {
@@ -449,14 +563,15 @@ fn serve(sess: &mut Session, way: &Way, (session, half): (u32, bool), next: &mut
                 if writers.len() >= MOST_OPEN {
                     sess.send(ToAgent::PortClose { id })
                 } else {
-                    let (wtx, wrx) = mpsc::sync_channel::<Vec<u8>>(WAITING);
-                    writers.insert(id, wtx);
+                    let (conn, wrx) = Conn::new(counted);
+                    let (credit, wrote) = (conn.credit.clone(), wrote(id));
+                    writers.insert(id, conn);
                     let (host, port, tx) = (host.clone(), *port, tx.clone());
                     // What comes for it meanwhile waits for the connection to be made.
                     std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
                         Some((reading, s)) => {
-                            std::thread::spawn(move || read_in((session, id), reading, tx));
-                            write_out(s, wrx);
+                            std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
+                            write_out(s, wrx, wrote);
                         }
                         None => {
                             let _ = tx.send(Event::Closed(session, id));
@@ -624,13 +739,15 @@ mod socks {
 }
 
 /// What one connection here sends, read until it sends no more or is closed.
-fn read_in((session, id): (u32, u32), mut s: TcpStream, tx: Sender<Event>) {
+fn read_in((session, id): (u32, u32), mut s: TcpStream, credit: &Credit, tx: Sender<Event>) {
     let mut buf = vec![0u8; CHUNK];
     let end = loop {
-        match s.read(&mut buf) {
+        let most = credit.wait(CHUNK);
+        match s.read(&mut buf[..most]) {
             Ok(0) => break Event::Eof(session, id),
             Err(_) => break Event::Closed(session, id),
             Ok(n) => {
+                credit.took(n);
                 if tx.send(Event::Data(session, id, buf[..n].to_vec())).is_err() {
                     return;
                 }
@@ -640,14 +757,16 @@ fn read_in((session, id): (u32, u32), mut s: TcpStream, tx: Sender<Event>) {
     let _ = tx.send(end);
 }
 
-/// What comes back for one connection, written to it; an empty piece says that no more will
+/// What comes back for one connection, written to it (`wrote` hears how much); an empty piece says that no more will
 /// come while the connection may still send, and it is shut once the pieces end.
-fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>) {
+fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, mut wrote: impl FnMut(usize)) {
     while let Ok(data) = rx.recv() {
         if data.as_ref().is_empty() {
             let _ = s.shutdown(std::net::Shutdown::Write);
         } else if s.write_all(data.as_ref()).is_err() {
             break;
+        } else {
+            wrote(data.as_ref().len());
         }
     }
     let _ = s.shutdown(std::net::Shutdown::Both);
@@ -657,7 +776,7 @@ fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>) {
 /// writing it, and what they read waiting to go out.
 #[derive(Default)]
 pub struct Ports {
-    open: HashMap<u32, mpsc::SyncSender<Piece>>,
+    open: HashMap<u32, Conn<Piece>>,
     /// Bytes of the viewer's waiting to be written, on all connections together.
     writing: Arc<AtomicUsize>,
     /// Connections' threads still running (one closed may still be connecting, for a while).
@@ -676,6 +795,8 @@ pub struct Ports {
     came: u32,
     /// The viewer takes the end of one way of a connection alone (`ToClient::PortEof`).
     half: Arc<AtomicBool>,
+    /// The viewer counts what is written, as this side does (`PortWindow`).
+    counted: bool,
 }
 
 /// A port open here; its thread ends once this is dropped.
@@ -705,19 +826,21 @@ impl Drop for Running {
 /// What a connection at the agent reads, passed to the viewer as `id`'s until it closes, while
 /// a thread writes it what the viewer sends. One that only sends no more is said so alone to a
 /// viewer that takes it (`half`): what the viewer still sends goes on being written.
-fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, half: &AtomicBool, tx: impl Fn(ToClient) -> bool) {
+fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, (half, credit): (&AtomicBool, &Credit), wrote: impl FnMut(usize) + Send + 'static, tx: impl Fn(ToClient) -> bool) {
     let _ = s.set_nodelay(true);
     if let Ok(mut reading) = s.try_clone() {
-        std::thread::spawn(move || write_out(s, wrx));
+        std::thread::spawn(move || write_out(s, wrx, wrote));
         let mut buf = vec![0u8; CHUNK];
         loop {
-            match reading.read(&mut buf) {
+            let most = credit.wait(CHUNK);
+            match reading.read(&mut buf[..most]) {
                 Ok(0) if half.load(Ordering::Relaxed) => {
                     let _ = tx(ToClient::PortEof { id });
                     return;
                 }
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    credit.took(n);
                     if !tx(ToClient::PortData { id, data: buf[..n].to_vec() }) {
                         return;
                     }
@@ -744,13 +867,25 @@ impl Ports {
     }
 
     /// How a connection's thread passes on what it has: false once the agent has ended.
-    fn teller(&mut self) -> impl Fn(ToClient) -> bool + Send + 'static {
+    fn teller(&mut self) -> impl Fn(ToClient) -> bool + Send + 'static + use<> {
         let events = self.events().clone();
         let wake = self.wake.clone();
         move |m: ToClient| {
             let sent = events.send(m).is_ok();
             wake.iter().for_each(|w| w());
             sent
+        }
+    }
+
+    /// What is written to connection `id` here, told to a viewer that counts it.
+    fn wrote(&mut self, id: u32) -> impl FnMut(usize) + Send + 'static + use<> {
+        let counted = self.counted;
+        let (tx, mut sum) = (self.teller(), 0);
+        move |n: usize| {
+            sum += n.max(LEAST);
+            if counted && sum >= WINDOW / 4 {
+                let _ = tx(ToClient::PortWindow { id, add: std::mem::take(&mut sum) as u32 });
+            }
         }
     }
 
@@ -764,9 +899,9 @@ impl Ports {
         if self.full() && !self.open.contains_key(&id) {
             return Some(ToClient::PortOpened { id, ok: false, text: n!("too many connections at once").into() });
         }
-        // What waits to be written is bounded: a connection that takes nothing is closed.
-        let (wtx, wrx) = mpsc::sync_channel::<Piece>(WAITING);
-        self.open.insert(id, wtx);
+        let (conn, wrx) = Conn::new(self.counted);
+        let (credit, wrote) = (conn.credit.clone(), self.wrote(id));
+        self.open.insert(id, conn);
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
         let (tx, half) = (self.teller(), self.half.clone());
@@ -775,7 +910,7 @@ impl Ports {
             match reach(&host, port) {
                 Ok(s) => {
                     let _ = tx(ToClient::PortOpened { id, ok: true, text: String::new() });
-                    carry(id, s, wrx, &half, tx);
+                    carry(id, s, wrx, (&half, &credit), wrote, tx);
                 }
                 Err(e) => {
                     let _ = tx(ToClient::PortOpened { id, ok: false, text: format!("{host}:{port}: {e}") });
@@ -834,17 +969,18 @@ impl Ports {
         }
         self.came = self.came.wrapping_add(1);
         let id = ACCEPTED | self.came;
-        let (wtx, wrx) = mpsc::sync_channel::<Piece>(WAITING);
+        let (conn, wrx) = Conn::new(self.counted);
+        let (credit, wrote) = (conn.credit.clone(), self.wrote(id));
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
         let (tx, half) = (self.teller(), self.half.clone());
         std::thread::Builder::new()
             .spawn(move || {
                 let _running = running;
-                carry(id, s, wrx, &half, tx);
+                carry(id, s, wrx, (&half, &credit), wrote, tx);
             })
             .ok()?;
-        self.open.insert(id, wtx);
+        self.open.insert(id, conn);
         Some(ToClient::PortAccepted { id })
     }
 
@@ -878,6 +1014,16 @@ impl Ports {
         self.open.get(&id)?.try_send(Piece(Vec::new(), self.writing.clone())).err()?;
         self.open.remove(&id);
         Some(ToClient::PortClosed { id })
+    }
+
+    /// The viewer wrote `add` more of what connection `id` here sent it; with no connection
+    /// named, it says that it counts at all, from now on.
+    pub fn window(&mut self, id: u32, add: u32) {
+        match self.open.get(&id) {
+            Some(c) => c.credit.add(add as usize),
+            None if id == 0 && add == 0 => self.counted = true,
+            None => {}
+        }
     }
 
     /// The viewer takes the end of one way of a connection alone, from now on.
@@ -987,6 +1133,47 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(10), "the port there stayed open");
             std::thread::sleep(Duration::from_millis(200));
         }
+        // A side slow to take what comes makes the other wait: nothing is lost, either way.
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow.local_addr().unwrap().port();
+        const MUCH: usize = 24 << 20;
+        std::thread::spawn(move || {
+            for mut s in slow.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut which = [0u8; 1];
+                    s.read_exact(&mut which).unwrap();
+                    if which[0] == b'D' {
+                        // Much, as fast as it goes.
+                        let _ = s.write_all(&vec![7u8; MUCH]);
+                    } else {
+                        // Nothing taken for a while, then all of it, and how much it was.
+                        std::thread::sleep(Duration::from_secs(2));
+                        let mut all = Vec::new();
+                        s.read_to_end(&mut all).unwrap();
+                        let _ = s.write_all(&(all.len() as u64).to_le_bytes());
+                    }
+                });
+            }
+        });
+        let here = free();
+        let fwd = open_to(target(), here, Way::Local("127.0.0.1".into(), slow_port)).unwrap();
+        on(&fwd);
+        let mut c = TcpStream::connect(("127.0.0.1", here)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        c.write_all(b"D").unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), MUCH, "what a slow reader was sent");
+        let mut c = TcpStream::connect(("127.0.0.1", here)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        c.write_all(b"U").unwrap();
+        c.write_all(&vec![9u8; MUCH]).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut count = [0u8; 8];
+        c.read_exact(&mut count).unwrap();
+        assert_eq!(u64::from_le_bytes(count) as usize, MUCH, "what a slow far end was sent");
+        drop(fwd);
         // A SOCKS proxy here, asked in each version, by address and by name.
         let proxy = free();
         let fwd = open_to(target(), proxy, Way::Socks).unwrap();
@@ -1103,5 +1290,44 @@ mod tests {
         for why in ["relay: offline", "relay: too many attempts; wait a minute", "the connection was lost", "Connection refused (os error 111)"] {
             assert!(!for_good(why), "{why}");
         }
+    }
+
+    /// A reader waits once a window's worth is on its way, and goes on as the other side says
+    /// that it wrote some, or as the connection ends.
+    #[test]
+    fn a_reader_waits_for_the_other_side_to_take_what_it_sent() {
+        let c = Credit::new(true);
+        let mut sent = 0;
+        while *c.0.lock().unwrap() >= LEAST {
+            let n = c.wait(CHUNK);
+            c.took(n);
+            sent += n;
+        }
+        assert!(sent <= WINDOW && sent > WINDOW - CHUNK, "{sent}");
+        let (tx, rx) = mpsc::channel();
+        let waiting = c.clone();
+        std::thread::spawn(move || tx.send(waiting.wait(CHUNK)));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "it went on with nothing taken");
+        c.add(WINDOW / 4);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(CHUNK));
+        // Small pieces count for more than they are: never more of them than the queue holds.
+        let c = Credit::new(true);
+        let mut pieces = 0;
+        while *c.0.lock().unwrap() >= LEAST {
+            c.took(1);
+            pieces += 1;
+        }
+        assert_eq!(pieces, WINDOW / LEAST);
+        let (conn, _rx) = Conn::<Vec<u8>>::new(true);
+        let waiting = conn.credit.clone();
+        while *waiting.0.lock().unwrap() >= LEAST {
+            waiting.took(CHUNK);
+        }
+        drop(conn);
+        assert_eq!(waiting.wait(CHUNK), CHUNK, "freed with its connection");
+        // One whose other side does not count never waits.
+        let c = Credit::new(false);
+        (0..100_000).for_each(|_| c.took(CHUNK));
+        assert_eq!(c.wait(CHUNK), CHUNK);
     }
 }

@@ -511,8 +511,11 @@ impl App {
                                     ui.label(RichText::new(t!("Fill in the ports")).weak().size(12.5));
                                 }
                             }
-                            if matches!(state, Some((State::Starting | State::On, _))) {
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                            // (One that failed may come back by itself: looked at again, less often.)
+                            match state {
+                                Some((State::Starting | State::On, _)) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)),
+                                Some((State::Failed(_), _)) => ui.ctx().request_repaint_after(std::time::Duration::from_secs(2)),
+                                _ => {}
                             }
                         });
                     });

@@ -223,6 +223,14 @@ impl Run {
         false
     }
 
+    /// Through a computer by its ID, and ended for good.
+    fn over(&self) -> bool {
+        #[cfg(feature = "remote")]
+        return self.by_id.as_ref().is_some_and(|f| f.over());
+        #[cfg(not(feature = "remote"))]
+        false
+    }
+
     fn through_id(&self) -> bool {
         #[cfg(feature = "remote")]
         return self.by_id.is_some();
@@ -406,7 +414,7 @@ pub fn open_count(address: &str, tunnels: &[Tunnel]) -> usize {
 
 /// Whether any tunnel is open or opening.
 pub fn any_open() -> bool {
-    RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().any(|r| r.through_id() || r.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))))
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().any(|r| r.through_id() && !r.over() || r.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))))
 }
 
 /// Opens every tunnel set to start with the app; returns why those that could not, could not.
