@@ -1,8 +1,7 @@
-What a review of 0.33.27 found, and slow links.
+Three faults of 0.33.28, found by a review.
 
-- **The pacing of 0.33.27** no longer uses up its allowance while nothing is sent (a frame or a key after a quiet moment could go out a packet a millisecond), and keeps its rate on a system whose timers are coarse (Windows).
-- **`sshremote tunnel`** started with `nohup` stays up when the terminal closes; it takes an ID of any length and an address as the window writes it; stopped, a tunnel by ID is closed at the other computer before the command ends.
-- **On a slow link**, the person at the computer is told what a connection that only forwards does from the start: its first word is waited for longer (up to a second and a half; other connections say theirs at once and wait no longer than before).
-- A viewer that says it counts what is written is held to its window by the computer too.
+- **Pacing** let four times its burst out at once after any quiet moment (a full picture after a still screen), not only when a timer woke late: what it was made to prevent.
+- **More than 64 connections that back up at once** through a tunnel no longer lose one: each is held to its own window, and all may fill theirs.
+- **`sshremote tunnel`** took an SSH name made of six to twelve digits (also with dashes) for an ID. A name that is a computer here is that computer; an ID written apart is taken only in threes, as the window shows it. `sshremote://ID` without a relay means the usual relay, as in every other command.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
