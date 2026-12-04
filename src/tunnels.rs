@@ -133,6 +133,17 @@ struct Run {
 
 static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
 
+/// The tunnel command was told to stop (a signal).
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The address of the computer by `id` as the window keeps it: through the relay set here.
+fn by_id(id: &str) -> String {
+    #[cfg(feature = "remote")]
+    return crate::access::address(id, &crate::access::relay());
+    #[cfg(not(feature = "remote"))]
+    format!("sshremote://{id}")
+}
+
 /// The password given on the command line for a computer reached by its ID (`cli`), used
 /// before a saved one.
 static GIVEN: Mutex<Option<String>> = Mutex::new(None);
@@ -161,7 +172,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let address = address.filter(|_| !tunnels.is_empty()).ok_or(USAGE)?;
     // An ID alone is the computer by that ID, through the usual relay.
     let digits: String = address.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
-    let address = if digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()) { format!("sshremote://{digits}") } else { address };
+    let address = if digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()) { by_id(&digits) } else { address };
     // (As the window hands a password over: not on a command line others can read.)
     if let Some(p) = std::env::var_os(crate::PASSWORD_VAR) {
         GIVEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| p.to_string_lossy().into_owned());
@@ -169,13 +180,36 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         unsafe { std::env::remove_var(crate::PASSWORD_VAR) };
     }
     for t in &tunnels {
-        start(&address, ssh_port, t)?;
+        if let Err(e) = start(&address, ssh_port, t) {
+            stop_others(&address, &[]);
+            return Err(e);
+        }
     }
-    let mut said: Vec<Option<State>> = vec![None; tunnels.len()];
+    // Stopped from outside, the forwards are closed first (their ssh would go on without it).
+    #[cfg(unix)]
+    {
+        extern "C" fn stopped(_: libc::c_int) {
+            STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores to an atomic.
+            unsafe { libc::signal(sig, stopped as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        }
+    }
+    let mut said: Vec<Option<(State, bool)>> = vec![None; tunnels.len()];
     loop {
+        if STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+            stop_others(&address, &[]);
+            return Ok(());
+        }
         let mut left = false;
         for (t, was) in tunnels.iter().zip(said.iter_mut()) {
-            let now = state(&address, t);
+            let mut now = state(&address, t);
+            // (What ssh said as it ended is read a moment after it is seen to have ended.)
+            if matches!(now, State::Failed(_)) && was.as_ref().is_none_or(|w| !matches!(w.0, State::Failed(_))) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                now = state(&address, t);
+            }
             // One through ssh that failed has ended; one by ID tries again unless it is over.
             let again = tries_again(&address, t);
             left |= match &now {
@@ -183,18 +217,18 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 State::Failed(_) => again,
                 State::Off => false,
             };
-            if was.as_ref() != Some(&now) {
+            if was.as_ref() != Some(&(now.clone(), again)) {
                 match &now {
                     State::Starting => println!("{}: opening", t.label()),
                     State::On => println!("{}: open", t.label()),
                     State::Failed(why) => println!("{}: {}{}", t.label(), crate::lang::tr_msg(why), if again { " (trying again)" } else { "" }),
                     State::Off => println!("{}: closed", t.label()),
                 }
-                *was = Some(now);
+                *was = Some((now, again));
             }
         }
         if !left {
-            stop_all();
+            stop_others(&address, &[]);
             return Err("no tunnel is left open".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(300));

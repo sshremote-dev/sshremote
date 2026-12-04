@@ -1939,7 +1939,7 @@
  "The SSH host's sshremote is newer than this one and sent something it does not know (message {}); update it here.": "SSH hosti sshremote on sellest uuem ja saatis midagi, mida see ei tunne (sõnum {}); värskendage see siin.",
  "The SSH host's sshremote is older than this one and passed over a request it does not know (message {}); update it there.": "SSH hosti sshremote on sellest vanem ja jättis vahele päringu, mida see ei tunne (sõnum {}); värskendage see seal.",
  "The SSH Remote app that opened this page is signed in with you.": "SSH Remote'i rakendus, mis selle lehe avas, on teie kontoga sisse logitud.",
- "the SSH Remote on that computer is older and opens no port there; update it": "selle arvuti SSH Remote on vanem ega ava seal porti; uuendage seda",
+ "the SSH Remote on that computer is older and opens no port there; update it": "teise arvuti SSH Remote on vanem ega ava seal porti; uuendage seda",
  "The SSH Remote service: reachable after a restart, at the sign-in and lock screens, with no window open.": "SSH Remote'i teenus: kättesaadav pärast taaskäivitamist, sisselogimis- ja lukustuskuval, ka ilma avatud aknata.",
  "The SSH Remote site": "SSH Remote'i sait",
  "The straight connection through the routers stopped working (a network that cuts UDP, say); it connects through the relay instead.": "Otseühendus läbi ruuterite lakkas töötamast (näiteks UDP-d blokeeriv võrk); selle asemel ühendatakse relee kaudu.",

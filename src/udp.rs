@@ -22,6 +22,9 @@ const MSS: usize = 1180;
 const SEND_LIMIT: usize = 4 << 20;
 const RECV_LIMIT: usize = 4 << 20;
 const MAX_CWND: f64 = 4096.0;
+/// Packets that may go out at once; a larger window goes out spread over the round trip (the
+/// other side's socket holds a few hundred, and what came faster than it was read was lost).
+const BURST: f64 = 64.0;
 const MIN_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_secs(3);
 /// Nothing heard for this long: the path is gone (both sides keep it alive more often).
@@ -157,6 +160,9 @@ struct State {
     rack: Option<Instant>,
     cwnd: f64,
     ssthresh: f64,
+    /// Packets that may go out now, as of when, and when the next may (`BURST`).
+    tokens: (f64, Instant),
+    pace_due: Option<Instant>,
     recover: u64,
     srtt: Option<Duration>,
     rttvar: Duration,
@@ -212,6 +218,8 @@ impl State {
             rack: None,
             cwnd: 10.0,
             ssthresh: MAX_CWND,
+            tokens: (BURST, Instant::now()),
+            pace_due: None,
             recover: 0,
             srtt: None,
             rttvar: Duration::ZERO,
@@ -376,7 +384,27 @@ impl Inner {
         // other side waits for is, which it always takes.
         let limit = (st.cwnd as usize).min(st.window.max(1) as usize);
         let now = Instant::now();
+        // A window larger than a burst is sent at the rate that fills it in a round trip (a
+        // little faster, so the window stays the limit).
+        let rate = st.srtt.filter(|_| st.cwnd > BURST).map(|rtt| st.cwnd * 1.25 / rtt.as_secs_f64().max(1e-4));
+        st.tokens = match rate {
+            Some(r) => ((st.tokens.0 + r * now.duration_since(st.tokens.1).as_secs_f64()).min(BURST), now),
+            None => (BURST, now),
+        };
+        st.pace_due = None;
         while st.flight.len().saturating_sub(st.lost.len()) < limit {
+            if let Some(r) = rate
+                && st.tokens.0 < 1.0
+            {
+                if st.lost.is_empty() && st.queue.is_empty() {
+                    break;
+                }
+                // The timers send on when the next may go.
+                st.pace_due = Some(now + Duration::from_secs_f64((1.0 - st.tokens.0) / r));
+                self.timer.notify_all();
+                break;
+            }
+            st.tokens.0 -= 1.0;
             if let Some(seq) = st.lost.pop_first() {
                 if let Some(data) = st.flight.get(&seq).map(|s| s.data.clone()) {
                     self.send(st, DATA, &[&wire(seq), &data], to);
@@ -742,6 +770,9 @@ impl Inner {
                     self.send(st, PING, &[], to);
                 }
                 self.pump(st);
+                if let Some(t) = st.pace_due {
+                    next = next.min(t);
+                }
                 if let Some(t) = st.ack_at {
                     next = next.min(t);
                 }

@@ -1939,7 +1939,7 @@
  "The SSH host's sshremote is newer than this one and sent something it does not know (message {}); update it here.": "SSH ہوسٹ کا sshremote اس سے نیا ہے اور اس نے کچھ ایسا بھیجا جو یہ نہیں جانتا (پیغام {})؛ اسے یہاں اپ ڈیٹ کریں۔",
  "The SSH host's sshremote is older than this one and passed over a request it does not know (message {}); update it there.": "SSH ہوسٹ کا sshremote اس سے پرانا ہے اور اس نے ایک نامعلوم درخواست چھوڑ دی (پیغام {})؛ اسے وہاں اپ ڈیٹ کریں۔",
  "The SSH Remote app that opened this page is signed in with you.": "جس SSH Remote ایپ نے یہ صفحہ کھولا، وہ اب آپ کے اکاؤنٹ سے سائن ان ہے۔",
- "the SSH Remote on that computer is older and opens no port there; update it": "اس کمپیوٹر پر SSH Remote پرانا ہے اور وہاں پورٹ نہیں کھولتا؛ اسے اپ ڈیٹ کریں",
+ "the SSH Remote on that computer is older and opens no port there; update it": "دوسرے کمپیوٹر پر SSH Remote پرانا ہے اور وہاں پورٹ نہیں کھولتا؛ اسے اپ ڈیٹ کریں",
  "The SSH Remote service: reachable after a restart, at the sign-in and lock screens, with no window open.": "SSH Remote سروس: ری اسٹارٹ کے بعد، سائن ان اور لاک اسکرینوں پر، بغیر کسی کھلی ونڈو کے قابل رسائی۔",
  "The SSH Remote site": "SSH Remote کی سائٹ",
  "The straight connection through the routers stopped working (a network that cuts UDP, say); it connects through the relay instead.": "راؤٹرز کے ذریعے براہ راست کنکشن نے کام کرنا بند کر دیا (مثلاً ایسا نیٹ ورک جو UDP کاٹ دے)؛ اس کے بجائے یہ ریلے کے ذریعے مربوط ہوتا ہے۔",

@@ -1939,7 +1939,7 @@
  "The SSH host's sshremote is newer than this one and sent something it does not know (message {}); update it here.": "Le sshremote de l'hôte SSH est plus récent que celui-ci et a envoyé quelque chose qu'il ne connaît pas (message {}) ; mettez-le à jour ici.",
  "The SSH host's sshremote is older than this one and passed over a request it does not know (message {}); update it there.": "Le sshremote de l'hôte SSH est plus ancien que celui-ci et a ignoré une requête qu'il ne connaît pas (message {}) ; mettez-le à jour là-bas.",
  "The SSH Remote app that opened this page is signed in with you.": "L'application SSH Remote qui a ouvert cette page est connectée avec votre compte.",
- "the SSH Remote on that computer is older and opens no port there; update it": "le SSH Remote de cet ordinateur est plus ancien et n'y ouvre aucun port ; mettez-le à jour",
+ "the SSH Remote on that computer is older and opens no port there; update it": "le SSH Remote de l'autre ordinateur est plus ancien et n'y ouvre aucun port ; mettez-le à jour",
  "The SSH Remote service: reachable after a restart, at the sign-in and lock screens, with no window open.": "Le service SSH Remote : joignable après un redémarrage, sur les écrans de connexion et de verrouillage, sans fenêtre ouverte.",
  "The SSH Remote site": "Le site de SSH Remote",
  "The straight connection through the routers stopped working (a network that cuts UDP, say); it connects through the relay instead.": "La connexion directe à travers les routeurs a cessé de fonctionner (un réseau qui coupe l'UDP, par exemple) ; la connexion passe par le relais à la place.",

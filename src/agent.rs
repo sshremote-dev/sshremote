@@ -931,14 +931,14 @@ fn serve_with(
         ending |= gone;
         if ending && msgs.is_empty() && queued.is_empty() {
             // (One that came and went at once is made known all the same.)
+            if let Ok(why) = why.try_recv() {
+                let _ = send(enc, &ToClient::Error(why));
+                let _ = enc.flush();
+            }
             if chat.to_tell {
                 let _ = chat.notice(allowed);
                 // (Long enough to be seen: it goes with this process.)
                 thread::sleep(Duration::from_secs(4));
-            }
-            if let Ok(why) = why.try_recv() {
-                let _ = send(enc, &ToClient::Error(why));
-                let _ = enc.flush();
             }
             return Ok(());
         }
