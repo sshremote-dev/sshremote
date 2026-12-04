@@ -985,6 +985,6 @@ impl Remote {
                 }
             }
         });
-        menu.on_hover_text(t!("This computer: lock, restart, keep its keyboard out, hide its screen"));
+        menu.on_hover_text(t!("That computer: lock, restart, keep its keyboard out, hide its screen"));
     }
 }

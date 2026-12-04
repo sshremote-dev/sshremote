@@ -786,7 +786,7 @@ impl Remote {
             }
             if self.screenless {
                 // No picture will come: what there is instead, said where it would be.
-                let text = t!("This computer's screen cannot be shown here.\nIts terminal and files work: pick them above.");
+                let text = t!("That computer's screen cannot be shown here.\nIts terminal and files work: pick them above.");
                 ui.painter().text(pic_area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), ui.visuals().weak_text_color());
                 None
             } else {

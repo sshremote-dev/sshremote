@@ -723,7 +723,7 @@ fn serve_with(
         && !headless
         && let Err(why) = cap.windows()
     {
-        send(enc, &ToClient::Notice(crate::lang::fill(n!("This computer's screen cannot be shown: {}. Its terminal and files work."), &[&why]))).map_err(io_err)?;
+        send(enc, &ToClient::Notice(crate::lang::fill(n!("That computer's screen cannot be shown: {}. Its terminal and files work."), &[&why]))).map_err(io_err)?;
     }
     // Awake, the screen on, for as long as someone looks at it.
     let _awake = crate::sys::keep_awake();
@@ -740,7 +740,7 @@ fn serve_with(
         match crate::access::recordings_made().and_then(|d| crate::record::Recording::session(&d, cap.desktop_size())) {
             Ok(r) => {
                 rec.0 = Some(r);
-                send(enc, &ToClient::Notice(n!("This computer records this session.").into())).map_err(io_err)?;
+                send(enc, &ToClient::Notice(n!("That computer records this session.").into())).map_err(io_err)?;
             }
             Err(e) => eprintln!("sshremote agent: the session is not recorded: {e}"),
         }
@@ -1060,7 +1060,7 @@ fn serve_with(
                                 *screens = crate::display::Session::new(cap.name());
                                 resized!();
                             }
-                            Err(e) => send(enc, &ToClient::Notice(crate::lang::fill(n!("This computer's screen cannot be shown: {}. Its terminal and files work."), &[&e]))).map_err(io_err)?,
+                            Err(e) => send(enc, &ToClient::Notice(crate::lang::fill(n!("That computer's screen cannot be shown: {}. Its terminal and files work."), &[&e]))).map_err(io_err)?,
                         }
                     }
                     let t = target(desk, &s, cap.resizable());
@@ -1220,7 +1220,7 @@ fn serve_with(
                 }
                 ToAgent::Host { act, on } => {
                     if act != crate::hostctl::QUERY {
-                        let text = host.act(act, on).unwrap_or_else(|e| crate::lang::fill(n!("This computer: {}"), &[&e]));
+                        let text = host.act(act, on).unwrap_or_else(|e| crate::lang::fill(n!("That computer: {}"), &[&e]));
                         send(enc, &ToClient::Notice(text)).map_err(io_err)?;
                     }
                     let can = if allowed & crate::grant::POWER != 0 { crate::hostctl::can() } else { 0 };
@@ -1313,7 +1313,7 @@ fn serve_with(
                 ToAgent::ClipImage(png) if png.is_empty() => {}
                 ToAgent::ClipImage(png) => {
                     if !clip.set_image(png) {
-                        send(enc, &ToClient::Notice(n!("The picture could not be put on this computer's clipboard").into())).map_err(io_err)?;
+                        send(enc, &ToClient::Notice(n!("The picture could not be put on that computer's clipboard").into())).map_err(io_err)?;
                     }
                 }
                 ToAgent::FileStart { id, size, dir, name } => {

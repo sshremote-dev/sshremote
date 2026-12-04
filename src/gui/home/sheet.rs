@@ -444,9 +444,9 @@ impl App {
         kit::card(ui, |ui| {
             if s.tunnels.is_empty() {
                 let about = if s.by_id {
-                    t!("Ports forwarded through this computer while SSH Remote runs, with its saved password: a port here that leads somewhere it reaches.")
+                    t!("Ports forwarded through that computer while SSH Remote runs, with its saved password: a port here that leads somewhere it reaches.")
                 } else {
-                    t!("Ports forwarded through this computer while SSH Remote runs, signing in with your SSH keys: a port here that leads somewhere it reaches, one there that leads here, or a SOCKS proxy.")
+                    t!("Ports forwarded through that computer while SSH Remote runs, signing in with your SSH keys: a port here that leads somewhere it reaches, one there that leads here, or a SOCKS proxy.")
                 };
                 ui.add(egui::Label::new(RichText::new(about).weak().size(12.5)).wrap());
                 return;

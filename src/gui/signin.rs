@@ -54,7 +54,7 @@ impl SignIn {
             let refusal = Refusal::of(&why);
             let wants_code = refusal.is_some_and(Refusal::wants_code);
             let why = match refusal {
-                _ if wants_code => t!("The password was right; this computer wants the code of its authenticator app too.").to_string(),
+                _ if wants_code => t!("The password was right; that computer wants the code of its authenticator app too.").to_string(),
                 Some(Refusal::WrongPassword) => t!("That password was not accepted.").to_string(),
                 Some(Refusal::NoRequests) if why == crate::net::NO_REQUESTS => t!("That computer lets nobody in without its password.").to_string(),
                 _ => why,
