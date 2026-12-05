@@ -1761,8 +1761,10 @@ mod tests {
     fn ports_let_go_of_together_open_again() {
         for _ in 0..20 {
             let mut ports = Ports::default();
-            let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            let (a, b) = (free(), free());
+            // (Both held while the other is picked, so the two differ.)
+            let (la, lb) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+            let (a, b) = (la.local_addr().unwrap().port(), lb.local_addr().unwrap().port());
+            drop((la, lb));
             ports.listen(a).unwrap();
             ports.listen(b).unwrap();
             ports.unlisten(a);

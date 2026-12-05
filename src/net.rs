@@ -1149,10 +1149,10 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
             let mut len = [0u8; 2];
             if let Err(e) = s.read_exact(&mut len) {
                 // A computer that will not check a password now hangs up before the exchange.
-                return Err(if e.kind() == io::ErrorKind::UnexpectedEof && request {
-                    io::Error::new(io::ErrorKind::PermissionDenied, NO_REQUESTS_OR_OLD)
-                } else if late() {
+                return Err(if late() {
                     io::Error::new(io::ErrorKind::TimedOut, "the computer did not answer the password in time")
+                } else if e.kind() == io::ErrorKind::UnexpectedEof && request {
+                    io::Error::new(io::ErrorKind::PermissionDenied, NO_REQUESTS_OR_OLD)
                 } else if ports_asked && matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) {
                     io::Error::new(io::ErrorKind::ConnectionRefused, PORTS_REFUSED)
                 } else if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -1510,10 +1510,14 @@ enum Straight {
     Refused(String, String),
     /// Nobody there answered for the ID.
     Missed,
+    /// None got in, and one hung up at the word that a connection only forwards (an older
+    /// computer does): why, should no other way get in either.
+    Door(String),
 }
 
 fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight {
     use std::net::ToSocketAddrs;
+    let mut door = None;
     for d in direct {
         let Some(to) = d.to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
         let Ok(mut s) = TcpStream::connect_timeout(&to, Duration::from_millis(700)) else { continue };
@@ -1525,9 +1529,13 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         let peer = s.peer_addr().ok();
         let pair = match view(s, password, !crate::transport::for_others(), None) {
             Ok(p) => p,
-            // (Also a hang-up at the word that a connection only forwards: it comes again
-            // without it, which the relay cannot stand in for.)
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.to_string().contains(PORTS_REFUSED) => return Straight::Refused(d.clone(), e.to_string()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Straight::Refused(d.clone(), e.to_string()),
+            // (A hang-up at the word that a connection only forwards: the next address may take
+            // it; if none gets in, said so, to come again without it.)
+            Err(e) if e.to_string().contains(PORTS_REFUSED) => {
+                door = Some(e.to_string());
+                continue;
+            }
             Err(_) => continue,
         };
         // Past the relay from the start, as the window and the probe say.
@@ -1535,7 +1543,7 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         pair.1.ender().set_idle_limit(Duration::from_secs(120));
         return Straight::In(pair, d.clone());
     }
-    Straight::Missed
+    door.map_or(Straight::Missed, Straight::Door)
 }
 
 /// How a viewer got in by its ID: `straight` at that address (else through the relay);
@@ -1563,19 +1571,24 @@ pub fn accept_direct(s: &mut TcpStream, id: &str) -> bool {
 pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[String], relays: &[String]) -> Result<((SealedReader, SealedWriter), Way), String> {
     let fresh = with_ticket(addr, password)?;
     let password = fresh.as_ref();
+    // A hang-up at the word that a connection only forwards, at an address of this network:
+    // the error, should the relay not get in either (it may be gone for that computer).
+    let mut door = None;
     match connect_direct(addr, password, proven) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
         Straight::Refused(_, why) => return Err(why),
+        Straight::Door(why) => door = Some(why),
         Straight::Missed => {}
     }
     match connect_direct(addr, password, found) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
         // Turned down there too: the password is wrong, as that address said.
         Straight::Refused(at, why) => return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|_| why),
+        Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
     }
     let through = seen_at(addr, relays);
-    Ok((connect(&through, password)?, Way::default()))
+    Ok((connect(&through, password).map_err(|e| door.unwrap_or(e))?, Way::default()))
 }
 
 /// The relay to call the computer through: its own, unless that one does not see it and one of
@@ -2089,10 +2102,41 @@ mod tests {
         });
         let addr = Address { id: "123456789".into(), relay: "127.0.0.1:1".into(), ..Address::default() };
         match connect_direct(&addr, &format!("{PORTS_MARK}door password 1"), &[at]) {
-            Straight::Refused(_, why) => assert!(why.contains(PORTS_REFUSED), "{why}"),
+            Straight::Door(why) => assert!(why.contains(PORTS_REFUSED), "{why}"),
+            Straight::Refused(..) => panic!("taken for a wrong password"),
             Straight::In(..) => panic!("in"),
             Straight::Missed => panic!("passed over"),
         }
+    }
+
+    /// One address that hangs up at the word at the door does not keep the next from taking the
+    /// connection (a passing drop there marks nothing).
+    #[test]
+    fn a_hang_up_at_one_address_leaves_the_next_to_take_it() {
+        let hangs = TcpListener::bind("127.0.0.1:0").unwrap();
+        let takes = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b) = (hangs.local_addr().unwrap().to_string(), takes.local_addr().unwrap().to_string());
+        thread::spawn(move || {
+            let (mut s, _) = hangs.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(s.try_clone().unwrap()), &mut line).unwrap();
+            s.write_all(b"ok\n").unwrap();
+            let _ = s.read_exact(&mut [0u8; 2]);
+        });
+        let agent = thread::spawn(move || {
+            let (mut s, _) = takes.accept().unwrap();
+            let mut line = [0u8; 1];
+            while s.read_exact(&mut line).is_ok() && line[0] != b'\n' {}
+            s.write_all(b"ok\n").unwrap();
+            handshake(s, "door password 1", false, &now).map(|(_r, w)| w.ports_only())
+        });
+        let addr = Address { id: "123456789".into(), relay: "127.0.0.1:1".into(), ..Address::default() };
+        match connect_direct(&addr, &format!("{PORTS_MARK}door password 1"), &[a, b.clone()]) {
+            Straight::In(_, at) => assert_eq!(at, b),
+            Straight::Door(why) | Straight::Refused(_, why) => panic!("{why}"),
+            Straight::Missed => panic!("passed over"),
+        }
+        assert!(agent.join().unwrap().unwrap(), "the word reached the one that took it");
     }
 
     /// A computer older than the word at the door hangs up at it (it reads the bit as part of
