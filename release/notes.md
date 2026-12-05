@@ -1,5 +1,7 @@
-No screen opened for a tunnel, also the first time.
+What a review of 0.33.31 to 0.33.33 found in tunnels through a computer reached by its ID.
 
-- **A tunnel to a computer this one has not reached before** no longer opens its screen for a moment (on a Mac, the recording mark stayed about three and a half seconds): it says at the door that it only forwards, as 0.33.30 did only to computers it already knew. A computer older than 0.33.30 hangs up at that word, and the tunnel comes again at once as before (measured: no slower than a later one); it is asked again a day later, in case it was updated.
+- **A tunnel to a computer older than 0.33.30 reached on this network** (not through the relay) came up no more in 0.33.33: it said at the door that it only forwards, the older computer hung up, and the tunnel never came again plainly. It does now.
+- **Tunnels that open ports there**, several closed and opened again at once, each get their port back at once; one past the computer's sixty-four is told so, where it waited unanswered and could take a later answer for its own.
+- A connection that only forwards and finds the computer slow to answer is told it timed out, where it tried again at once.
 
 Install with one line (`irm https://sshremote.dev/install.ps1 | iex` in PowerShell, `curl -fsSL https://sshremote.dev/install.sh | sh` on macOS and Linux), or download the file for your system below. An installed copy updates itself with `sshremote update`. `SHA256SUMS` lists every file's SHA-256, as does the signed [list](https://sshremote.dev/download/latest.json) the program updates from.
