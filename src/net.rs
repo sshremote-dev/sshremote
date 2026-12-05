@@ -1151,6 +1151,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
                 // A computer that will not check a password now hangs up before the exchange.
                 return Err(if e.kind() == io::ErrorKind::UnexpectedEof && request {
                     io::Error::new(io::ErrorKind::PermissionDenied, NO_REQUESTS_OR_OLD)
+                } else if late() {
+                    io::Error::new(io::ErrorKind::TimedOut, "the computer did not answer the password in time")
                 } else if ports_asked && matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) {
                     io::Error::new(io::ErrorKind::ConnectionRefused, PORTS_REFUSED)
                 } else if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -1523,7 +1525,9 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         let peer = s.peer_addr().ok();
         let pair = match view(s, password, !crate::transport::for_others(), None) {
             Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Straight::Refused(d.clone(), e.to_string()),
+            // (Also a hang-up at the word that a connection only forwards: it comes again
+            // without it, which the relay cannot stand in for.)
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.to_string().contains(PORTS_REFUSED) => return Straight::Refused(d.clone(), e.to_string()),
             Err(_) => continue,
         };
         // Past the relay from the start, as the window and the probe say.
@@ -2066,6 +2070,28 @@ mod tests {
         drop(stall);
         for h in agent.join().unwrap() {
             let _ = h.join();
+        }
+    }
+
+    /// An older computer reached at a straight address that hangs up at the word at the door
+    /// is told as that, not passed over for the relay (which could not stand in for it).
+    #[test]
+    fn a_hang_up_at_the_door_on_a_straight_address_is_kept() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(s.try_clone().unwrap()), &mut line).unwrap();
+            s.write_all(b"ok\n").unwrap();
+            let mut len = [0u8; 2];
+            let _ = s.read_exact(&mut len);
+        });
+        let addr = Address { id: "123456789".into(), relay: "127.0.0.1:1".into(), ..Address::default() };
+        match connect_direct(&addr, &format!("{PORTS_MARK}door password 1"), &[at]) {
+            Straight::Refused(_, why) => assert!(why.contains(PORTS_REFUSED), "{why}"),
+            Straight::In(..) => panic!("in"),
+            Straight::Missed => panic!("passed over"),
         }
     }
 

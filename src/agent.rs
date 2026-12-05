@@ -1162,7 +1162,12 @@ fn serve_with(
                         at.map(|i| declared.remove(i));
                     } else if kind == crate::proto::TUNNEL_REMOTE && at.is_some() {
                         send(enc, &ToClient::PortListening2 { port, ok: false, text: format!("127.0.0.1:{port}: already opened through this connection") }).map_err(io_err)?;
-                    } else if declared.len() < 64 {
+                    } else if declared.len() >= 64 {
+                        // (Answered all the same: the viewer pairs answers with what it asked.)
+                        if kind == crate::proto::TUNNEL_REMOTE {
+                            send(enc, &ToClient::PortListening2 { port, ok: false, text: n!("too many connections at once").into() }).map_err(io_err)?;
+                        }
+                    } else {
                         let opened = if kind == crate::proto::TUNNEL_REMOTE { ports.listen(port) } else { Ok(()) };
                         if kind == crate::proto::TUNNEL_REMOTE {
                             send(enc, &ToClient::PortListening2 { port, ok: opened.is_ok(), text: opened.clone().err().unwrap_or_default() }).map_err(io_err)?;

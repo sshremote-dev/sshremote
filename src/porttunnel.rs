@@ -41,6 +41,8 @@ pub struct Forward {
 
 /// One forward, as the connection that carries it holds it.
 struct Part {
+    /// Its own number, never another's (`PARTS`).
+    id: usize,
     way: Way,
     /// Its port: here, or for `Way::Remote` on the computer.
     port: u16,
@@ -122,6 +124,9 @@ pub fn learn_door(address: &str, takes: bool) {
         let _ = std::fs::write(dir.join("ports-only.json"), text);
     }
 }
+
+/// Forwards made so far: each one's number comes from it.
+static PARTS: AtomicUsize = AtomicUsize::new(1);
 
 /// The connections up now, for a forward to the same computer to join.
 static LINKS: Mutex<Vec<std::sync::Weak<Link>>> = Mutex::new(Vec::new());
@@ -365,7 +370,7 @@ pub fn open(address: &str, password: String, port: u16, way: Way) -> Result<Forw
 fn open_to(target: crate::transport::Target, port: u16, way: Way) -> Result<Forward, String> {
     let here = (!matches!(way, Way::Remote(..))).then_some(port);
     let proxy = way == Way::Socks;
-    let part = Arc::new(Part { way, port, status: Mutex::new(Status::Starting), stop: AtomicBool::new(false), over: AtomicBool::new(false), here, link: Mutex::new(std::sync::Weak::new()), tx: Mutex::new(None) });
+    let part = Arc::new(Part { id: PARTS.fetch_add(1, Ordering::Relaxed), way, port, status: Mutex::new(Status::Starting), stop: AtomicBool::new(false), over: AtomicBool::new(false), here, link: Mutex::new(std::sync::Weak::new()), tx: Mutex::new(None) });
     if here.is_some() {
         let just_closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(p, at)| p == port && at.elapsed() < Duration::from_secs(1));
         let since = Instant::now();
@@ -575,8 +580,9 @@ fn run(link: &Arc<Link>, rx: Receiver<Event>) {
                 all(Status::Failed(why));
                 again = AGAIN;
                 if began.elapsed() < Duration::from_secs(10) {
-                    pause(wait, link, &rx);
-                    wait = (wait * 2).min(Duration::from_secs(60));
+                    if pause(wait, link, &rx) {
+                        wait = (wait * 2).min(Duration::from_secs(60));
+                    }
                 } else {
                     wait = Duration::from_secs(2);
                     soon = 2;
@@ -652,7 +658,7 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
     let mut writers: HashMap<u32, Conn<Vec<u8>>> = HashMap::new();
     // Whose each connection is, for a forward that leaves to take its own along.
     let mut owner: HashMap<u32, usize> = HashMap::new();
-    let who = |p: &Arc<Part>| Arc::as_ptr(p) as usize;
+    let who = |p: &Arc<Part>| p.id;
     // Connections to the proxy here, until the computer reached where they asked.
     let mut asking: HashMap<u32, (TcpStream, socks::Asked)> = HashMap::new();
     // Connections that send no more from here, and those that are sent no more from there:
@@ -733,6 +739,8 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
                 let me = who(p);
                 up.remove(&me);
                 retry.remove(&me);
+                // (Its answers still to come are passed over: they are no other's.)
+                pending.values_mut().for_each(|q| q.iter_mut().filter(|w| **w == me).for_each(|w| *w = 0));
                 if shared && asked.remove(&me) {
                     let (kind, host, port) = told(p);
                     ok &= sess.send(ToAgent::TunnelMore { add: false, kind, host, port }).is_ok();
@@ -1189,8 +1197,8 @@ pub struct Ports {
     half: Arc<AtomicBool>,
     /// The viewer counts what is written, as this side does (`PortWindow`).
     counted: bool,
-    /// The port opened here that was let go of last, and when (`unlisten`).
-    let_go: Option<(u16, Instant)>,
+    /// The ports opened here that were let go of a moment ago, and when (`unlisten`).
+    let_go: HashMap<u16, Instant>,
 }
 
 /// A port open here; its thread ends once this is dropped.
@@ -1339,7 +1347,8 @@ impl Ports {
             return Err(format!("127.0.0.1:{port}: ports below 1024 are not opened"));
         }
         // (One let go of a moment ago is closed by its own thread: given that moment.)
-        let just = self.let_go.is_some_and(|(p, at)| p == port && at.elapsed() < Duration::from_secs(1));
+        self.let_go.retain(|_, at| at.elapsed() < Duration::from_secs(1));
+        let just = self.let_go.contains_key(&port);
         let since = Instant::now();
         let listener = loop {
             match TcpListener::bind(("127.0.0.1", port)) {
@@ -1449,7 +1458,7 @@ impl Ports {
     /// Closes `port`, opened here for the viewer (who connected to it stays connected).
     pub fn unlisten(&mut self, port: u16) {
         self.listening.retain(|l| l.1 != port);
-        self.let_go = Some((port, Instant::now()));
+        self.let_go.insert(port, Instant::now());
     }
 
     /// The viewer carries several forwards on this connection, from now on.
@@ -1745,6 +1754,22 @@ mod tests {
         assert_eq!(asks(&[5, 1, 0, 5, 1, 0, 1, 10, 0, 0, 7, 0, 0]), None);
         assert_eq!(asks(b"GET / HTTP/1.1\r\n\r\n"), None);
         assert_eq!(asks(&[5, 1, 0, 5, 1, 0, 3, 11, b'e']), None);
+    }
+
+    /// Ports let go of together can each be opened again at once.
+    #[test]
+    fn ports_let_go_of_together_open_again() {
+        for _ in 0..20 {
+            let mut ports = Ports::default();
+            let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let (a, b) = (free(), free());
+            ports.listen(a).unwrap();
+            ports.listen(b).unwrap();
+            ports.unlisten(a);
+            ports.unlisten(b);
+            ports.listen(a).unwrap();
+            ports.listen(b).unwrap();
+        }
     }
 
     /// A port opened at the agent tells of who connects before what they send, carries both
