@@ -285,8 +285,7 @@ impl Credit {
         self.1.notify_all();
     }
 
-    /// The connection is over: its reader waits no more (and finds it closed). Whether it had
-    /// to wait for room.
+    /// The connection is over: its reader waits no more. Whether it had to wait for room.
     fn free(&self) -> bool {
         let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let held = *left < LEAST;
@@ -308,8 +307,7 @@ struct Ends {
 }
 
 impl Ends {
-    /// Broken off there before it ended, or let go of while held from sending more (which
-    /// nothing would read: left to end by itself, it could wait on): it is broken off here too.
+    /// Broken off there before it ended, or let go of while held from sending (it would wait on).
     fn broken(&self) -> bool {
         let at = |b: &AtomicBool| b.load(Ordering::Relaxed);
         !at(&self.there) || !at(&self.here) && at(&self.held)
@@ -343,7 +341,7 @@ impl<T> Conn<T> {
     /// The other side sends no more: the writer is told with `piece`, an empty one, or finds
     /// it so once what waits is written; false if it takes no more.
     fn end(&self, piece: T) -> bool {
-        self.ends.there.store(true, Ordering::Relaxed);
+        self.ends.there.store(true, Ordering::Release);
         !matches!(self.w.try_send(piece), Err(mpsc::TrySendError::Disconnected(_)))
     }
 }
@@ -1173,15 +1171,16 @@ fn read_in((session, id): (u32, u32), mut s: TcpStream, (credit, ends): (&Credit
 }
 
 /// What comes back for one connection, written to it: `wrote` hears how much, or None when it
-/// takes no more; `resets`: both sides say when a way of it ends (`Ends`). An empty piece, or
-/// the other side's end found once what waits is written, says that no more will come while
-/// the connection may still send, and it is shut once the pieces end.
+/// takes no more; `resets`: both sides say when a way of it ends (`Ends`). The other side's
+/// end (an empty piece) shuts its writing, and all of it is shut once the pieces end.
 fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, (ends, resets): (Arc<Ends>, bool), mut wrote: impl FnMut(Option<usize>)) {
     loop {
+        // (Looked at first: all that came before the end is queued by then.)
+        let ended = ends.there.load(Ordering::Acquire);
         let data = match rx.try_recv() {
             Ok(data) => data,
             Err(mpsc::TryRecvError::Empty) => {
-                if ends.there.load(Ordering::Relaxed) {
+                if ended {
                     let _ = s.shutdown(std::net::Shutdown::Write);
                 }
                 match rx.recv() {

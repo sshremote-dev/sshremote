@@ -1579,17 +1579,17 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
     }
     match connect_direct(addr, password, found) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
-        // Not reached through the relay either: what that address said, or a known address's
-        // hang-up at the door; reached, what the computer itself answered.
+        // What the computer itself answered through the relay; else what that address said, or
+        // a known address's hang-up at the door.
         Straight::Refused(at, why) => {
-            return connect(&seen_at(addr, relays), password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| if handed { e } else { door.unwrap_or(why) });
+            return connect(&seen_at(addr, relays), password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(answered, e)| if answered { e } else { door.unwrap_or(why) });
         }
         Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
     }
     let through = seen_at(addr, relays);
     // (What the computer itself answered through the relay is its answer, never hidden.)
-    Ok((connect(&through, password).map_err(|(handed, e)| door.filter(|_| !handed).unwrap_or(e))?, Way::default()))
+    Ok((connect(&through, password).map_err(|(answered, e)| door.filter(|_| !answered).unwrap_or(e))?, Way::default()))
 }
 
 /// The relay to call the computer through: its own, unless that one does not see it and one of
@@ -1641,8 +1641,8 @@ fn with_ticket<'a>(addr: &Address, password: &'a str) -> Result<std::borrow::Cow
     }
 }
 
-/// The computer called through its relay; an error says too whether the relay had handed the
-/// call to it (what came after is the computer's answer).
+/// The computer called through its relay; an error says too whether it is the computer's own
+/// answer (not a relay or a path that failed).
 fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWriter), (bool, String)> {
     let before = |e: String| (false, e);
     let fresh = with_ticket(addr, password).map_err(before)?;
@@ -1668,7 +1668,8 @@ fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWriter
     let local = s.peer_addr().is_ok_and(|a| a.ip().is_loopback());
     // Nor through a proxy: everything goes its way then.
     let punch = (straight_paths() && !local && !lost_lately(&addr.id) && crate::proxy::none()).then(|| Punch { viewer: true, relay: addr.relay.clone(), id: addr.id.clone(), udp: true });
-    let pair = view(s, password, !crate::transport::for_others(), punch).map_err(|e| (true, e.to_string()))?;
+    let answered = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied || [PORTS_REFUSED, REQUEST_BUSY].contains(&e.to_string().as_str());
+    let pair = view(s, password, !crate::transport::for_others(), punch).map_err(|e| (answered(&e), e.to_string()))?;
     // The agent answers a ping every second: two minutes of nothing is a dead path (a network
     // change, a NAT mapping dropped), and the viewer reconnects instead of freezing.
     pair.1.ender().set_idle_limit(Duration::from_secs(120));
@@ -2305,6 +2306,10 @@ mod tests {
                             "old" => hang_up(s),
                             "team" => drop(handshake_agent_passwords(s, None, None, None, None, &now, None, None, Some(&|_| None))),
                             "code" => drop(handshake_agent_2fa(s, "right one", Some(&crate::totp::new_secret()), &now, None)),
+                            // (Not this program: what it says is no answer.)
+                            "junk" => {
+                                let _ = s.write_all(&[1, 0]);
+                            }
                             _ => drop(handshake_agent(s, "right one", &now)),
                         });
                     }
@@ -2320,6 +2325,10 @@ mod tests {
             let e = connect_via(&relay(says), &given, &[door()], &[refuses()], &[]).err().unwrap();
             assert!(e.contains(PORTS_REFUSED), "{says}: {e}");
         }
+        let e = connect_via(&relay("junk"), &given, &[door()], &[refuses()], &[]).err().unwrap();
+        assert!(e.contains(PORTS_REFUSED), "a path that failed: {e}");
+        let e = connect_via(&relay("junk"), &given, &[], &[refuses()], &[]).err().unwrap();
+        assert!(e.contains("wrong password"), "a path that failed: {e}");
         let e = connect_via(&relay("right"), &given, &[door()], &[], &[]).err().unwrap();
         assert!(e.contains("wrong password"), "the computer's own answer: {e}");
         let e = connect_via(&relay("team"), &given, &[door()], &[], &[]).err().unwrap();

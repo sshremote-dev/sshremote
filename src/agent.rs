@@ -303,8 +303,8 @@ fn shown_dest(host: &str, port: u16) -> String {
     format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
 }
 
-/// The forwards a viewer said it carries (`TunnelMore`) as shown, each with how many; past
-/// sixty-four places, the rest counted together.
+/// The forwards a viewer said it carries (`TunnelMore`) as shown, each with how many; local ones
+/// past sixty-four places are counted together.
 #[derive(Default)]
 struct Declared(Vec<(u8, String, usize)>);
 
@@ -317,7 +317,7 @@ impl Declared {
     }
 
     fn add(&mut self, kind: u8, shown: String) {
-        let past = kind != crate::proto::TUNNEL_REMOTE && self.0.len() >= 64 && !self.has(kind, &shown);
+        let past = kind == crate::proto::TUNNEL_LOCAL && self.0.len() >= 64 && !self.has(kind, &shown);
         let shown = if past { PAST.to_string() } else { shown };
         match self.0.iter_mut().find(|d| d.0 == kind && d.1 == shown) {
             Some(d) => d.2 += 1,
@@ -327,7 +327,7 @@ impl Declared {
 
     fn remove(&mut self, kind: u8, shown: &str) {
         let at = self.0.iter().position(|d| d.0 == kind && d.1 == shown);
-        let at = at.or_else(|| self.0.iter().position(|d| d.0 == kind && d.1 == PAST && kind != crate::proto::TUNNEL_REMOTE));
+        let at = at.or_else(|| self.0.iter().position(|d| d.0 == kind && d.1 == PAST));
         if let Some(i) = at {
             self.0[i].2 -= 1;
             if self.0[i].2 == 0 {
@@ -1199,8 +1199,7 @@ fn serve_with(
                         *cap = Box::new(capture::NoScreen(String::new()));
                     }
                     if !add {
-                        // (Only a port this one opened: another's stays.)
-                        if kind == crate::proto::TUNNEL_REMOTE && declared.has(kind, &shown) {
+                        if kind == crate::proto::TUNNEL_REMOTE {
                             ports.unlisten(port);
                         }
                         declared.remove(kind, &shown);
