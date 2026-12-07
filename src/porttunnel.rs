@@ -1814,19 +1814,24 @@ mod tests {
     /// Ports let go of together can each be opened again at once.
     #[test]
     fn ports_let_go_of_together_open_again() {
+        let mut tried = 0;
         for _ in 0..20 {
             let mut ports = Ports::default();
             // (Both held while the other is picked, so the two differ.)
             let (la, lb) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
             let (a, b) = (la.local_addr().unwrap().port(), lb.local_addr().unwrap().port());
             drop((la, lb));
-            ports.listen(a).unwrap();
-            ports.listen(b).unwrap();
+            // (Another program may take one meanwhile: then two others are picked.)
+            if ports.listen(a).is_err() || ports.listen(b).is_err() {
+                continue;
+            }
             ports.unlisten(a);
             ports.unlisten(b);
             ports.listen(a).unwrap();
             ports.listen(b).unwrap();
+            tried += 1;
         }
+        assert!(tried > 10, "{tried}");
     }
 
     /// A port opened at the agent tells of who connects before what they send, carries both
