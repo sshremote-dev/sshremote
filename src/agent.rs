@@ -303,9 +303,8 @@ fn shown_dest(host: &str, port: u16) -> String {
     format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
 }
 
-/// The forwards a viewer that carries several on one connection said it carries (`TunnelMore`),
-/// as the person at the screen is shown them, each with how many: those to places past the
-/// first sixty-four are counted together (ports opened there are bounded by `Ports`).
+/// The forwards a viewer said it carries (`TunnelMore`) as shown, each with how many; past
+/// sixty-four places, the rest counted together.
 #[derive(Default)]
 struct Declared(Vec<(u8, String, usize)>);
 
@@ -1200,7 +1199,8 @@ fn serve_with(
                         *cap = Box::new(capture::NoScreen(String::new()));
                     }
                     if !add {
-                        if kind == crate::proto::TUNNEL_REMOTE {
+                        // (Only a port this one opened: another's stays.)
+                        if kind == crate::proto::TUNNEL_REMOTE && declared.has(kind, &shown) {
                             ports.unlisten(port);
                         }
                         declared.remove(kind, &shown);

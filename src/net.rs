@@ -1582,7 +1582,7 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
         // Not reached through the relay either: what that address said, or a known address's
         // hang-up at the door; reached, what the computer itself answered.
         Straight::Refused(at, why) => {
-            return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| if handed { e } else { door.unwrap_or(why) });
+            return connect(&seen_at(addr, relays), password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| if handed { e } else { door.unwrap_or(why) });
         }
         Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
