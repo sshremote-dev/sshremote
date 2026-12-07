@@ -1579,15 +1579,10 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
     }
     match connect_direct(addr, password, found) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
-        // Turned down there too: the password is wrong, as that address said; unless the relay
-        // meets a hang-up at the door (the computer is older), or reaches nobody where a known
-        // address of it did hang up there.
+        // Not reached through the relay either: what that address said, or a known address's
+        // hang-up at the door; reached, what the computer itself answered.
         Straight::Refused(at, why) => {
-            return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| match door {
-                _ if e.contains(PORTS_REFUSED) => e,
-                Some(door) if !handed => door,
-                _ => why,
-            });
+            return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| if handed { e } else { door.unwrap_or(why) });
         }
         Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
@@ -2267,9 +2262,8 @@ mod tests {
     }
 
     /// A hang-up at the door on this network is the answer when the relay does not reach the
-    /// computer (nobody by its ID, or too many tries), also over an unproven address's refusal,
-    /// and the relay's meeting one is kept over such a refusal; whatever the computer itself
-    /// answers through the relay is never hidden by it.
+    /// computer (nobody by its ID, or too many tries), also over an unproven address's refusal;
+    /// whatever the computer itself answers through the relay is never hidden.
     #[test]
     fn a_hang_up_at_the_door_is_said_unless_the_computer_answers() {
         let id = "482913075";
@@ -2310,6 +2304,7 @@ mod tests {
                         thread::spawn(move || match says {
                             "old" => hang_up(s),
                             "team" => drop(handshake_agent_passwords(s, None, None, None, None, &now, None, None, Some(&|_| None))),
+                            "code" => drop(handshake_agent_2fa(s, "right one", Some(&crate::totp::new_secret()), &now, None)),
                             _ => drop(handshake_agent(s, "right one", &now)),
                         });
                     }
@@ -2331,6 +2326,9 @@ mod tests {
         assert!(!e.contains(PORTS_REFUSED), "the computer's own answer: {e}");
         let e = connect_via(&relay("old"), &given, &[], &[refuses()], &[]).err().unwrap();
         assert!(e.contains(PORTS_REFUSED), "older, not a wrong password: {e}");
+        // Nor is it hidden by what an unproven address here said.
+        let e = connect_via(&relay("code"), &format!("{PORTS_MARK}right one"), &[], &[refuses()], &[]).err().unwrap();
+        assert_eq!(e, CODE_WANTED, "the computer's own answer");
     }
 
     /// A computer that wants a code: refused without it, or with a wrong one, though the

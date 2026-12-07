@@ -338,12 +338,14 @@ impl<T> Conn<T> {
     where
         T: Send + 'static,
     {
-        self.ends.there.store(true, Ordering::Relaxed);
+        // (Said once: a side that says it again is not given another.)
+        if self.ends.there.swap(true, Ordering::Relaxed) {
+            return true;
+        }
         match self.w.try_send(piece) {
             Err(mpsc::TrySendError::Full(piece)) => {
                 let w = self.w.clone();
-                std::thread::spawn(move || w.send(piece));
-                true
+                std::thread::Builder::new().spawn(move || w.send(piece)).is_ok()
             }
             sent => sent.is_ok(),
         }
@@ -1918,6 +1920,14 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(vec![1]));
         }
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Vec::new()), "then the end");
+        // Said again, it is not passed on again.
+        while conn.try_send(vec![1]).is_ok() {}
+        assert!(conn.end(Vec::new()));
+        for _ in 0..queued {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(vec![1]));
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no second end");
+        let (conn, rx) = Conn::<Vec<u8>>::new(false);
         drop(rx);
         assert!(!conn.end(Vec::new()), "a writer that is gone takes no more");
     }
