@@ -296,8 +296,7 @@ impl Credit {
 /// so that nothing still sending to it is left waiting (`write_out`).
 #[derive(Default)]
 struct Ends {
-    /// The other side said that it sends no more (also when the empty piece that says so to
-    /// the writer found no room).
+    /// The other side said that it sends no more.
     there: AtomicBool,
     /// The connection here sent no more: its reader read its end.
     here: AtomicBool,
@@ -333,11 +332,21 @@ impl<T> Conn<T> {
         self.w.try_send(piece)
     }
 
-    /// The other side sends no more: the writer is told with `piece`, an empty one; false if
-    /// it could not be (the connection is then closed once what waits is written).
-    fn end(&self, piece: T) -> bool {
+    /// The other side sends no more: the writer is told with `piece`, an empty one, after what
+    /// waits for it (a moment later where there is no room yet); false if it takes no more.
+    fn end(&self, piece: T) -> bool
+    where
+        T: Send + 'static,
+    {
         self.ends.there.store(true, Ordering::Relaxed);
-        self.w.try_send(piece).is_ok()
+        match self.w.try_send(piece) {
+            Err(mpsc::TrySendError::Full(piece)) => {
+                let w = self.w.clone();
+                std::thread::spawn(move || w.send(piece));
+                true
+            }
+            sent => sent.is_ok(),
+        }
     }
 }
 
@@ -1892,6 +1901,25 @@ mod tests {
         let c = Credit::new(false);
         (0..100_000).for_each(|_| c.took(CHUNK));
         assert_eq!(c.wait(CHUNK), CHUNK);
+    }
+
+    /// The end of what the other side sends reaches the writer after all that waits for it,
+    /// also when it came with no room left for it, and the connection stays meanwhile.
+    #[test]
+    fn the_end_waits_its_turn_behind_a_full_queue() {
+        let (conn, rx) = Conn::<Vec<u8>>::new(false);
+        let mut queued = 0;
+        while conn.try_send(vec![1]).is_ok() {
+            queued += 1;
+        }
+        assert!(conn.end(Vec::new()), "the end was taken");
+        assert!(conn.ends.there.load(Ordering::Relaxed));
+        for _ in 0..queued {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(vec![1]));
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Vec::new()), "then the end");
+        drop(rx);
+        assert!(!conn.end(Vec::new()), "a writer that is gone takes no more");
     }
 
     /// A computer that took the word at the door is asked with it always; one that did not, for

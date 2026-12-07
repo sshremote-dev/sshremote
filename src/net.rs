@@ -1579,16 +1579,22 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
     }
     match connect_direct(addr, password, found) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
-        // Turned down there too: the password is wrong, as that address said.
-        // (Unless the relay meets a hang-up at the door: the computer is older, not the password wrong.)
-        Straight::Refused(at, why) => return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|e| if e.contains(PORTS_REFUSED) { e } else { why }),
+        // Turned down there too: the password is wrong, as that address said; unless the relay
+        // meets a hang-up at the door (the computer is older), or reaches nobody where a known
+        // address of it did hang up there.
+        Straight::Refused(at, why) => {
+            return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(handed, e)| match door {
+                _ if e.contains(PORTS_REFUSED) => e,
+                Some(door) if !handed => door,
+                _ => why,
+            });
+        }
         Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
     }
     let through = seen_at(addr, relays);
-    // (A refusal from the computer itself is its own answer, never hidden.)
-    let unheard = |e: &str| matches!(Refusal::of(e), None | Some(Refusal::Offline | Refusal::NoAnswer));
-    Ok((connect(&through, password).map_err(|e| door.filter(|_| unheard(&e)).unwrap_or(e))?, Way::default()))
+    // (What the computer itself answered through the relay is its answer, never hidden.)
+    Ok((connect(&through, password).map_err(|(handed, e)| door.filter(|_| !handed).unwrap_or(e))?, Way::default()))
 }
 
 /// The relay to call the computer through: its own, unless that one does not see it and one of
@@ -1640,8 +1646,11 @@ fn with_ticket<'a>(addr: &Address, password: &'a str) -> Result<std::borrow::Cow
     }
 }
 
-pub fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWriter), String> {
-    let fresh = with_ticket(addr, password)?;
+/// The computer called through its relay; an error says too whether the relay had handed the
+/// call to it (what came after is the computer's answer).
+fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWriter), (bool, String)> {
+    let before = |e: String| (false, e);
+    let fresh = with_ticket(addr, password).map_err(before)?;
     let password = fresh.as_ref();
     // Dialled as remote access does: port 80 when the relay's own port is shut. For someone
     // else, a relay on this computer is told whom, so their calls are counted as theirs.
@@ -1649,13 +1658,13 @@ pub fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWr
         Some(whom) => crate::relaylink::dial_for(&addr.relay, whom),
         None => crate::relaylink::dial(&addr.relay),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| before(e.to_string()))?;
     // A relay that never answers does not hold the viewer.
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    writeln!(s, "viewer {}", addr.id).map_err(|e| e.to_string())?;
-    match crate::relaylink::line(&mut s).map_err(|e| e.to_string())?.as_str() {
+    writeln!(s, "viewer {}", addr.id).map_err(|e| before(e.to_string()))?;
+    match crate::relaylink::line(&mut s).map_err(|e| before(e.to_string()))?.as_str() {
         "ok" => {}
-        other => return Err(format!("relay: {other}")),
+        other => return Err(before(format!("relay: {other}"))),
     }
     // The agent may make a wrong guess wait its turn and a delay, but not forever.
     let _ = s.set_read_timeout(Some(VERDICT_LIMIT + Duration::from_secs(15)));
@@ -1664,7 +1673,7 @@ pub fn connect(addr: &Address, password: &str) -> Result<(SealedReader, SealedWr
     let local = s.peer_addr().is_ok_and(|a| a.ip().is_loopback());
     // Nor through a proxy: everything goes its way then.
     let punch = (straight_paths() && !local && !lost_lately(&addr.id) && crate::proxy::none()).then(|| Punch { viewer: true, relay: addr.relay.clone(), id: addr.id.clone(), udp: true });
-    let pair = view(s, password, !crate::transport::for_others(), punch).map_err(|e| e.to_string())?;
+    let pair = view(s, password, !crate::transport::for_others(), punch).map_err(|e| (true, e.to_string()))?;
     // The agent answers a ping every second: two minutes of nothing is a dead path (a network
     // change, a NAT mapping dropped), and the viewer reconnects instead of freezing.
     pair.1.ender().set_idle_limit(Duration::from_secs(120));
@@ -2258,8 +2267,9 @@ mod tests {
     }
 
     /// A hang-up at the door on this network is the answer when the relay does not reach the
-    /// computer, and the relay's meeting one is kept over an address's refusal; the computer's
-    /// own refusal through the relay is never hidden by it.
+    /// computer (nobody by its ID, or too many tries), also over an unproven address's refusal,
+    /// and the relay's meeting one is kept over such a refusal; whatever the computer itself
+    /// answers through the relay is never hidden by it.
     #[test]
     fn a_hang_up_at_the_door_is_said_unless_the_computer_answers() {
         let id = "482913075";
@@ -2289,13 +2299,19 @@ mod tests {
             });
             at
         };
-        let relay = |old: bool| {
+        // A relay that says `says`, or hands the viewer to an older computer, one that takes
+        // "right one", or one whose team's people alone come in.
+        let relay = |says: &'static str| {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let at = l.local_addr().unwrap().to_string();
             thread::spawn(move || {
                 while let Ok((mut s, _)) = l.accept() {
-                    if crate::relaylink::line(&mut s).is_ok_and(|l| l == format!("viewer {id}")) && writeln!(s, "ok").is_ok() {
-                        thread::spawn(move || if old { hang_up(s) } else { drop(handshake_agent(s, "right one", &now)) });
+                    if crate::relaylink::line(&mut s).is_ok_and(|l| l == format!("viewer {id}")) && writeln!(s, "{}", if says.contains(' ') { says } else { "ok" }).is_ok() {
+                        thread::spawn(move || match says {
+                            "old" => hang_up(s),
+                            "team" => drop(handshake_agent_passwords(s, None, None, None, None, &now, None, None, Some(&|_| None))),
+                            _ => drop(handshake_agent(s, "right one", &now)),
+                        });
                     }
                 }
             });
@@ -2305,9 +2321,15 @@ mod tests {
         let gone = Address { id: id.into(), relay: "127.0.0.1:1".into(), for_whom: None };
         let e = connect_via(&gone, &given, &[door()], &[], &[]).err().unwrap();
         assert!(e.contains(PORTS_REFUSED), "the relay did not reach it: {e}");
-        let e = connect_via(&relay(false), &given, &[door()], &[], &[]).err().unwrap();
+        for says in ["offline now", "too many attempts; wait a minute"] {
+            let e = connect_via(&relay(says), &given, &[door()], &[refuses()], &[]).err().unwrap();
+            assert!(e.contains(PORTS_REFUSED), "{says}: {e}");
+        }
+        let e = connect_via(&relay("right"), &given, &[door()], &[], &[]).err().unwrap();
         assert!(e.contains("wrong password"), "the computer's own answer: {e}");
-        let e = connect_via(&relay(true), &given, &[], &[refuses()], &[]).err().unwrap();
+        let e = connect_via(&relay("team"), &given, &[door()], &[], &[]).err().unwrap();
+        assert!(!e.contains(PORTS_REFUSED), "the computer's own answer: {e}");
+        let e = connect_via(&relay("old"), &given, &[], &[refuses()], &[]).err().unwrap();
         assert!(e.contains(PORTS_REFUSED), "older, not a wrong password: {e}");
     }
 

@@ -303,25 +303,66 @@ fn shown_dest(host: &str, port: u16) -> String {
     format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
 }
 
-/// What the forwards a viewer said it carries are, for the person at the screen: the network
-/// when one is a proxy, else where the first few lead.
-/// Room for one more forward: sixty-four, and past them the first to the network (still shown).
-fn room_for(declared: &[(u8, String)], kind: u8, at: Option<usize>) -> bool {
-    declared.len() < 64 || kind == crate::proto::TUNNEL_SOCKS && at.is_none()
-}
+/// The forwards a viewer that carries several on one connection said it carries (`TunnelMore`),
+/// as the person at the screen is shown them, each with how many: those to places past the
+/// first sixty-four are counted together (ports opened there are bounded by `Ports`).
+#[derive(Default)]
+struct Declared(Vec<(u8, String, usize)>);
 
-fn uses_of(declared: &[(u8, String)]) -> Option<String> {
-    if declared.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
-        return Some(crate::chat::NETWORK.into());
+/// Where the forwards past the first sixty-four places lead, together.
+const PAST: &str = "\u{2026}";
+
+impl Declared {
+    fn has(&self, kind: u8, shown: &str) -> bool {
+        self.0.iter().any(|d| d.0 == kind && d.1 == shown)
     }
-    let mut dests: Vec<&str> = Vec::new();
-    for (_, d) in declared {
-        if !dests.contains(&d.as_str()) {
-            dests.push(d);
+
+    fn add(&mut self, kind: u8, shown: String) {
+        let past = kind != crate::proto::TUNNEL_REMOTE && self.0.len() >= 64 && !self.has(kind, &shown);
+        let shown = if past { PAST.to_string() } else { shown };
+        match self.0.iter_mut().find(|d| d.0 == kind && d.1 == shown) {
+            Some(d) => d.2 += 1,
+            None => self.0.push((kind, shown, 1)),
         }
     }
-    let more = if dests.len() > 3 { ", \u{2026}" } else { "" };
-    (!dests.is_empty()).then(|| format!("{}{more}", dests[..dests.len().min(3)].join(", ")))
+
+    fn remove(&mut self, kind: u8, shown: &str) {
+        let at = self.0.iter().position(|d| d.0 == kind && d.1 == shown);
+        let at = at.or_else(|| self.0.iter().position(|d| d.0 == kind && d.1 == PAST && kind != crate::proto::TUNNEL_REMOTE));
+        if let Some(i) = at {
+            self.0[i].2 -= 1;
+            if self.0[i].2 == 0 {
+                self.0.remove(i);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// What they are, for the person at the screen: the network when one is a proxy, else
+    /// where the first few lead.
+    fn uses(&self) -> Option<String> {
+        if self.0.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
+            return Some(crate::chat::NETWORK.into());
+        }
+        let mut dests: Vec<&str> = Vec::new();
+        for (_, d, _) in &self.0 {
+            if d != PAST && !dests.contains(&d.as_str()) {
+                dests.push(d);
+            }
+        }
+        let mut shown = dests[..dests.len().min(3)].join(", ");
+        if dests.len() > 3 || self.has(crate::proto::TUNNEL_LOCAL, PAST) {
+            shown += if shown.is_empty() { "\u{2026}" } else { ", \u{2026}" };
+        }
+        (!shown.is_empty()).then_some(shown)
+    }
 }
 
 /// What a request refused for `why` is answered with.
@@ -895,8 +936,7 @@ fn serve_with(
     if ports_only() {
         (tunnel, screen.paused) = (Some(crate::proto::TUNNEL_LOCAL), true);
     }
-    // The forwards a viewer that carries several on this connection has said (`TunnelMore`).
-    let mut declared: Vec<(u8, String)> = Vec::new();
+    let mut declared = Declared::default();
     let mut call: Option<Call> = None;
     let mut typed = Typed::default();
     // A program started for the viewer, until its window is found and shown alone: one this
@@ -1159,29 +1199,24 @@ fn serve_with(
                         held.release(cap.as_mut());
                         *cap = Box::new(capture::NoScreen(String::new()));
                     }
-                    let at = declared.iter().position(|d| d.0 == kind && d.1 == shown);
                     if !add {
                         if kind == crate::proto::TUNNEL_REMOTE {
                             ports.unlisten(port);
                         }
-                        at.map(|i| declared.remove(i));
-                    } else if kind == crate::proto::TUNNEL_REMOTE && at.is_some() {
+                        declared.remove(kind, &shown);
+                    } else if kind == crate::proto::TUNNEL_REMOTE && declared.has(kind, &shown) {
                         send(enc, &ToClient::PortListening2 { port, ok: false, text: format!("127.0.0.1:{port}: already opened through this connection") }).map_err(io_err)?;
-                    } else if !room_for(&declared, kind, at) {
-                        // (Answered all the same: the viewer pairs answers with what it asked.)
-                        if kind == crate::proto::TUNNEL_REMOTE {
-                            send(enc, &ToClient::PortListening2 { port, ok: false, text: n!("too many connections at once").into() }).map_err(io_err)?;
-                        }
                     } else {
+                        // (Answered either way: the viewer pairs answers with what it asked.)
                         let opened = if kind == crate::proto::TUNNEL_REMOTE { ports.listen(port) } else { Ok(()) };
                         if kind == crate::proto::TUNNEL_REMOTE {
                             send(enc, &ToClient::PortListening2 { port, ok: opened.is_ok(), text: opened.clone().err().unwrap_or_default() }).map_err(io_err)?;
                         }
                         if opened.is_ok() {
-                            declared.push((kind, shown));
+                            declared.add(kind, shown);
                         }
                     }
-                    port_use = uses_of(&declared);
+                    port_use = declared.uses();
                 }
                 ToAgent::Tunnel { kind, host, port } => {
                     if kind & crate::proto::TUNNEL_COUNTS != 0 {
@@ -2491,18 +2526,35 @@ mod tests {
         Settings { view_w: w, view_h: h, scale, mode: Mode::True, fps: 30, formats: 0 }
     }
 
-    /// Forwards declared on one connection stop at sixty-four; the first to the network still
-    /// counts past them, and only it.
+    /// The forwards declared on one connection are kept within bounds however many there are,
+    /// and each still counts: the person at the screen is shown what is open as it comes and
+    /// goes, the network while any proxy is.
     #[test]
-    fn declared_forwards_are_bounded() {
+    fn declared_forwards_are_bounded_and_each_counts() {
         use crate::proto::{TUNNEL_LOCAL, TUNNEL_SOCKS};
-        let mut declared: Vec<(u8, String)> = (0..64).map(|i| (TUNNEL_LOCAL, format!("host:{i}"))).collect();
-        assert!(!room_for(&declared, TUNNEL_LOCAL, None));
-        assert!(room_for(&declared, TUNNEL_SOCKS, None));
-        declared.push((TUNNEL_SOCKS, crate::chat::NETWORK.to_string()));
-        assert!(!room_for(&declared, TUNNEL_SOCKS, Some(64)), "not a second time");
-        declared.truncate(10);
-        assert!(room_for(&declared, TUNNEL_LOCAL, None) && room_for(&declared, TUNNEL_SOCKS, Some(3)));
+        let network = || crate::chat::NETWORK.to_string();
+        let mut d = Declared::default();
+        for i in 0..1000 {
+            d.add(TUNNEL_LOCAL, format!("host:{i}"));
+            d.add(TUNNEL_SOCKS, network());
+        }
+        assert!(d.0.len() <= 66, "{}", d.0.len());
+        assert_eq!(d.uses(), Some(network()));
+        for _ in 0..999 {
+            d.remove(TUNNEL_SOCKS, &network());
+        }
+        assert_eq!(d.uses(), Some(network()), "one proxy is still open");
+        d.remove(TUNNEL_SOCKS, &network());
+        assert_eq!(d.uses().as_deref(), Some("host:0, host:1, host:2, \u{2026}"));
+        for i in 0..1000 {
+            d.remove(TUNNEL_LOCAL, &format!("host:{i}"));
+            assert_eq!(d.is_empty(), i == 999, "{i}");
+        }
+        // Two forwards to one place are two.
+        d.add(TUNNEL_LOCAL, "a:1".into());
+        d.add(TUNNEL_LOCAL, "a:1".into());
+        d.remove(TUNNEL_LOCAL, "a:1");
+        assert_eq!(d.uses().as_deref(), Some("a:1"));
     }
 
     /// The picture keeps the host's shape at the viewer's size exactly on the limiting side, is
