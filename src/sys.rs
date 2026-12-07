@@ -105,6 +105,23 @@ pub fn monitors() -> Vec<Local> {
     list
 }
 
+/// Tests: a port free here now, for a test to open in a moment: below those handed out for port
+/// 0, which other tests take meanwhile, and never the same one twice.
+#[cfg(test)]
+pub fn test_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    for _ in 0..10_000 {
+        let r = random(2);
+        let port = 20_000 + u16::from_le_bytes([r[0], r[1]]) % 12_000;
+        let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !given.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            given.push(port);
+            return port;
+        }
+    }
+    panic!("no free port from 20000 to 31999");
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: the monitors this computer seems to have.

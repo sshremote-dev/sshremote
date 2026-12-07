@@ -1563,14 +1563,7 @@ mod tests {
                 });
             }
         });
-        // (Each one another: a port let go of may be handed out again at once.)
-        let given = Mutex::new(std::collections::HashSet::new());
-        let free = || loop {
-            let p = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            if given.lock().unwrap().insert(p) {
-                break p;
-            }
-        };
+        let free = crate::sys::test_port;
         let target = || crate::transport::Target::Local { capture: "synthetic".into() };
         let on = |fwd: &Forward| {
             for _ in 0..100 {
@@ -1817,11 +1810,8 @@ mod tests {
         let mut tried = 0;
         for _ in 0..20 {
             let mut ports = Ports::default();
-            // (Both held while the other is picked, so the two differ.)
-            let (la, lb) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
-            let (a, b) = (la.local_addr().unwrap().port(), lb.local_addr().unwrap().port());
-            drop((la, lb));
-            // (Another program may take one meanwhile: then two others are picked.)
+            let (a, b) = (crate::sys::test_port(), crate::sys::test_port());
+            // (One taken meanwhile by another program: two others are picked.)
             if ports.listen(a).is_err() || ports.listen(b).is_err() {
                 continue;
             }
@@ -1840,7 +1830,7 @@ mod tests {
     fn a_port_opened_at_the_agent_carries_who_connects() {
         let mut ports = Ports::default();
         assert!(ports.listen(80).is_err());
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::sys::test_port();
         ports.listen(port).unwrap();
         assert!(ports.listen(port).is_err(), "taken");
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();

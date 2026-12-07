@@ -1934,7 +1934,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pw = dir.join("pw");
         std::fs::write(&pw, "secret-word").unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::sys::test_port();
         // A relay nobody listens on: an ID connection fails there and says so.
         let args: Vec<String> = ["--listen", &format!("127.0.0.1:{port}"), "--password-file", pw.to_str().unwrap(), "--relay", "127.0.0.1:1"]
             .iter()
@@ -2112,7 +2112,7 @@ Host: localhost
         std::fs::create_dir_all(&dir).unwrap();
         let pw = dir.join("pw");
         std::fs::write(&pw, "secret-word").unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::sys::test_port();
         let args: Vec<String> = ["--listen", &format!("127.0.0.1:{port}"), "--password-file", pw.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
         std::thread::spawn(move || run(&args));
         std::thread::sleep(Duration::from_millis(300));
@@ -2308,7 +2308,7 @@ Host: localhost
         std::fs::write(dir.join("pw"), "secret-word").unwrap();
         let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
         std::fs::write(dir.join("down.bin"), &payload).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::sys::test_port();
         let addr = format!("127.0.0.1:{port}");
         let args: Vec<String> =
             ["--listen", &addr, "--password-file", dir.join("pw").to_str().unwrap(), "--local-agent", "synthetic"]
