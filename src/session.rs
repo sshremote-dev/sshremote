@@ -1340,8 +1340,18 @@ mod tests {
         let open = |password: String| Session::open(&Target::Direct { addr: addr.clone(), password }, true).map(|(s, _, rx)| (s, rx));
         assert!(open(pw.clone()).err().is_some_and(|e| e.contains(crate::net::CODE_WANTED)), "the code is wanted");
         let (mut sess, rx) = open(format!("{pw}{CODE_SEP}{}", crate::totp::now(&secret))).expect("in with the code");
-        sess.send(ToAgent::TrustMe).unwrap();
+        // A viewer that would give the token itself is told why it gets none; the token stays.
+        sess.send(ToAgent::TrustMe { proves: false }).unwrap();
         let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < until, "nothing said");
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ev::Net(ToClient::Notice(n))) if n.contains("0.33.38") => break,
+                Ok(Ev::Net(ToClient::Trusted(_))) => panic!("a token for a viewer that would give it itself"),
+                _ => {}
+            }
+        }
+        sess.send(ToAgent::TrustMe { proves: true }).unwrap();
         let token = loop {
             assert!(Instant::now() < until, "no token came");
             if let Ok(Ev::Net(ToClient::Trusted(t))) = rx.recv_timeout(Duration::from_millis(200)) {

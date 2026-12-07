@@ -1505,7 +1505,7 @@ impl Remote {
     /// Asks the computer at `address` to let this one in without the two-step code from now on.
     pub(super) fn ask_trust(&mut self, address: String) -> Result<(), String> {
         self.trust_for = Some(address);
-        self.send(ToAgent::TrustMe)
+        self.send(ToAgent::TrustMe { proves: true })
     }
 
     /// The computer trusts this one: its token is kept for the next connections.

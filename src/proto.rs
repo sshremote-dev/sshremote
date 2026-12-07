@@ -235,8 +235,9 @@ pub enum ToAgent {
         name: String,
     },
     /// This viewer would be let in without the two-step code from now on: the agent answers
-    /// with `ToClient::Trusted` when it was given a token to hand out for that.
-    TrustMe,
+    /// with `ToClient::Trusted` when it was given a token to hand out for that, to a viewer that
+    /// `proves` it for each exchange and never gives it itself (one before 0.33.38 asks without).
+    TrustMe { proves: bool },
     /// The viewer asks the person there for administrator rights for remote access (Windows, run
     /// in the app without them): remote access sees it in the stream and asks; the agent does
     /// nothing with it.
@@ -971,7 +972,12 @@ impl ToAgent {
                 50
             }
             ToAgent::Resumes => 51,
-            ToAgent::TrustMe => KIND_TRUST_ME,
+            ToAgent::TrustMe { proves } => {
+                if *proves {
+                    b.push(1);
+                }
+                KIND_TRUST_ME
+            }
             ToAgent::AskElevation => KIND_ASK_ELEVATION,
             ToAgent::SwitchSides { address, password } => {
                 put_str(&mut b, address);
@@ -1205,7 +1211,7 @@ impl ToAgent {
             21 => ToAgent::Chat(String::from_utf8_lossy(c.rest()).into_owned()),
             50 => ToAgent::End(String::from_utf8_lossy(c.rest()).into_owned()),
             51 => ToAgent::Resumes,
-            KIND_TRUST_ME => ToAgent::TrustMe,
+            KIND_TRUST_ME => ToAgent::TrustMe { proves: !c.rest().is_empty() },
             KIND_ASK_ELEVATION => ToAgent::AskElevation,
             62 => ToAgent::SwitchSides { address: c.str()?, password: c.str()? },
             63 => ToAgent::OnTaken(c.u8()?),
@@ -1972,7 +1978,8 @@ mod tests {
             ToAgent::FetchCancel { id: 6, tag: 5 },
             ToAgent::Resumes,
             ToAgent::PointerBy { dx: -7, dy: 300 },
-            ToAgent::TrustMe,
+            ToAgent::TrustMe { proves: true },
+            ToAgent::TrustMe { proves: false },
             ToAgent::TrustToken("ab12".into()),
             ToAgent::FileResume { id: 7, size: 1 << 33, from: 1 << 20, tail: [9; 32], dir: "/d".into(), name: "a/b.iso".into() },
             ToAgent::FetchFrom { tag: 0x8000_0007, path: "/x".into(), name: "x/y.bin".into(), from: u64::MAX, tail: [0; 32] },

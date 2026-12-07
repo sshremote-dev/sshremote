@@ -55,7 +55,9 @@ fn the_viewers_stream_is_followed_message_by_message() {
     assert!(!f.feed(c));
     assert!(f.between());
     assert!(!f.trust_me);
-    f.feed(&msg(ToAgent::TrustMe));
+    f.feed(&msg(ToAgent::TrustMe { proves: false }));
+    assert!(!f.trust_me, "not by a viewer that would give its token itself");
+    f.feed(&msg(ToAgent::TrustMe { proves: true }));
     assert!(f.trust_me, "asking to be trusted is seen");
     // Files moved or changed are kept for the record, a byte at a time too; their data not.
     let up = msg(ToAgent::FileStart { id: 1, size: 2048, dir: "/srv/share/".into(), name: "a b.txt".into() });
@@ -335,7 +337,7 @@ fn settings_are_kept() {
 }
 
 /// A bound token's proof is taken for the exchange it was made for alone, and not past a new
-/// secret; the token itself still is, from a device of before.
+/// secret; the token itself never is.
 #[test]
 fn a_bound_token_is_proved_for_each_exchange() {
     let d = std::env::temp_dir().join(format!("sshremote-bound-{}", std::process::id()));
@@ -354,7 +356,8 @@ fn a_bound_token_is_proved_for_each_exchange() {
     assert_eq!(c.device(&proof, &other), None, "not in another exchange");
     assert_eq!(c.device(&crate::net::token_proof(&[9u8; 32], &one), &one), None, "nor with another key");
     assert!(!c.trusted[0].key.contains(&crate::sys::hex(&key)), "kept masked");
-    assert_eq!(c.device(&token, &one), Some(Device::Token(token.clone())));
+    assert_eq!(c.device(&token, &one), None, "the token itself");
+    assert_eq!(c.device(&format!(" {token}\n"), &one), None, "nor with blanks about it");
     assert!(c.still_trusts(&Device::Key(key)));
     trusted_came(&Device::Key(key));
     assert!(load().trusted[0].used > 0);

@@ -202,12 +202,13 @@ impl Config {
     /// The trusted device that gave `given` after `TRUST_MARK`: its token, or the proof of a
     /// bound one for the exchange `binding` stands for.
     pub(super) fn device(&self, given: &str, binding: &[u8; 32]) -> Option<Device> {
+        let given = given.trim();
         if given.starts_with(crate::net::TOKEN_PROOF) {
             let proves = |k: &[u8; 32]| crate::team::same(crate::net::token_proof(k, binding).as_bytes(), given.as_bytes());
             return self.trusted_now().filter_map(|t| unmask(&self.totp, &t.key)).find(proves).map(Device::Key);
         }
-        // (A bound token given itself comes from a device of before, which knows no proofs.)
-        self.trusts(given).then(|| Device::Token(given.to_string()))
+        // (A bound token is never given itself: whoever shows it took it on the way.)
+        (!given.starts_with(crate::net::BOUND_TOKEN) && self.trusts(given)).then(|| Device::Token(given.to_string()))
     }
 }
 

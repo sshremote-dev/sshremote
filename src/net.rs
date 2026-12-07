@@ -693,6 +693,9 @@ const CODE_PLEASE: &[u8] = b"sshremote/1 code?";
 const UNTRUSTED: &[u8] = b"sshremote/1 trust";
 /// What a viewer is told when the computer no longer trusts this device: the code is wanted.
 pub const NOT_TRUSTED: &str = "that computer no longer trusts this device: give the code of its authenticator app with the password";
+/// `NOT_TRUSTED` as `connect_via` gives it when only an address found on this network said so,
+/// which may be another computer's: the device keeps its token.
+pub const NOT_TRUSTED_FOUND: &str = "an address found on this network does not trust this device";
 /// Joins the two-step code to the password a viewer is given: "password", SEP, "123456".
 pub const CODE_SEP: char = '\u{1f}';
 /// Begins what a trusted device gives in place of the two-step code: its token follows.
@@ -1607,6 +1610,7 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
         // What the computer itself answered through the relay; else what that address said, or
         // a known address's hang-up at the door.
         Straight::Refused(at, why) => {
+            let why = if why == NOT_TRUSTED { NOT_TRUSTED_FOUND.to_string() } else { why };
             return connect(&seen_at(addr, relays), password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|(answered, e)| if answered { e } else { door.unwrap_or(why) });
         }
         Straight::Door(why) => door = door.or(Some(why)),
@@ -2412,6 +2416,28 @@ mod tests {
         assert!(viewer(format!("wrong pw{CODE_SEP}{TRUST_MARK}{token}"), serve(secret.clone())).is_err_and(|e| e.contains("wrong password")));
         let code = crate::totp::now(&secret);
         assert!(viewer(format!("pw for both{CODE_SEP}{code}"), serve(secret)).is_ok(), "the code still does");
+    }
+
+    /// A token turned down by an address found on this network, which may be another computer's,
+    /// is said apart from the computer's own word, which alone makes the device forget it.
+    #[test]
+    fn only_the_computer_itself_says_a_device_is_trusted_no_longer() {
+        let id = "482913075";
+        let distrusts = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                if accept_direct(&mut s, id) {
+                    let _ = handshake_agent_2fa(s, "right one", Some(&crate::totp::new_secret()), &now, None);
+                }
+            });
+            at
+        };
+        let gone = Address { id: id.into(), relay: "127.0.0.1:1".into(), for_whom: None };
+        let given = Given::trusted("right one", &format!("{BOUND_TOKEN}{}", "7e".repeat(32)));
+        assert_eq!(connect_via(&gone, &given, &[], &[distrusts()], &[]).err().as_deref(), Some(NOT_TRUSTED_FOUND), "found here");
+        assert_eq!(connect_via(&gone, &given, &[distrusts()], &[], &[]).err().as_deref(), Some(NOT_TRUSTED), "where it got in before");
     }
 
     /// A bound token is never given itself: its proof for one exchange is of no use in another.

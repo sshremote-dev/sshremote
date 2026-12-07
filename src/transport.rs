@@ -130,19 +130,31 @@ pub fn open(target: &Target, hidden: bool) -> Result<Link, String> {
             Some(t) => crate::net::Given::trusted(crate::net::Given::of(password).password, t),
             None => password.clone(),
         };
+        use crate::net::{CODE_WANTED, NOT_TRUSTED, NOT_TRUSTED_FOUND};
         let ((r, w), way) = match crate::net::connect_via(addr, &given, &proven, &found, &relays) {
             // Trusted no longer (its time is up, or it was forgotten there): the code typed
-            // goes instead, else it is asked.
-            Err(e) if token.is_some() && e == crate::net::NOT_TRUSTED => {
-                let _ = crate::vault::delete(&trust);
-                let typed = crate::net::Given::of(password).second.is_some_and(|c| !c.is_empty());
-                if !typed {
-                    return Err(e);
+            // goes instead, else it is asked. The token is forgotten on the computer's word: an
+            // address found on this network may be another's, unless it then takes the code (and
+            // with that is taken for the computer's from then on, `proven`).
+            Err(e) if token.is_some() && (e == NOT_TRUSTED || e == NOT_TRUSTED_FOUND) => {
+                let own = e == NOT_TRUSTED;
+                if own {
+                    let _ = crate::vault::delete(&trust);
                 }
-                crate::net::connect_via(addr, password, &proven, &found, &relays)?
+                if crate::net::Given::of(password).second.is_some_and(|c| !c.is_empty()) {
+                    let r = crate::net::connect_via(addr, password, &proven, &found, &relays);
+                    if !own && r.as_ref().is_ok_and(|(_, way)| way.straight.as_ref().is_some_and(|at| found.contains(at))) {
+                        let _ = crate::vault::delete(&trust);
+                    }
+                    r
+                } else {
+                    Err(e)
+                }
             }
-            r => r?,
-        };
+            r => r,
+        }
+        // (Turned down only there: the code is wanted this time.)
+        .map_err(|e| if e == NOT_TRUSTED_FOUND { CODE_WANTED.to_string() } else { e })?;
         if let Some(c) = &known {
             note_way(c, &way);
         }

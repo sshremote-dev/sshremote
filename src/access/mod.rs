@@ -1037,7 +1037,8 @@ impl Frames {
                 self.have = 0;
                 self.left = u32::from_le_bytes([self.head[1], self.head[2], self.head[3], self.head[4]]) as usize;
                 person |= !AUTOMATIC.contains(&self.head[0]);
-                self.trust_me |= self.head[0] == crate::proto::KIND_TRUST_ME;
+                // (Only one that proves its token, as the agent hands it out to: `ToAgent::TrustMe`.)
+                self.trust_me |= self.head[0] == crate::proto::KIND_TRUST_ME && self.left > 0;
                 #[cfg(windows)]
                 if self.head[0] == crate::proto::KIND_ASK_ELEVATION {
                     ELEVATION_ASKED.store(true, Ordering::Release);

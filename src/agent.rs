@@ -1383,9 +1383,18 @@ fn serve_with(
                     };
                     send(enc, &ToClient::Notice(text)).map_err(io_err)?;
                 }
-                ToAgent::TrustMe => {
-                    if let Some(t) = TRUST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        send(enc, &ToClient::Trusted(t)).map_err(io_err)?;
+                ToAgent::TrustMe { proves } => {
+                    let mut kept = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+                    // A viewer that would give the token itself (to whoever plays this computer)
+                    // gets none, and is told why (in English: only one before 0.33.38 asks so).
+                    let m = if proves {
+                        kept.take().map(ToClient::Trusted)
+                    } else {
+                        kept.as_ref().map(|_| ToClient::Notice("This device could not be trusted there: that computer trusts sshremote 0.33.38 or later only. Update it here.".into()))
+                    };
+                    drop(kept);
+                    if let Some(m) = m {
+                        send(enc, &m).map_err(io_err)?;
                     }
                 }
                 ToAgent::TrustToken(_) => {}
