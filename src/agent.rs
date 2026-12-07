@@ -305,6 +305,11 @@ fn shown_dest(host: &str, port: u16) -> String {
 
 /// What the forwards a viewer said it carries are, for the person at the screen: the network
 /// when one is a proxy, else where the first few lead.
+/// Room for one more forward: sixty-four, and past them the first to the network (still shown).
+fn room_for(declared: &[(u8, String)], kind: u8, at: Option<usize>) -> bool {
+    declared.len() < 64 || kind == crate::proto::TUNNEL_SOCKS && at.is_none()
+}
+
 fn uses_of(declared: &[(u8, String)]) -> Option<String> {
     if declared.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
         return Some(crate::chat::NETWORK.into());
@@ -1162,7 +1167,7 @@ fn serve_with(
                         at.map(|i| declared.remove(i));
                     } else if kind == crate::proto::TUNNEL_REMOTE && at.is_some() {
                         send(enc, &ToClient::PortListening2 { port, ok: false, text: format!("127.0.0.1:{port}: already opened through this connection") }).map_err(io_err)?;
-                    } else if declared.len() >= 64 && kind != crate::proto::TUNNEL_SOCKS {
+                    } else if !room_for(&declared, kind, at) {
                         // (Answered all the same: the viewer pairs answers with what it asked.)
                         if kind == crate::proto::TUNNEL_REMOTE {
                             send(enc, &ToClient::PortListening2 { port, ok: false, text: n!("too many connections at once").into() }).map_err(io_err)?;
@@ -2484,6 +2489,20 @@ mod tests {
 
     fn view(w: u16, h: u16, scale: u8) -> Settings {
         Settings { view_w: w, view_h: h, scale, mode: Mode::True, fps: 30, formats: 0 }
+    }
+
+    /// Forwards declared on one connection stop at sixty-four; the first to the network still
+    /// counts past them, and only it.
+    #[test]
+    fn declared_forwards_are_bounded() {
+        use crate::proto::{TUNNEL_LOCAL, TUNNEL_SOCKS};
+        let mut declared: Vec<(u8, String)> = (0..64).map(|i| (TUNNEL_LOCAL, format!("host:{i}"))).collect();
+        assert!(!room_for(&declared, TUNNEL_LOCAL, None));
+        assert!(room_for(&declared, TUNNEL_SOCKS, None));
+        declared.push((TUNNEL_SOCKS, crate::chat::NETWORK.to_string()));
+        assert!(!room_for(&declared, TUNNEL_SOCKS, Some(64)), "not a second time");
+        declared.truncate(10);
+        assert!(room_for(&declared, TUNNEL_LOCAL, None) && room_for(&declared, TUNNEL_SOCKS, Some(3)));
     }
 
     /// The picture keeps the host's shape at the viewer's size exactly on the limiting side, is

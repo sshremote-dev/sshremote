@@ -1510,8 +1510,7 @@ enum Straight {
     Refused(String, String),
     /// Nobody there answered for the ID.
     Missed,
-    /// None got in, and one hung up at the word that a connection only forwards (an older
-    /// computer does): why, should no other way get in either.
+    /// None got in, and one hung up at the word that a connection only forwards.
     Door(String),
 }
 
@@ -1530,8 +1529,7 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         let pair = match view(s, password, !crate::transport::for_others(), None) {
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Straight::Refused(d.clone(), e.to_string()),
-            // (A hang-up at the word that a connection only forwards: the next address may take
-            // it; if none gets in, said so, to come again without it.)
+            // (The next address may take it; said only if none does.)
             Err(e) if e.to_string().contains(PORTS_REFUSED) => {
                 door = Some(e.to_string());
                 continue;
@@ -1571,8 +1569,7 @@ pub fn accept_direct(s: &mut TcpStream, id: &str) -> bool {
 pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[String], relays: &[String]) -> Result<((SealedReader, SealedWriter), Way), String> {
     let fresh = with_ticket(addr, password)?;
     let password = fresh.as_ref();
-    // A hang-up at the word that a connection only forwards, at an address of this network:
-    // the error, should the relay not get in either (it may be gone for that computer).
+    // A hang-up at the door here: the error should the relay not reach the computer either.
     let mut door = None;
     match connect_direct(addr, password, proven) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
@@ -1583,12 +1580,15 @@ pub fn connect_via(addr: &Address, password: &str, proven: &[String], found: &[S
     match connect_direct(addr, password, found) {
         Straight::In(pair, at) => return Ok((pair, Way { straight: Some(at), refused: None })),
         // Turned down there too: the password is wrong, as that address said.
-        Straight::Refused(at, why) => return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|_| why),
+        // (Unless the relay meets a hang-up at the door: the computer is older, not the password wrong.)
+        Straight::Refused(at, why) => return connect(addr, password).map(|pair| (pair, Way { straight: None, refused: Some(at) })).map_err(|e| if e.contains(PORTS_REFUSED) { e } else { why }),
         Straight::Door(why) => door = door.or(Some(why)),
         Straight::Missed => {}
     }
     let through = seen_at(addr, relays);
-    Ok((connect(&through, password).map_err(|e| door.unwrap_or(e))?, Way::default()))
+    // (A refusal from the computer itself is its own answer, never hidden.)
+    let unheard = |e: &str| matches!(Refusal::of(e), None | Some(Refusal::Offline | Refusal::NoAnswer));
+    Ok((connect(&through, password).map_err(|e| door.filter(|_| unheard(&e)).unwrap_or(e))?, Way::default()))
 }
 
 /// The relay to call the computer through: its own, unless that one does not see it and one of
@@ -2255,6 +2255,60 @@ mod tests {
         let proven = straight("someone else's");
         assert!(connect_via(&addr, "right one", &[proven], &[], &[]).is_err_and(|e| e.contains("wrong password")));
         assert_eq!(asked.load(Ordering::SeqCst), 0, "a proven address's word stands");
+    }
+
+    /// A hang-up at the door on this network is the answer when the relay does not reach the
+    /// computer, and the relay's meeting one is kept over an address's refusal; the computer's
+    /// own refusal through the relay is never hidden by it.
+    #[test]
+    fn a_hang_up_at_the_door_is_said_unless_the_computer_answers() {
+        let id = "482913075";
+        // An older computer: it hangs up after the first word, here or behind a relay.
+        let hang_up = |mut s: TcpStream| {
+            let _ = s.read_exact(&mut [0u8; 2]);
+        };
+        let door = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                if accept_direct(&mut s, id) {
+                    hang_up(s);
+                }
+            });
+            at
+        };
+        let refuses = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                if accept_direct(&mut s, id) {
+                    let _ = handshake_agent(s, "someone else's", &now);
+                }
+            });
+            at
+        };
+        let relay = |old: bool| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            thread::spawn(move || {
+                while let Ok((mut s, _)) = l.accept() {
+                    if crate::relaylink::line(&mut s).is_ok_and(|l| l == format!("viewer {id}")) && writeln!(s, "ok").is_ok() {
+                        thread::spawn(move || if old { hang_up(s) } else { drop(handshake_agent(s, "right one", &now)) });
+                    }
+                }
+            });
+            Address { id: id.into(), relay: at, for_whom: None }
+        };
+        let given = format!("{PORTS_MARK}wrong one");
+        let gone = Address { id: id.into(), relay: "127.0.0.1:1".into(), for_whom: None };
+        let e = connect_via(&gone, &given, &[door()], &[], &[]).err().unwrap();
+        assert!(e.contains(PORTS_REFUSED), "the relay did not reach it: {e}");
+        let e = connect_via(&relay(false), &given, &[door()], &[], &[]).err().unwrap();
+        assert!(e.contains("wrong password"), "the computer's own answer: {e}");
+        let e = connect_via(&relay(true), &given, &[], &[refuses()], &[]).err().unwrap();
+        assert!(e.contains(PORTS_REFUSED), "older, not a wrong password: {e}");
     }
 
     /// A computer that wants a code: refused without it, or with a wrong one, though the
