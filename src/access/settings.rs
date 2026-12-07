@@ -136,6 +136,15 @@ pub struct Trusted {
     pub used: u64,
     /// Where it came from then.
     pub from: String,
+    /// The key of a bound token, masked with the two-step secret (none for a token of before).
+    pub key: String,
+}
+
+/// How a trusted device showed itself: its token, or the key of a bound one it proved.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Device {
+    Token(String),
+    Key([u8; 32]),
 }
 
 /// How long a trusted device comes in without the two-step code.
@@ -148,12 +157,13 @@ pub(super) const TRUST_PENDING: u64 = 86_400;
 
 impl Trusted {
     fn json(&self) -> serde_json::Value {
-        serde_json::json!({ "hash": self.hash, "at": self.at, "used": self.used, "from": self.from })
+        serde_json::json!({ "hash": self.hash, "at": self.at, "used": self.used, "from": self.from, "key": self.key })
     }
 
     fn from_json(v: &serde_json::Value) -> Option<Trusted> {
         let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-        Some(Trusted { hash: v.get("hash")?.as_str()?.to_string(), at: n("at"), used: n("used"), from: v.get("from").and_then(|x| x.as_str()).unwrap_or("").to_string() })
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        Some(Trusted { hash: v.get("hash")?.as_str()?.to_string(), at: n("at"), used: n("used"), from: s("from"), key: s("key") })
     }
 
     /// Still trusted: not past `TRUST_DAYS`, nor a day past being trusted without coming back.
@@ -180,6 +190,42 @@ impl Config {
         let h = token_hash(&self.totp, token);
         !self.totp.is_empty() && !token.trim().is_empty() && self.trusted_now().any(|t| t.hash == h)
     }
+
+    /// Whether the device is still trusted.
+    pub(super) fn still_trusts(&self, d: &Device) -> bool {
+        match d {
+            Device::Token(t) => self.trusts(t),
+            Device::Key(k) => self.trusted_now().any(|t| unmask(&self.totp, &t.key) == Some(*k)),
+        }
+    }
+
+    /// The trusted device that gave `given` after `TRUST_MARK`: its token, or the proof of a
+    /// bound one for the exchange `binding` stands for.
+    pub(super) fn device(&self, given: &str, binding: &[u8; 32]) -> Option<Device> {
+        if given.starts_with(crate::net::TOKEN_PROOF) {
+            let proves = |k: &[u8; 32]| crate::team::same(crate::net::token_proof(k, binding).as_bytes(), given.as_bytes());
+            return self.trusted_now().filter_map(|t| unmask(&self.totp, &t.key)).find(proves).map(Device::Key);
+        }
+        // (A bound token given itself comes from a device of before, which knows no proofs.)
+        self.trusts(given).then(|| Device::Token(given.to_string()))
+    }
+}
+
+/// What a bound token's key is masked with: a new secret trusts no device of the old one.
+fn key_mask(secret: &str) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("sshremote trust mask\n{secret}").as_bytes()).into()
+}
+
+fn mask(secret: &str, key: &[u8; 32]) -> String {
+    let m = key_mask(secret);
+    crate::sys::hex(&std::array::from_fn::<u8, 32, _>(|i| key[i] ^ m[i]))
+}
+
+fn unmask(secret: &str, kept: &str) -> Option<[u8; 32]> {
+    let k: [u8; 32] = crate::sys::unhex(kept)?.try_into().ok()?;
+    let m = key_mask(secret);
+    (!secret.is_empty()).then(|| std::array::from_fn(|i| k[i] ^ m[i]))
 }
 
 /// Changes the stored settings as they are now, one change at a time in this process (the
@@ -196,6 +242,14 @@ pub(super) fn edit(change: impl FnOnce(&mut Config) -> bool) {
 /// Held while this process reads the settings to change them and writes them back.
 static WRITING: Mutex<()> = Mutex::new(());
 
+/// Whether `t` is the device.
+fn is_device(t: &Trusted, d: &Device, secret: &str) -> bool {
+    match d {
+        Device::Token(token) => t.hash == token_hash(secret, token),
+        Device::Key(k) => unmask(secret, &t.key) == Some(*k),
+    }
+}
+
 /// Trusts the device given `token` from now on (it came in with the two-step code).
 pub(super) fn trust_device(token: &str, from: &str) {
     edit(|c| {
@@ -207,16 +261,17 @@ pub(super) fn trust_device(token: &str, from: &str) {
             let i = c.trusted.iter().position(|t| t.used == 0).unwrap_or(0);
             c.trusted.remove(i);
         }
-        c.trusted.push(Trusted { hash: token_hash(&c.totp, token), at: crate::sys::now_secs(), used: 0, from: from.to_string() });
+        let key = mask(&c.totp, &crate::net::trust_key(token));
+        c.trusted.push(Trusted { hash: token_hash(&c.totp, token), at: crate::sys::now_secs(), used: 0, from: from.to_string(), key });
         true
     });
 }
 
-/// Notes that the device with `token` came in now.
-pub(super) fn trusted_came(token: &str) {
+/// Notes that the device came in now.
+pub(super) fn trusted_came(d: &Device) {
     edit(|c| {
-        let h = token_hash(&c.totp, token);
-        c.trusted.iter_mut().find(|t| t.hash == h).map(|t| t.used = crate::sys::now_secs()).is_some()
+        let secret = c.totp.clone();
+        c.trusted.iter_mut().find(|t| is_device(t, d, &secret)).map(|t| t.used = crate::sys::now_secs()).is_some()
     });
 }
 

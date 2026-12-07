@@ -697,6 +697,24 @@ pub const NOT_TRUSTED: &str = "that computer no longer trusts this device: give 
 pub const CODE_SEP: char = '\u{1f}';
 /// Begins what a trusted device gives in place of the two-step code: its token follows.
 pub const TRUST_MARK: char = '\u{1e}';
+/// Begins a token that is never given itself, only as a proof for one exchange (`token_proof`).
+pub const BOUND_TOKEN: char = 'k';
+/// Begins such a proof, given after `TRUST_MARK` in the token's place.
+pub const TOKEN_PROOF: char = 'p';
+
+/// The key a bound token stands for: the device's, and the computer's (kept masked).
+pub fn trust_key(token: &str) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("sshremote trusted device\n{}", token.trim()).as_bytes()).into()
+}
+
+/// What a device with `key` gives in the exchange `binding` comes from, of no use in any other:
+/// someone between who knows the password has an exchange of their own with each side.
+pub fn token_proof(key: &[u8; 32], binding: &[u8; 32]) -> String {
+    let mut out = [0u8; 32];
+    let _ = hkdf::Hkdf::<sha2::Sha256>::new(Some(binding), key).expand(b"sshremote trust proof", &mut out);
+    format!("{TOKEN_PROOF}{}", crate::sys::hex(&out))
+}
 
 /// What a viewer gives a computer reached by its ID, kept as one string as a password is (in
 /// settings, arguments and the window's fields): the password, then after `CODE_SEP` the
@@ -850,7 +868,7 @@ fn handshake(stream: TcpStream, password: &str, viewer: bool, judge: Judge) -> i
 #[cfg(test)]
 fn handshake_2fa(stream: TcpStream, password: &str, viewer: bool, judge: Judge, totp: Option<&str>, punch: Option<Punch>) -> io::Result<(SealedReader, SealedWriter)> {
     let side = if viewer { Side::Viewer { password, own: true } } else { Side::Agent { permanent: Some(password), one_time: None, requests: None, ids: None, team: None } };
-    let check = |code: &str| totp.is_some_and(|secret| crate::totp::check(secret, code));
+    let check = |code: &str, _: &[u8; 32]| totp.is_some_and(|secret| crate::totp::check(secret, code));
     handshake_side(stream, side, judge, totp.map(|_| &check as TwoStep), punch).map(|(r, w, _)| (r, w))
 }
 
@@ -860,8 +878,8 @@ fn view(stream: TcpStream, password: &str, own: bool, punch: Option<Punch>) -> i
 }
 
 /// Checks what a viewer gives for two-step sign-in: the authenticator app's code, or a trusted
-/// device's token after `TRUST_MARK`.
-pub type TwoStep<'a> = &'a dyn Fn(&str) -> bool;
+/// device's token (or its proof for this exchange, whose binding follows) after `TRUST_MARK`.
+pub type TwoStep<'a> = &'a dyn Fn(&str, &[u8; 32]) -> bool;
 
 /// Which side of the exchange, with what it knows: the viewer the password it was given (none:
 /// it asks to be let in), the agent the passwords it takes and whether it takes such requests
@@ -1299,6 +1317,8 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
     let (mut v2a, mut a2v) = ([0u8; 32], [0u8; 32]);
     hk.expand(b"viewer to agent", &mut v2a).map_err(|_| io::Error::other("hkdf"))?;
     hk.expand(b"agent to viewer", &mut a2v).map_err(|_| io::Error::other("hkdf"))?;
+    let mut binding = [0u8; 32];
+    hk.expand(b"sshremote trust", &mut binding).map_err(|_| io::Error::other("hkdf"))?;
     let (send, recv) = if viewer { (v2a, a2v) } else { (a2v, v2a) };
     // Without a password, the code both sides show: the same only when nobody stands between.
     if let Came::Request(code) = &mut came {
@@ -1361,6 +1381,11 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
             let Some(code) = code.filter(|c| !c.is_empty()) else {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, CODE_WANTED));
             };
+            // A bound token goes as a proof for this exchange alone, never itself.
+            let code = match trust_token(code) {
+                Some(t) if t.starts_with(BOUND_TOKEN) => format!("{TRUST_MARK}{}", token_proof(&trust_key(t), &binding)),
+                _ => code.to_string(),
+            };
             w.write_all(code.as_bytes())?;
             w.flush()?;
             extend(VERDICT_LIMIT);
@@ -1418,7 +1443,7 @@ fn handshake_on(stream: TcpStream, side: Side, judge: Judge, totp: Option<TwoSte
                 r.open(&ct).is_ok_and(|c| {
                     let c = String::from_utf8_lossy(&c);
                     token.set(trust_token(&c).is_some());
-                    check(&c)
+                    check(&c, &binding)
                 })
             })?;
             extend(HANDSHAKE_LIMIT);
@@ -1500,8 +1525,6 @@ fn now(check: &mut dyn FnMut() -> bool) -> io::Result<bool> {
 /// The port a computer with remote access answers on directly, on its own network.
 pub const DIRECT_PORT: u16 = 7073;
 
-/// Viewer side: straight to the computer at one of `direct` (addresses it was last found at on
-/// this network), without the relay; None when none answers in a moment as that ID.
 /// What trying a computer straight on this network came to.
 enum Straight {
     /// In, at this address.
@@ -1514,6 +1537,7 @@ enum Straight {
     Door(String),
 }
 
+/// Viewer side: straight to the computer at one of `direct`, until one gets in or refuses.
 fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight {
     use std::net::ToSocketAddrs;
     let mut door = None;
@@ -1528,6 +1552,7 @@ fn connect_direct(addr: &Address, password: &str, direct: &[String]) -> Straight
         let peer = s.peer_addr().ok();
         let pair = match view(s, password, !crate::transport::for_others(), None) {
             Ok(p) => p,
+            // (Not tried at the next address: each would count one more wrong password there.)
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Straight::Refused(d.clone(), e.to_string()),
             // (The next address may take it; said only if none does.)
             Err(e) if e.to_string().contains(PORTS_REFUSED) => {
@@ -2329,6 +2354,9 @@ mod tests {
         assert!(e.contains(PORTS_REFUSED), "a path that failed: {e}");
         let e = connect_via(&relay("junk"), &given, &[], &[refuses()], &[]).err().unwrap();
         assert!(e.contains("wrong password"), "a path that failed: {e}");
+        // A known address's refusal stands, whatever hung up before it.
+        let e = connect_via(&relay("right"), &given, &[door(), refuses()], &[], &[]).err().unwrap();
+        assert!(e.contains("wrong password"), "a known refusal: {e}");
         let e = connect_via(&relay("right"), &given, &[door()], &[], &[]).err().unwrap();
         assert!(e.contains("wrong password"), "the computer's own answer: {e}");
         let e = connect_via(&relay("team"), &given, &[door()], &[], &[]).err().unwrap();
@@ -2371,7 +2399,7 @@ mod tests {
             let at = l.local_addr().unwrap();
             thread::spawn(move || {
                 let (s, _) = l.accept().unwrap();
-                let check = |c: &str| c.strip_prefix(TRUST_MARK).map_or_else(|| crate::totp::check(&secret, c), |t| t == "7e".repeat(32));
+                let check = |c: &str, _: &[u8; 32]| c.strip_prefix(TRUST_MARK).map_or_else(|| crate::totp::check(&secret, c), |t| t == "7e".repeat(32));
                 let _ = handshake_agent_passwords(s, Some("pw for both"), None, None, Some(&check), &now, None, None, None);
             });
             at
@@ -2384,6 +2412,37 @@ mod tests {
         assert!(viewer(format!("wrong pw{CODE_SEP}{TRUST_MARK}{token}"), serve(secret.clone())).is_err_and(|e| e.contains("wrong password")));
         let code = crate::totp::now(&secret);
         assert!(viewer(format!("pw for both{CODE_SEP}{code}"), serve(secret)).is_ok(), "the code still does");
+    }
+
+    /// A bound token is never given itself: its proof for one exchange is of no use in another.
+    #[test]
+    fn a_bound_token_goes_only_as_a_proof_for_its_exchange() {
+        let token = format!("{BOUND_TOKEN}{}", "5a".repeat(32));
+        let key = trust_key(&token);
+        // What each exchange's agent was given, and that exchange's binding.
+        let seen = Arc::new(Mutex::new(Vec::<(String, [u8; 32])>::new()));
+        let serve = |seen: Arc<Mutex<Vec<(String, [u8; 32])>>>| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let check = |c: &str, b: &[u8; 32]| {
+                    seen.lock().unwrap().push((c.to_string(), *b));
+                    c.strip_prefix(TRUST_MARK) == Some(token_proof(&key, b).as_str())
+                };
+                let _ = handshake_agent_passwords(s, Some("pw"), None, None, Some(&check), &now, None, None, None);
+            });
+            at
+        };
+        let given = format!("pw{CODE_SEP}{TRUST_MARK}{token}");
+        let viewer = |at| handshake(TcpStream::connect(at).unwrap(), &given, true, &now).map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(viewer(serve(seen.clone())), Ok(()));
+        assert_eq!(viewer(serve(seen.clone())), Ok(()));
+        let seen = seen.lock().unwrap().clone();
+        let [(a, ba), (b, bb)] = &seen[..] else { panic!("{seen:?}") };
+        assert!(!a.contains(&token[1..]) && !b.contains(&token[1..]), "never the token itself");
+        assert_ne!(ba, bb, "each exchange its own");
+        assert_ne!(*a, format!("{TRUST_MARK}{}", token_proof(&key, bb)), "of no use in another");
     }
 
     /// The agent takes the lasting password, the one-time one, or both, and says which came in;

@@ -1348,7 +1348,7 @@ mod tests {
                 break t;
             }
         };
-        assert_eq!(token.len(), 64);
+        assert!(token.len() == 65 && token.starts_with(crate::net::BOUND_TOKEN), "{token}");
         sess.close();
         drop((sess, rx));
         std::thread::sleep(Duration::from_secs(1));

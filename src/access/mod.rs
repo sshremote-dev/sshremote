@@ -42,8 +42,8 @@ struct Welcome {
     relay: String,
     came: Came,
     from: Option<std::net::IpAddr>,
-    /// The token of the trusted device it came in from, in place of the two-step code.
-    token: Option<String>,
+    /// The trusted device it came in from, in place of the two-step code.
+    token: Option<Device>,
     /// Its ID and its device's key, where only some IDs come in.
     who: Option<(String, String)>,
 }
@@ -57,7 +57,7 @@ enum Came {
 }
 
 impl Welcome {
-    fn new(c: &Config, came: &crate::net::Came, from: Option<std::net::IpAddr>, token: Option<String>, who: Option<(String, String)>) -> Welcome {
+    fn new(c: &Config, came: &crate::net::Came, from: Option<std::net::IpAddr>, token: Option<Device>, who: Option<(String, String)>) -> Welcome {
         let came = match came {
             crate::net::Came::Lasting => Came::Lasting(c.password.clone()),
             crate::net::Came::OneTime => Came::OneTime(c.one_time.clone()),
@@ -76,7 +76,7 @@ impl Welcome {
             && comes_from(&c.from, self.from)
             // One in by a trusted device's token goes when it is no longer trusted (two-step
             // sign-in off, nothing to be trusted for, it stays).
-            && self.token.as_ref().is_none_or(|t| c.totp.is_empty() || c.trusts(t))
+            && self.token.as_ref().is_none_or(|t| c.totp.is_empty() || c.still_trusts(t))
             // A list of IDs set or changed: one not on it goes, as one from another device than
             // the one its ID is kept with.
             // (A team ticket's person is proved by the ticket's device, never by an ID.)
@@ -696,13 +696,14 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         Ok(right)
     };
     // The two-step code, or the token of a device trusted to come in without it.
-    let by_device = std::cell::RefCell::new(None::<String>);
-    let two_step = |code: &str| match crate::net::trust_token(code) {
-        Some(token) if cfg.trusts(token) => {
-            *by_device.borrow_mut() = Some(token.to_string());
-            true
+    let by_device = std::cell::RefCell::new(None::<Device>);
+    let two_step = |code: &str, binding: &[u8; 32]| match crate::net::trust_token(code) {
+        Some(given) => {
+            let d = cfg.device(given, binding);
+            let ok = d.is_some();
+            *by_device.borrow_mut() = d;
+            ok
         }
-        Some(_) => false,
         None => crate::totp::check(&cfg.totp, code),
     };
     let totp = (!cfg.totp.is_empty()).then_some(&two_step as crate::net::TwoStep);
@@ -795,14 +796,15 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     let by_password = matches!(came, crate::net::Came::Lasting | crate::net::Came::OneTime);
     let step = match &by_device {
         _ if cfg.totp.is_empty() || !by_password => 0,
-        Some(token) => {
-            trusted_came(token);
+        Some(d) => {
+            trusted_came(d);
             1
         }
         None => 2,
     };
-    // One who gave the code may ask to be trusted for next time: the agent has a token to give.
-    let token = (!cfg.totp.is_empty() && by_device.is_none() && by_password).then(|| crate::sys::hex(&crate::sys::random(32)));
+    // One who gave the code may ask to be trusted for next time: the agent has a token to give,
+    // bound (a device of this version only ever gives a proof of it for each exchange).
+    let token = (!cfg.totp.is_empty() && by_device.is_none() && by_password).then(|| format!("{}{}", crate::net::BOUND_TOKEN, crate::sys::hex(&crate::sys::random(32))));
     let trust_offer = token.map(|t| (t, from_text.clone().unwrap_or_default()));
     let by_device = by_device.filter(|_| !cfg.totp.is_empty());
     let (at, ender) = (crate::sys::now_secs(), w.ender());

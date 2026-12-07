@@ -334,6 +334,38 @@ fn settings_are_kept() {
     TEST_DIR.with(|t| *t.borrow_mut() = None);
 }
 
+/// A bound token's proof is taken for the exchange it was made for alone, and not past a new
+/// secret; the token itself still is, from a device of before.
+#[test]
+fn a_bound_token_is_proved_for_each_exchange() {
+    let d = std::env::temp_dir().join(format!("sshremote-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    TEST_DIR.with(|t| *t.borrow_mut() = Some(d.clone()));
+    let mut c = load();
+    c.totp = crate::totp::new_secret();
+    save(&c).unwrap();
+    let token = format!("{}{}", crate::net::BOUND_TOKEN, "3c".repeat(32));
+    trust_device(&token, "");
+    let c = load();
+    let key = crate::net::trust_key(&token);
+    let (one, other) = ([1u8; 32], [2u8; 32]);
+    let proof = crate::net::token_proof(&key, &one);
+    assert_eq!(c.device(&proof, &one), Some(Device::Key(key)));
+    assert_eq!(c.device(&proof, &other), None, "not in another exchange");
+    assert_eq!(c.device(&crate::net::token_proof(&[9u8; 32], &one), &one), None, "nor with another key");
+    assert!(!c.trusted[0].key.contains(&crate::sys::hex(&key)), "kept masked");
+    assert_eq!(c.device(&token, &one), Some(Device::Token(token.clone())));
+    assert!(c.still_trusts(&Device::Key(key)));
+    trusted_came(&Device::Key(key));
+    assert!(load().trusted[0].used > 0);
+    let mut anew = c.clone();
+    anew.totp = crate::totp::new_secret();
+    assert_eq!(anew.device(&crate::net::token_proof(&key, &one), &one), None, "a new secret");
+    assert!(!anew.still_trusts(&Device::Key(key)));
+    let _ = std::fs::remove_dir_all(&d);
+    TEST_DIR.with(|t| *t.borrow_mut() = None);
+}
+
 /// A device trusted with the two-step code comes in by its token until its days are up, or
 /// until two-step sign-in is set up anew; the list is kept with the settings.
 #[test]
@@ -363,7 +395,7 @@ fn trusted_devices_come_in_until_their_time_or_a_new_secret() {
     let mut gone = c.clone();
     gone.trusted[0].at -= TRUST_PENDING;
     assert!(!gone.trusts("abc123"));
-    trusted_came("abc123");
+    trusted_came(&Device::Token("abc123".into()));
     let mut back = load();
     assert!(back.trusted[0].used > 0);
     back.trusted[0].at -= TRUST_PENDING;
