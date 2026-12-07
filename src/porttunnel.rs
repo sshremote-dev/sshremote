@@ -292,14 +292,29 @@ impl Credit {
     }
 }
 
+/// How the two ways of a connection ended: it is closed well once both have, else broken off,
+/// so that nothing still sending to it is left waiting (`write_out`).
+#[derive(Default)]
+struct Ends {
+    /// The other side said that it sends no more (also when the empty piece that says so to
+    /// the writer found no room).
+    there: AtomicBool,
+    /// The connection here sent no more: its reader read its end.
+    here: AtomicBool,
+}
+
+impl Ends {
+    fn both(&self) -> bool {
+        self.there.load(Ordering::Relaxed) && self.here.load(Ordering::Relaxed)
+    }
+}
+
 /// One connection as the loop that carries it holds it: where what comes for it goes to be
 /// written, and what its reader may still pass on.
 struct Conn<T> {
     w: mpsc::SyncSender<T>,
     credit: Arc<Credit>,
-    /// The other side said that it sends no more (also when the empty piece that says so to
-    /// the writer found no room): what is closed after that ended well.
-    ended: Arc<AtomicBool>,
+    ends: Arc<Ends>,
     /// Bytes handed to its writer and not yet written (kept at the agent, which holds a
     /// viewer to its window by it).
     waiting: Arc<AtomicUsize>,
@@ -311,7 +326,7 @@ impl<T> Conn<T> {
         // What waits to be written is bounded: a connection that takes nothing is closed,
         // where the other side does not wait for it.
         let (w, rx) = mpsc::sync_channel(if counted { WINDOW / LEAST + 8 } else { WAITING });
-        (Conn { w, credit: Credit::new(counted), ended: Arc::default(), waiting: Arc::default() }, rx)
+        (Conn { w, credit: Credit::new(counted), ends: Arc::default(), waiting: Arc::default() }, rx)
     }
 
     fn try_send(&self, piece: T) -> Result<(), mpsc::TrySendError<T>> {
@@ -321,7 +336,7 @@ impl<T> Conn<T> {
     /// The other side sends no more: the writer is told with `piece`, an empty one; false if
     /// it could not be (the connection is then closed once what waits is written).
     fn end(&self, piece: T) -> bool {
-        self.ended.store(true, Ordering::Relaxed);
+        self.ends.there.store(true, Ordering::Relaxed);
         self.w.try_send(piece).is_ok()
     }
 }
@@ -702,11 +717,11 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
     let carry = |id: u32, s: TcpStream, writers: &mut HashMap<u32, Conn<Vec<u8>>>| {
         let Ok(reading) = s.try_clone() else { return false };
         let (conn, wrx) = Conn::new(counted);
-        let (credit, tx, wrote) = (conn.credit.clone(), tx.clone(), wrote(id));
-        let resets = half.then(|| conn.ended.clone());
+        let (credit, ends, tx, wrote) = (conn.credit.clone(), conn.ends.clone(), tx.clone(), wrote(id));
+        let resets = half.then(|| ends.clone());
         writers.insert(id, conn);
         std::thread::spawn(move || write_out(s, wrx, resets, wrote));
-        std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
+        std::thread::spawn(move || read_in((session, id), reading, (&credit, &ends), tx));
         true
     };
     // An agent that carries one forward is told of it as older viewers told it.
@@ -952,15 +967,15 @@ fn serve(sess: &mut Session, link: &Link, caps: Caps, next: &mut u32, rx: &Recei
                     continue;
                 };
                 let (conn, wrx) = Conn::new(counted);
-                let (credit, wrote) = (conn.credit.clone(), wrote(id));
-                let resets = half.then(|| conn.ended.clone());
+                let (credit, ends, wrote) = (conn.credit.clone(), conn.ends.clone(), wrote(id));
+                let resets = half.then(|| ends.clone());
                 writers.insert(id, conn);
                 owner.insert(id, who(p));
                 let (host, port, tx) = (host.clone(), *port, tx.clone());
                 // What comes for it meanwhile waits for the connection to be made.
                 std::thread::spawn(move || match reach(&host, port).ok().and_then(|s| Some((s.try_clone().ok()?, s))) {
                     Some((reading, s)) => {
-                        std::thread::spawn(move || read_in((session, id), reading, &credit, tx));
+                        std::thread::spawn(move || read_in((session, id), reading, (&credit, &ends), tx));
                         write_out(s, wrx, resets, wrote);
                     }
                     None => {
@@ -1128,12 +1143,15 @@ mod socks {
 }
 
 /// What one connection here sends, read until it sends no more or is closed.
-fn read_in((session, id): (u32, u32), mut s: TcpStream, credit: &Credit, tx: Sender<Event>) {
+fn read_in((session, id): (u32, u32), mut s: TcpStream, (credit, ends): (&Credit, &Ends), tx: Sender<Event>) {
     let mut buf = vec![0u8; CHUNK];
     let end = loop {
         let most = credit.wait(CHUNK);
         match s.read(&mut buf[..most]) {
-            Ok(0) => break Event::Eof(session, id),
+            Ok(0) => {
+                ends.here.store(true, Ordering::Relaxed);
+                break Event::Eof(session, id);
+            }
             Err(_) => break Event::Closed(session, id),
             Ok(n) => {
                 credit.took(n);
@@ -1147,10 +1165,10 @@ fn read_in((session, id): (u32, u32), mut s: TcpStream, credit: &Credit, tx: Sen
 }
 
 /// What comes back for one connection, written to it: `wrote` hears how much, or None when it
-/// takes no more; `resets`: both sides say when a way of it ends, and whether the other did
-/// (`Conn::ended`). An empty piece says that no more will
+/// takes no more; `resets`: both sides say when a way of it ends, and how its ways did
+/// (`Ends`). An empty piece says that no more will
 /// come while the connection may still send, and it is shut once the pieces end.
-fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, resets: Option<Arc<AtomicBool>>, mut wrote: impl FnMut(Option<usize>)) {
+fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, resets: Option<Arc<Ends>>, mut wrote: impl FnMut(Option<usize>)) {
     while let Ok(data) = rx.recv() {
         if data.as_ref().is_empty() {
             let _ = s.shutdown(std::net::Shutdown::Write);
@@ -1162,9 +1180,10 @@ fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, resets: Option<A
             wrote(Some(data.as_ref().len()));
         }
     }
-    // One closed before its other side said that it sends no more was broken off there: so it
-    // is here, at once (left to end by itself, what it is connected to could wait on).
-    if resets.is_some_and(|ended| !ended.load(Ordering::Relaxed)) {
+    // One closed before both ways ended was broken off there, or leaves what it still sends
+    // unread: so it is broken off here, at once (left to end by itself, what it is connected
+    // to could wait on, the more so as its reading is shut below).
+    if resets.is_some_and(|ends| !ends.both()) {
         let _ = socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO));
     }
     let _ = s.shutdown(std::net::Shutdown::Both);
@@ -1228,14 +1247,19 @@ impl Drop for Running {
 /// What a connection at the agent reads, passed to the viewer as `id`'s until it closes, while
 /// a thread writes it what the viewer sends. One that only sends no more is said so alone to a
 /// viewer that takes it (`half`): what the viewer still sends goes on being written.
-fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, (half, credit, resets): (&AtomicBool, &Credit, Option<Arc<AtomicBool>>), wrote: impl FnMut(Option<usize>) + Send + 'static, tx: impl Fn(ToClient) -> bool) {
+fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, (half, credit, resets): (&AtomicBool, &Credit, Option<Arc<Ends>>), wrote: impl FnMut(Option<usize>) + Send + 'static, tx: impl Fn(ToClient) -> bool) {
     let _ = s.set_nodelay(true);
     if let Ok(mut reading) = s.try_clone() {
+        let ends = resets.clone();
         std::thread::spawn(move || write_out(s, wrx, resets, wrote));
         let mut buf = vec![0u8; CHUNK];
         loop {
             let most = credit.wait(CHUNK);
-            match reading.read(&mut buf[..most]) {
+            let read = reading.read(&mut buf[..most]);
+            if let (Ok(0), Some(e)) = (&read, &ends) {
+                e.here.store(true, Ordering::Relaxed);
+            }
+            match read {
                 Ok(0) if half.load(Ordering::Relaxed) => {
                     let _ = tx(ToClient::PortEof { id });
                     return;
@@ -1312,7 +1336,7 @@ impl Ports {
         let (credit, wrote) = (conn.credit.clone(), self.wrote(id, conn.waiting.clone()));
         // (A viewer that counts says when a way ends before it closes: one that does not may
         // close what ended well without a word.)
-        let resets = self.counted.then(|| conn.ended.clone());
+        let resets = self.counted.then(|| conn.ends.clone());
         self.open.insert(id, conn);
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
@@ -1393,7 +1417,7 @@ impl Ports {
         let id = ACCEPTED | self.came;
         let (conn, wrx) = Conn::new(self.counted);
         let (credit, wrote) = (conn.credit.clone(), self.wrote(id, conn.waiting.clone()));
-        let resets = self.counted.then(|| conn.ended.clone());
+        let resets = self.counted.then(|| conn.ends.clone());
         self.threads.fetch_add(1, Ordering::Relaxed);
         let running = Running(self.threads.clone());
         let (tx, half) = (self.teller(), self.half.clone());
@@ -1522,7 +1546,14 @@ mod tests {
                 });
             }
         });
-        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // (Each one another: a port let go of may be handed out again at once.)
+        let given = Mutex::new(std::collections::HashSet::new());
+        let free = || loop {
+            let p = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            if given.lock().unwrap().insert(p) {
+                break p;
+            }
+        };
         let target = || crate::transport::Target::Local { capture: "synthetic".into() };
         let on = |fwd: &Forward| {
             for _ in 0..100 {
@@ -1672,6 +1703,13 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         drop(c);
         assert_eq!(sent.recv_timeout(Duration::from_secs(10)), Ok(false), "the far end of a connection that went away");
+        // So too after it said that it sends no more: the far end still sends, and is broken off.
+        let mut c = TcpStream::connect(("127.0.0.1", here)).unwrap();
+        c.write_all(b"D").unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        drop(c);
+        assert_eq!(sent.recv_timeout(Duration::from_secs(10)), Ok(false), "the far end of one that ended its way and went away");
         let mut c = TcpStream::connect(("127.0.0.1", here)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         c.write_all(b"U").unwrap();
