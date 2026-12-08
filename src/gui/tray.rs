@@ -212,6 +212,21 @@ fn act(n: usize, status: &Status) -> Result<(), String> {
     Ok(())
 }
 
+/// `st` as it is now: a hidden window draws no frames to keep its icon's menu up to date.
+#[cfg(windows)]
+fn now(mut st: Status) -> Status {
+    #[cfg(feature = "remote")]
+    {
+        if let Ok(Some(c)) = crate::access::stored() {
+            st.access = Some((c.enabled, c.id.clone()));
+            st.settings = Some([c.ask, c.punch, c.lan, c.direct, c.requests]);
+        }
+        st.connected = crate::access::viewers();
+        st.service = Some((crate::access::service_installed(), crate::access::service_runs_cached()));
+    }
+    st
+}
+
 /// The icon's own program's view: the service's state file and the service manager; on Linux
 /// the settings themselves too, which are the user's.
 /// The program's icon averaged down to `size` by `size`, RGBA (all clear for an icon of none).
@@ -673,7 +688,7 @@ mod win {
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
-    use super::{QUIT, Shared, act, item};
+    use super::{QUIT, Shared, act, item, now};
     use crate::sys::wide;
 
     const CALLBACK: u32 = WM_APP + 1;
@@ -897,6 +912,7 @@ mod win {
             CALLBACK => match lp as u32 {
                 WM_LBUTTONUP => open(main),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let status = if main != 0 { now(status) } else { status };
                     let chosen = menu(hwnd, &status);
                     match chosen {
                         0 => {}

@@ -121,6 +121,8 @@ pub(super) struct Remote {
     /// to this window, so none of it is sent (its windows are used directly).
     mirror: bool,
     held: BTreeSet<u32>,
+    /// Mouse buttons down at the host (bit n for button n), let go of with the keys.
+    buttons: u16,
     mods: Modifiers,
     /// Ctrl and the command key (⌘ on a Mac, Win elsewhere) trade places on their way, between a
     /// Mac and another computer: each side's copy, paste and other shortcuts with the key its
@@ -478,6 +480,7 @@ impl Remote {
             view_only: false,
             mirror: false,
             held: BTreeSet::new(),
+            buttons: 0,
             mods: Modifiers::NONE,
             swap_cmd,
             labelled: crate::hosts::setting("type_labelled").is_some_and(|v| v == "yes"),
@@ -662,6 +665,10 @@ impl Remote {
                 self.transfers.asked.insert(*tag, path.clone());
             }
             ToAgent::Snapshot => self.transfers.snaps_asked += 1,
+            ToAgent::Button { button, pressed } if *button < 16 => {
+                let bit = 1 << button;
+                self.buttons = if *pressed { self.buttons | bit } else { self.buttons & !bit };
+            }
             _ => {}
         }
         self.sess.send(m).map_err(|e| t!("connection lost: {}", e))
@@ -899,7 +906,7 @@ impl Remote {
         self.pump(ctx)?;
         self.ctl.tick(&mut self.sess).map_err(|e| e.to_string())?;
         self.feed_uploads()?;
-        if !self.held.is_empty() || self.mods != Modifiers::NONE {
+        if !self.held.is_empty() || self.mods != Modifiers::NONE || self.buttons != 0 {
             self.release_all()?;
         }
         Ok(())

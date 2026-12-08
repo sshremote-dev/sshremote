@@ -216,6 +216,7 @@ impl App {
             }
             if cfg.one_time == was.one_time {
                 cfg.one_time = now.one_time;
+                cfg.one_time_spent = now.one_time_spent;
             }
             if cfg.id == was.id {
                 cfg.id = now.id;

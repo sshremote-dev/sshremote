@@ -477,8 +477,14 @@ impl App {
                             if icon(ui, ic::TRASH, t!("Remove this tunnel"), false).clicked() {
                                 gone = Some(i);
                             }
+                            // (One by ID that failed tries again by itself: it is stopped too.)
+                            let stoppable = match &state {
+                                Some((State::On | State::Starting, _)) => true,
+                                Some((State::Failed(_), k)) => crate::tunnels::tries_again(&address, k),
+                                _ => false,
+                            };
                             match &state {
-                                Some((State::On | State::Starting, k)) => {
+                                Some((_, k)) if stoppable => {
                                     if ui.add(kit::secondary(t!("Stop"))).clicked() {
                                         crate::tunnels::stop(&address, k);
                                     }

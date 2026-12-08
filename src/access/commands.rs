@@ -194,6 +194,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         Some("one-time") => {
             c.one_time = crate::net::new_one_time();
+            c.one_time_spent = false;
             save(&c)?;
             println!("one-time: {}", c.one_time);
             Ok(())

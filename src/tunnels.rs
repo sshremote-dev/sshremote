@@ -434,14 +434,21 @@ pub fn open_rdp(address: &str, port: Option<u16>) -> Result<(), String> {
     };
     start(address, port, &t)?;
     let since = std::time::Instant::now();
-    loop {
+    let opened = loop {
         match state(address, &t) {
-            State::On => break,
-            State::Failed(e) => return Err(e),
-            State::Off => return Err(n!("the tunnel closed").into()),
-            State::Starting if since.elapsed() > std::time::Duration::from_secs(20) => return Err(n!("the tunnel did not open in time").into()),
+            State::On => break Ok(()),
+            State::Failed(e) => break Err(e),
+            State::Off => break Err(n!("the tunnel closed").into()),
+            State::Starting if since.elapsed() > std::time::Duration::from_secs(20) => break Err(n!("the tunnel did not open in time").into()),
             State::Starting => std::thread::sleep(std::time::Duration::from_millis(200)),
         }
+    };
+    if let Err(e) = opened {
+        // One not saved with the computer is shown nowhere: it would keep trying.
+        if !crate::computers::all().iter().any(|c| c.address == address && c.tunnels.iter().any(|s| same(s, &t))) {
+            stop(address, &t);
+        }
+        return Err(e);
     }
     rdp_client(t.port)
 }

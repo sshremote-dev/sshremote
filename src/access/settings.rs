@@ -38,6 +38,8 @@ pub struct Config {
     pub passwords: Passwords,
     /// The one-time password now: shown here, and new a minute after each connection with it ends.
     pub one_time: String,
+    /// Whether the one-time password was used (a restart replaces it a minute after, too).
+    pub one_time_spent: bool,
     /// Whether someone without a password may ask to come in: the person at the screen then
     /// decides, comparing the code both screens show.
     pub requests: bool,
@@ -251,10 +253,10 @@ fn is_device(t: &Trusted, d: &Device, secret: &str) -> bool {
     }
 }
 
-/// Trusts the device given `token` from now on (it came in with the two-step code).
-pub(super) fn trust_device(token: &str, from: &str) {
+/// Trusts the device given `token` from now on (it gave a code of `secret`, if still the one).
+pub(super) fn trust_device(token: &str, from: &str, secret: &str) {
     edit(|c| {
-        if c.totp.is_empty() {
+        if c.totp.is_empty() || c.totp != secret {
             return false;
         }
         c.trusted.retain(Trusted::current);
@@ -321,7 +323,7 @@ impl Passwords {
 
 impl Config {
     pub(super) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "id": self.id, "token": self.token, "password": self.password, "relay": self.relay, "enabled": self.enabled, "ask": self.ask, "allow": self.allow, "lan": self.lan, "direct": self.direct, "punch": self.punch, "totp": self.totp, "passwords": self.passwords.word(), "one_time": self.one_time, "requests": self.requests, "from": self.from, "relay_key": self.relay_key, "relays": self.relays, "relay_keys": self.relay_keys, "cameras": self.cameras, "idle": self.idle, "trusted": self.trusted.iter().map(Trusted::json).collect::<Vec<_>>(), "proxy": self.proxy, "record": self.record, "ids": self.ids, "id_keys": self.id_keys.iter().map(|(i, k, at)| serde_json::json!({ "id": i, "key": k, "at": at })).collect::<Vec<_>>(), "auto_update": self.auto_update, "clip_way": self.clip_way, "files_way": self.files_way, "plain_wallpaper": self.plain_wallpaper, "headless": self.headless, "own_id": self.own_id, "team": self.team })
+        serde_json::json!({ "id": self.id, "token": self.token, "password": self.password, "relay": self.relay, "enabled": self.enabled, "ask": self.ask, "allow": self.allow, "lan": self.lan, "direct": self.direct, "punch": self.punch, "totp": self.totp, "passwords": self.passwords.word(), "one_time": self.one_time, "one_time_spent": self.one_time_spent, "requests": self.requests, "from": self.from, "relay_key": self.relay_key, "relays": self.relays, "relay_keys": self.relay_keys, "cameras": self.cameras, "idle": self.idle, "trusted": self.trusted.iter().map(Trusted::json).collect::<Vec<_>>(), "proxy": self.proxy, "record": self.record, "ids": self.ids, "id_keys": self.id_keys.iter().map(|(i, k, at)| serde_json::json!({ "id": i, "key": k, "at": at })).collect::<Vec<_>>(), "auto_update": self.auto_update, "clip_way": self.clip_way, "files_way": self.files_way, "plain_wallpaper": self.plain_wallpaper, "headless": self.headless, "own_id": self.own_id, "team": self.team })
     }
 
     /// The rights and whether to ask, as the agent takes them (`--grant`).
@@ -331,6 +333,7 @@ impl Config {
 
     pub(super) fn from_json(v: &serde_json::Value) -> Option<Config> {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        let one_time = s("one_time").filter(|p| crate::net::looks_one_time(p));
         Some(Config {
             id: s("id")?,
             token: s("token")?,
@@ -347,7 +350,9 @@ impl Config {
             totp: s("totp").unwrap_or_default(),
             // Settings from before one-time passwords keep taking the lasting one alone.
             passwords: s("passwords").and_then(|w| Passwords::from_word(&w)).unwrap_or(Passwords::Lasting),
-            one_time: s("one_time").filter(|p| crate::net::looks_one_time(p)).unwrap_or_else(crate::net::new_one_time),
+            // (One made anew here was used by nobody.)
+            one_time_spent: one_time.is_some() && v.get("one_time_spent").and_then(|x| x.as_bool()).unwrap_or(false),
+            one_time: one_time.unwrap_or_else(crate::net::new_one_time),
             // Off unless chosen: anyone with the ID could ask.
             requests: v.get("requests").and_then(|x| x.as_bool()).unwrap_or(false),
             from: s("from").unwrap_or_default(),
@@ -536,6 +541,7 @@ pub fn fresh() -> Config {
         // As other remote desktops start: a one-time password beside the lasting one.
         passwords: Passwords::Both,
         one_time: crate::net::new_one_time(),
+        one_time_spent: false,
         requests: false,
         from: String::new(),
         relay_key: String::new(),

@@ -1199,6 +1199,8 @@ class Client {
       d.shown = Math.max(d.shown, now() + STAY);
       d.expanded = on;
       store.set("toolbar_expanded", on);
+      // (Shown first: a bar not shown has no width to fold what does not fit by.)
+      this.dockLook();
       this.screenTools();
       this.dockLook();
     };
@@ -1210,7 +1212,7 @@ class Client {
       if (on || openMenu || (p && p[1] <= 4)) {
         d.shown = Math.max(d.shown, now() + STAY);
         // Unfolded last: the bar itself comes back.
-        if (d.expanded && !d.open) { d.open = true; d.until = now() + LINGER; this.screenTools(); }
+        if (d.expanded && !d.open) { d.open = true; d.until = now() + LINGER; this.dockLook(); this.screenTools(); d.look = null; }
       }
       if (on || openMenu) d.until = now() + LINGER;
       if (d.open && !d.pinned && !touch && now() > d.until) { d.open = false; if (d.expanded) d.shown = now(); }
@@ -1237,6 +1239,7 @@ class Client {
       $("full").title = on ? T("Leave full screen") : T("Full screen");
       client.classList.remove("folded");
       Object.assign(d, { on, open: on && (d.pinned || d.expanded), shown: now() + GREET, until: now() + GREET, look: null });
+      this.dockLook();
       this.screenTools();
       this.dockLook();
       setTimeout(() => this.relayout(), 0);

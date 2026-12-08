@@ -203,6 +203,12 @@ pub fn with_policy(mut c: Config) -> Config {
 pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     #[cfg(target_os = "linux")]
     crate::print::renew();
+    // A one-time password used before a restart (an update between sessions) goes all the same.
+    if let Ok(Some(c)) = stored()
+        && c.one_time_spent
+    {
+        replace_one_time(c.one_time, ONE_TIME_GRACE);
+    }
     // In a team, its policy over the settings; looked up each minute, with the record sent.
     let keep = move || keep().map(with_policy);
     // While this run lasts (the threads that follow the settings end with it).
@@ -770,6 +776,9 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     if once && ONE_TIME_IN.fetch_add(1, Ordering::AcqRel) == 0 {
         one_time_mark(true);
     }
+    if once {
+        one_time_spent(&cfg.one_time);
+    }
     // Someone who asked is always let in by a click, which the code backs.
     let code = if let crate::net::Came::Request(c) = &came { Some(c.replace(' ', "")) } else { None };
     struct Request(Option<std::time::Instant>);
@@ -907,21 +916,46 @@ fn one_time_used(used: &str) {
     if ONE_TIME_IN.fetch_sub(1, Ordering::AcqRel) == 1 {
         one_time_mark(false);
     }
-    let used = used.to_string();
+    one_time_spent(used);
+    ONE_TIME_ENDS.fetch_add(1, Ordering::AcqRel);
+    replace_one_time(used.to_string(), ONE_TIME_GRACE);
+}
+
+/// Sessions with the one-time password ended: a replacement waits a minute after the last.
+static ONE_TIME_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes in the settings that the one-time password `used` was used.
+fn one_time_spent(used: &str) {
+    edit(|c| {
+        let new = c.one_time == used && !c.one_time_spent;
+        c.one_time_spent |= new;
+        new
+    });
+}
+
+/// After `wait`, a new one-time password in place of `used`, unless it was used again meanwhile.
+fn replace_one_time(used: String, wait: Duration) {
+    let ends = ONE_TIME_ENDS.load(Ordering::Acquire);
     thread::spawn(move || {
-        thread::sleep(ONE_TIME_GRACE);
-        // Nobody in with it here, nor at the other copy that shares these settings (the login
-        // screen's and the person's own, which a viewer goes on to as the desktop opens).
-        if ONE_TIME_IN.load(Ordering::Acquire) > 0 || one_time_elsewhere() {
-            return;
+        thread::sleep(wait);
+        if ONE_TIME_ENDS.load(Ordering::Acquire) == ends {
+            one_time_over(&used);
         }
-        edit(|c| {
-            let new = c.one_time == used;
-            if new {
-                c.one_time = crate::net::new_one_time();
-            }
-            new
-        });
+    });
+}
+
+/// A new one-time password in place of `used`, unless someone is in with it here or at the other copy.
+fn one_time_over(used: &str) {
+    if ONE_TIME_IN.load(Ordering::Acquire) > 0 || one_time_elsewhere() {
+        return;
+    }
+    edit(|c| {
+        let new = c.one_time == used;
+        if new {
+            c.one_time = crate::net::new_one_time();
+            c.one_time_spent = false;
+        }
+        new
     });
 }
 
@@ -1191,7 +1225,7 @@ fn serve_viewer(
                 if std::mem::take(&mut i.1.trust_me)
                     && let Some((token, from)) = trust.take()
                 {
-                    trust_device(&token, &from);
+                    trust_device(&token, &from, &cfg.totp);
                 }
                 if i.0.write_all(&buf[..n]).and_then(|_| i.0.flush()).is_err() {
                     break;

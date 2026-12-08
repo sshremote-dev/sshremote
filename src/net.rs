@@ -968,9 +968,16 @@ pub fn turn_away_address(s: &mut TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut len = [0u8; 2];
     if s.read_exact(&mut len).is_ok() {
-        let n = (u16::from_le_bytes(len) & !(ONE_TIME | REQUEST)) as usize;
-        let mut theirs = vec![0u8; n.min(256)];
+        let len = u16::from_le_bytes(len);
+        let n = (len & !(ONE_TIME | REQUEST | PORTS | TEAM)) as usize;
+        // (All of what it sent is read: closed with some unread, the answer could be lost.)
+        let mut theirs = vec![0u8; n.min(if len & TEAM != 0 { TICKET_MOST } else { 256 })];
         let _ = s.read_exact(&mut theirs);
+        // A team ticket comes with the key exchange after it.
+        let mut more = [0u8; 2];
+        if len & TEAM != 0 && s.read_exact(&mut more).is_ok() {
+            let _ = s.read_exact(&mut vec![0u8; (u16::from_le_bytes(more) as usize).min(256)]);
+        }
         let _ = s.write_all(&NOT_FROM_HERE.to_le_bytes());
         let _ = s.flush();
     }
@@ -2647,12 +2654,17 @@ mod tests {
 
     #[test]
     fn a_viewer_from_an_address_not_taken_hears_why() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let agent = thread::spawn(move || turn_away_address(&mut l.accept().unwrap().0));
-        let e = handshake(TcpStream::connect(("127.0.0.1", port)).unwrap(), "lasting", true, &now).map(|_| ()).unwrap_err();
-        assert_eq!((e.kind(), e.to_string().as_str()), (io::ErrorKind::PermissionDenied, NOT_FROM_HERE_WORDS));
-        agent.join().unwrap();
+        // (A tunnel's and a team ticket's too, at once.)
+        for password in ["lasting".to_string(), format!("{PORTS_MARK}lasting"), format!("{TEAM_MARK}{}{TEAM_MARK}tag", "t".repeat(400))] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let agent = thread::spawn(move || turn_away_address(&mut l.accept().unwrap().0));
+            let started = std::time::Instant::now();
+            let e = handshake(TcpStream::connect(("127.0.0.1", port)).unwrap(), &password, true, &now).map(|_| ()).unwrap_err();
+            assert_eq!((e.kind(), e.to_string().as_str()), (io::ErrorKind::PermissionDenied, NOT_FROM_HERE_WORDS));
+            assert!(started.elapsed() < Duration::from_secs(2), "{password:?} heard it late: {:?}", started.elapsed());
+            agent.join().unwrap();
+        }
     }
 
     #[test]

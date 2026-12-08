@@ -163,6 +163,46 @@ fn modifiers_go_with_clicks() {
     assert!(!h.r.mods.shift, "and let go with it");
 }
 
+/// A button pressed on the picture is let go of there wherever and however it goes up here.
+#[test]
+#[ignore]
+fn a_button_pressed_there_is_let_go_of_there() {
+    let mut h = Harness::new(Vec2::new(1000.0, 700.0));
+    h.frame(Vec::new()).unwrap();
+    let at = h.r.last_shown.expect("the picture").center();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    let toolbar = Pos2::new(500.0, super::super::chrome::HEIGHT / 2.0);
+    for off in [toolbar, Pos2::new(-50.0, -50.0)] {
+        h.frame(vec![Event::PointerMoved(at)]).unwrap();
+        h.frame(vec![button(at, true)]).unwrap();
+        assert_eq!(h.r.buttons, 1 << 1, "down there");
+        h.frame(vec![Event::PointerMoved(off), Event::PointerGone]).unwrap();
+        assert_eq!(h.r.buttons, 1 << 1, "still down there, past the edge ({off:?})");
+        h.frame(vec![Event::PointerMoved(off), button(off, false)]).unwrap();
+        assert_eq!(h.r.buttons, 0, "let go there ({off:?})");
+    }
+    // A window picked by a click is picked so too.
+    h.r.picking.by_click = true;
+    h.frame(vec![Event::PointerMoved(at)]).unwrap();
+    h.frame(vec![button(at, true)]).unwrap();
+    h.frame(vec![Event::PointerMoved(toolbar), button(toolbar, false)]).unwrap();
+    assert!(!h.r.picking.pressed && !h.r.picking.by_click && h.r.picking.at.is_some(), "picked");
+    h.r.picking.at = None;
+    // The pane gone to the background (another tab in front).
+    h.frame(vec![Event::PointerMoved(at)]).unwrap();
+    h.frame(vec![button(at, true)]).unwrap();
+    h.r.background(&h.ctx.clone()).unwrap();
+    assert_eq!(h.r.buttons, 0, "let go there as the pane went to the background");
+    h.frame(vec![Event::PointerMoved(at)]).unwrap();
+    h.frame(vec![button(at, true)]).unwrap();
+    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)), focused: false, ..Default::default() };
+    let r = &mut h.r;
+    let mut result = Ok(());
+    h.snap.frame(&h.ctx, input, |ui| result = r.show(ui, Vec::new()));
+    result.unwrap();
+    assert_eq!(h.r.buttons, 0, "let go there as this window lost the keyboard");
+}
+
 /// This computer's own screen in its own window: a click or a key there would come back to this
 /// window, so neither is sent.
 #[test]

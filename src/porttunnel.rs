@@ -252,22 +252,26 @@ const LEAST: usize = 4 << 10;
 
 /// What a connection's reader may still pass on: it waits here when the other side, slow to
 /// write, has not said that it took more (the one who sends to it waits in turn, and so on to
-/// the program that sends).
-struct Credit(Mutex<usize>, std::sync::Condvar);
+/// the program that sends); the flag: let go of.
+struct Credit(Mutex<usize>, std::sync::Condvar, AtomicBool);
 
 impl Credit {
     /// `counted`: both sides count; else the reader never waits.
     fn new(counted: bool) -> Arc<Credit> {
-        Arc::new(Credit(Mutex::new(if counted { WINDOW } else { usize::MAX }), std::sync::Condvar::new()))
+        Arc::new(Credit(Mutex::new(if counted { WINDOW } else { usize::MAX }), std::sync::Condvar::new(), AtomicBool::new(false)))
     }
 
-    /// Waits until some may be passed on: how much, at most `most`.
+    /// Waits until some may be passed on: how much, at most `most`; 0 once it was let go of.
     fn wait(&self, most: usize) -> usize {
         let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *left < LEAST {
+        while *left < LEAST && !self.gone() {
             left = self.1.wait(left).unwrap_or_else(|e| e.into_inner());
         }
-        most.min(*left)
+        if self.gone() { 0 } else { most.min(*left) }
+    }
+
+    fn gone(&self) -> bool {
+        self.2.load(Ordering::Acquire)
     }
 
     fn took(&self, n: usize) {
@@ -285,11 +289,11 @@ impl Credit {
         self.1.notify_all();
     }
 
-    /// The connection is over: its reader waits no more. Whether it had to wait for room.
+    /// The connection is over: its reader stops. Whether it had to wait for room.
     fn free(&self) -> bool {
-        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let left = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let held = *left < LEAST;
-        *left = usize::MAX;
+        self.2.store(true, Ordering::Release);
         self.1.notify_all();
         held
     }
@@ -1017,6 +1021,8 @@ fn last_words(rx: &Receiver<Event>, session: u32) -> Lost {
 /// A connection to `host`:`port`, given ten seconds to be made.
 fn reach(host: &str, port: u16) -> Result<TcpStream, String> {
     use std::net::ToSocketAddrs;
+    // An IPv6 address as ssh takes it too, in brackets.
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     // Each address of the name in turn (`localhost` may be ::1 first, with nothing there).
     let until = Instant::now() + Duration::from_secs(10);
     let mut why = "the name is not known".to_string();
@@ -1153,7 +1159,15 @@ fn read_in((session, id): (u32, u32), mut s: TcpStream, (credit, ends): (&Credit
     let mut buf = vec![0u8; CHUNK];
     let end = loop {
         let most = credit.wait(CHUNK);
-        match s.read(&mut buf[..most]) {
+        // Let go of: what is still sent here would go nowhere, as fast as it came.
+        if most == 0 {
+            break Event::Closed(session, id);
+        }
+        let read = s.read(&mut buf[..most]);
+        if credit.gone() {
+            break Event::Closed(session, id);
+        }
+        match read {
             Ok(0) => {
                 ends.here.store(true, Ordering::Relaxed);
                 break Event::Eof(session, id);
@@ -1202,6 +1216,12 @@ fn write_out<T: AsRef<[u8]>>(mut s: TcpStream, rx: Receiver<T>, (ends, resets): 
     }
     if resets && ends.broken() {
         let _ = socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO));
+        // A reset alone, no end first; on Windows shutting a way wakes no reader, so an end is said.
+        #[cfg(not(windows))]
+        {
+            let _ = s.shutdown(std::net::Shutdown::Read);
+            return;
+        }
     }
     let _ = s.shutdown(std::net::Shutdown::Both);
 }
@@ -1272,7 +1292,14 @@ fn carry(id: u32, s: TcpStream, wrx: Receiver<Piece>, (half, credit, (ends, rese
         let mut buf = vec![0u8; CHUNK];
         loop {
             let most = credit.wait(CHUNK);
+            // Let go of: nothing more is passed on, nor taken for its end.
+            if most == 0 {
+                break;
+            }
             let read = reading.read(&mut buf[..most]);
+            if credit.gone() {
+                break;
+            }
             if matches!(read, Ok(0)) {
                 reads.here.store(true, Ordering::Relaxed);
             }
@@ -1899,7 +1926,7 @@ mod tests {
             waiting.took(CHUNK);
         }
         drop(conn);
-        assert_eq!(waiting.wait(CHUNK), CHUNK, "freed with its connection");
+        assert_eq!(waiting.wait(CHUNK), 0, "freed with its connection: it waits no more, and passes nothing on");
         // One whose other side does not count never waits.
         let c = Credit::new(false);
         (0..100_000).for_each(|_| c.took(CHUNK));
@@ -1965,6 +1992,94 @@ mod tests {
         let ends = conn.ends.clone();
         drop(conn);
         assert!(ends.broken(), "the other side had not ended");
+        // Broken off, it is reset there with no end first (where shutting a way wakes its reader).
+        #[cfg(not(windows))]
+        {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut far = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (here, _) = l.accept().unwrap();
+            let (conn, rx) = Conn::<Vec<u8>>::new(true);
+            conn.try_send(vec![7; 1000]).unwrap();
+            let ends = conn.ends.clone();
+            drop(conn);
+            let reading = here.try_clone().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut b = [0u8; 16];
+                (&reading).read(&mut b).map(|n| n == 0)
+            });
+            write_out(here, rx, (ends, true), |_| {});
+            assert_eq!(reader.join().unwrap().ok(), Some(true), "the reader here is woken");
+            far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            assert_eq!(far.read_to_end(&mut got).map_err(|e| e.kind()), Err(std::io::ErrorKind::ConnectionReset));
+        }
+    }
+
+    /// Where a forward leads may be an IPv6 address in brackets, as ssh writes it.
+    #[test]
+    fn an_ipv6_address_in_brackets_is_reached() {
+        let Ok(l) = TcpListener::bind("[::1]:0") else { return };
+        let port = l.local_addr().unwrap().port();
+        let (host, at) = dest(&format!("[::1]:{port}")).unwrap();
+        assert_eq!((host.as_str(), at), ("[::1]", port));
+        assert!(reach(&host, at).is_ok());
+        assert!(reach("::1", port).is_ok());
+    }
+
+    /// A connection let go of passes nothing more on, and its reader waits for no room.
+    #[test]
+    fn one_let_go_of_passes_nothing_on() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (here, _) = l.accept().unwrap();
+        let (conn, _rx) = Conn::<Vec<u8>>::new(true);
+        let (credit, ends) = (conn.credit.clone(), conn.ends.clone());
+        let (tx, events) = mpsc::channel();
+        let reader = std::thread::spawn(move || read_in((1, 2), here, (&credit, &ends), tx));
+        far.write_all(b"before").unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)), Ok(Event::Data(1, 2, d)) if d == b"before"));
+        drop(conn);
+        far.write_all(&[1u8; 50_000]).unwrap();
+        reader.join().unwrap();
+        let rest: Vec<Event> = events.try_iter().collect();
+        assert!(matches!(rest[..], [Event::Closed(1, 2)]), "nothing passed on after: {}", rest.len());
+        // Held for room when let go of: it waits no more.
+        let c = Credit::new(true);
+        c.took(WINDOW);
+        let waiting = {
+            let c = c.clone();
+            std::thread::spawn(move || c.wait(CHUNK))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(c.free(), "it was held");
+        assert_eq!(waiting.join().unwrap(), 0);
+        let uncounted = Credit::new(false);
+        uncounted.free();
+        assert_eq!(uncounted.wait(CHUNK), 0);
+        // At the agent: one held, let go of after the viewer's end, is broken off, its end unsaid.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (here, _) = l.accept().unwrap();
+        std::thread::spawn(move || far.write_all(&vec![5u8; 3 * WINDOW]));
+        let (conn, wrx) = Conn::<Piece>::new(true);
+        assert!(conn.end(Piece(Vec::new(), Arc::new(AtomicUsize::new(0)))));
+        let (credit, ends) = (conn.credit.clone(), conn.ends.clone());
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let carrier = {
+            let (credit, ends, said) = (credit.clone(), ends.clone(), said.clone());
+            std::thread::spawn(move || carry(7, here, wrx, (&AtomicBool::new(true), &credit, (ends, true)), |_| {}, move |m| {
+                said.lock().unwrap().push(matches!(m, ToClient::PortEof { .. }));
+                true
+            }))
+        };
+        let since = Instant::now();
+        while *credit.0.lock().unwrap() >= LEAST && since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(conn);
+        carrier.join().unwrap();
+        assert!(!said.lock().unwrap().iter().any(|eof| *eof), "no end said");
+        assert!(!ends.here.load(Ordering::Relaxed) && ends.broken());
     }
 
     /// A computer that took the word at the door is asked with it always; one that did not, for

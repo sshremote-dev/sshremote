@@ -303,13 +303,15 @@ fn shown_dest(host: &str, port: u16) -> String {
     format!("{}:{port}", host.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
 }
 
-/// The forwards a viewer said it carries (`TunnelMore`) as shown, each with how many; local ones
-/// past sixty-four places are counted together.
+/// The forwards a viewer said (`TunnelMore`), each with how many (local ones past `SAID` together),
+/// and whether it opened a place none of them leads to.
 #[derive(Default)]
-struct Declared(Vec<(u8, String, usize)>);
+struct Declared(Vec<(u8, String, usize)>, bool);
 
-/// Where the forwards past the first sixty-four places lead, together.
+/// Where the forwards past the first `SAID` places lead, together.
 const PAST: &str = "\u{2026}";
+/// How many places said are kept apart: more than any real use, few enough to keep.
+const SAID: usize = 1024;
 
 impl Declared {
     fn has(&self, kind: u8, shown: &str) -> bool {
@@ -317,7 +319,7 @@ impl Declared {
     }
 
     fn add(&mut self, kind: u8, shown: String) {
-        let past = kind == crate::proto::TUNNEL_LOCAL && self.0.len() >= 64 && !self.has(kind, &shown);
+        let past = kind == crate::proto::TUNNEL_LOCAL && self.0.len() >= SAID && !self.has(kind, &shown);
         let shown = if past { PAST.to_string() } else { shown };
         match self.0.iter_mut().find(|d| d.0 == kind && d.1 == shown) {
             Some(d) => d.2 += 1,
@@ -337,17 +339,23 @@ impl Declared {
     }
 
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_empty() && !self.1
+    }
+
+    /// A connection opened to `dest`: where no forward said leads, it goes anywhere, as a proxy.
+    fn opened(&mut self, dest: &str) {
+        self.1 |= !self.0.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS || d.0 == crate::proto::TUNNEL_LOCAL && d.1 == dest);
     }
 
     fn clear(&mut self) {
         self.0.clear();
+        self.1 = false;
     }
 
     /// What they are, for the person at the screen: the network when one is a proxy, else
     /// where the first few lead.
     fn uses(&self) -> Option<String> {
-        if self.0.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
+        if self.1 || self.0.iter().any(|d| d.0 == crate::proto::TUNNEL_SOCKS) {
             return Some(crate::chat::NETWORK.into());
         }
         let mut dests: Vec<&str> = Vec::new();
@@ -1027,6 +1035,10 @@ fn serve_with(
                 let _ = send(enc, &ToClient::Error(why));
                 let _ = enc.flush();
             }
+            // What the viewer typed last, gathered still, goes in all the same.
+            if allowed & crate::grant::CONTROL != 0 {
+                paste(&mut typed, &mut clip, cap.as_mut());
+            }
             if chat.to_tell {
                 let _ = chat.notice(allowed);
                 // (Long enough to be seen: it goes with this process.)
@@ -1049,6 +1061,8 @@ fn serve_with(
                 continue;
             }
             if let Some((c, beyond)) = char_typed {
+                // (Typing is more than using a port: never on a connection that only forwards.)
+                more_than_ports = true;
                 typed.push(c, beyond);
                 continue;
             }
@@ -1158,8 +1172,13 @@ fn serve_with(
                     let dest = shown_dest(&host, port);
                     let refused = ports.open(id, host, port);
                     // (Through a proxy it is the network, wherever each connection goes.)
-                    if refused.is_none() && tunnel != Some(crate::proto::TUNNEL_SOCKS) && declared.is_empty() {
-                        port_use = Some(dest);
+                    if refused.is_none() {
+                        if !declared.is_empty() {
+                            declared.opened(&dest);
+                            port_use = declared.uses();
+                        } else if tunnel != Some(crate::proto::TUNNEL_SOCKS) {
+                            port_use = Some(dest);
+                        }
                     }
                     if let Some(m) = refused {
                         send(enc, &m).map_err(io_err)?;
@@ -1730,6 +1749,7 @@ fn serve_with(
                 told_off = 0;
                 if taken & crate::grant::CONTROL != 0 {
                     held.release(cap.as_mut());
+                    typed = Typed::default();
                 }
                 if taken & crate::grant::SOUND != 0 {
                     sound = None;
@@ -2542,27 +2562,44 @@ mod tests {
         use crate::proto::{TUNNEL_LOCAL, TUNNEL_SOCKS};
         let network = || crate::chat::NETWORK.to_string();
         let mut d = Declared::default();
-        for i in 0..1000 {
+        let n = SAID + 1000;
+        for i in 0..n {
             d.add(TUNNEL_LOCAL, format!("host:{i}"));
             d.add(TUNNEL_SOCKS, network());
         }
-        assert!(d.0.len() <= 66, "{}", d.0.len());
+        assert!(d.0.len() <= SAID + 2, "{}", d.0.len());
         assert_eq!(d.uses(), Some(network()));
-        for _ in 0..999 {
+        for _ in 0..n - 1 {
             d.remove(TUNNEL_SOCKS, &network());
         }
         assert_eq!(d.uses(), Some(network()), "one proxy is still open");
         d.remove(TUNNEL_SOCKS, &network());
         assert_eq!(d.uses().as_deref(), Some("host:0, host:1, host:2, \u{2026}"));
-        for i in 0..1000 {
+        for i in 0..n {
             d.remove(TUNNEL_LOCAL, &format!("host:{i}"));
-            assert_eq!(d.is_empty(), i == 999, "{i}");
+            assert_eq!(d.is_empty(), i == n - 1, "{i}");
         }
         // Two forwards to one place are two.
         d.add(TUNNEL_LOCAL, "a:1".into());
         d.add(TUNNEL_LOCAL, "a:1".into());
         d.remove(TUNNEL_LOCAL, "a:1");
         assert_eq!(d.uses().as_deref(), Some("a:1"));
+        // A connection where no forward said leads goes anywhere, as a proxy's, from then on.
+        d.opened("a:1");
+        assert_eq!(d.uses().as_deref(), Some("a:1"));
+        d.opened("10.0.0.5:445");
+        assert_eq!(d.uses(), Some(network()));
+        d.remove(TUNNEL_LOCAL, "a:1");
+        assert!(!d.is_empty() && d.uses() == Some(network()), "said forwards gone");
+        d.clear();
+        assert!(d.is_empty());
+        for i in 0..SAID + 10 {
+            d.add(TUNNEL_LOCAL, format!("host:{i}"));
+        }
+        d.opened("host:1000");
+        assert!(!d.1, "each of so many is known");
+        d.opened("10.0.0.5:445");
+        assert!(d.1, "past them, any place is the network");
     }
 
     /// The picture keeps the host's shape at the viewer's size exactly on the limiting side, is

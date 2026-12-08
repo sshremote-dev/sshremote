@@ -244,6 +244,7 @@ impl App {
                             if small_icon(ui, ic::ARROWS_CLOCKWISE, fresh).clicked() {
                                 if once {
                                     cfg.one_time = crate::net::new_one_time();
+                                    cfg.one_time_spent = false;
                                 } else {
                                     cfg.password = access::new_password();
                                 }

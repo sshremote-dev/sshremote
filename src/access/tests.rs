@@ -336,6 +336,31 @@ fn settings_are_kept() {
     TEST_DIR.with(|t| *t.borrow_mut() = None);
 }
 
+/// A used one-time password is replaced a minute after, and after a restart too.
+#[test]
+fn a_used_one_time_password_is_replaced_after_a_restart_too() {
+    let d = std::env::temp_dir().join(format!("sshremote-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    TEST_DIR.with(|t| *t.borrow_mut() = Some(d.clone()));
+    let c = load();
+    save(&c).unwrap();
+    one_time_spent(&c.one_time);
+    assert!(load().one_time_spent, "noted as one comes in with it");
+    ONE_TIME_IN.fetch_add(1, Ordering::AcqRel);
+    one_time_used(&c.one_time);
+    let kept = load();
+    assert!(kept.one_time == c.one_time && kept.one_time_spent, "for a minute it still lets the viewer back in");
+    // What a restart does once the minute is over.
+    one_time_over(&kept.one_time);
+    let new = load();
+    assert!(new.one_time != c.one_time && crate::net::looks_one_time(&new.one_time));
+    assert!(!new.one_time_spent);
+    one_time_spent(&c.one_time);
+    assert!(!load().one_time_spent, "not for a password gone already");
+    TEST_DIR.with(|t| *t.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A bound token's proof is taken for the exchange it was made for alone, and not past a new
 /// secret; the token itself never is.
 #[test]
@@ -347,7 +372,7 @@ fn a_bound_token_is_proved_for_each_exchange() {
     c.totp = crate::totp::new_secret();
     save(&c).unwrap();
     let token = format!("{}{}", crate::net::BOUND_TOKEN, "3c".repeat(32));
-    trust_device(&token, "");
+    trust_device(&token, "", &c.totp);
     let c = load();
     let key = crate::net::trust_key(&token);
     let (one, other) = ([1u8; 32], [2u8; 32]);
@@ -379,8 +404,11 @@ fn trusted_devices_come_in_until_their_time_or_a_new_secret() {
     let mut c = load();
     c.totp = crate::totp::new_secret();
     save(&c).unwrap();
-    trust_device("abc123", "203.0.113.7");
+    trust_device("abc123", "203.0.113.7", &c.totp);
+    // Asked for with a code of an older secret, set anew meanwhile: not trusted.
+    trust_device("abc999", "", &crate::totp::new_secret());
     let c = load();
+    assert!(!c.trusts("abc999") && c.trusted.len() == 1, "not past a new secret");
     assert!(c.trusts("abc123") && !c.trusts("abc124") && !c.trusts(""));
     assert_eq!(c.trusted_now().map(|t| t.from.as_str()).collect::<Vec<_>>(), ["203.0.113.7"]);
     assert!(!c.trusted[0].hash.contains("abc123"), "only its checksum is kept");
@@ -405,7 +433,7 @@ fn trusted_devices_come_in_until_their_time_or_a_new_secret() {
     assert!(back.trusts("abc123"), "one that came back stays");
     // Never more than so many: those that never came back go first.
     for n in 0..TRUST_MOST + 3 {
-        trust_device(&format!("t{n}"), "");
+        trust_device(&format!("t{n}"), "", &c.totp);
     }
     let c = load();
     assert_eq!(c.trusted.len(), TRUST_MOST);

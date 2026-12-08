@@ -86,7 +86,18 @@ impl Remote {
         for k in std::mem::take(&mut self.held) {
             self.send(ToAgent::KeyState { keysym: k, down: false })?;
         }
+        self.let_go_buttons()?;
         self.mods = Modifiers::NONE;
+        Ok(())
+    }
+
+    /// Lets go there of the mouse buttons pressed there (their going up may not come here).
+    fn let_go_buttons(&mut self) -> Result<(), String> {
+        for button in 0..16 {
+            if self.buttons & 1 << button != 0 {
+                self.send(ToAgent::Button { button, pressed: false })?;
+            }
+        }
         Ok(())
     }
 
@@ -303,13 +314,19 @@ impl Remote {
                     if !local {
                         self.sync_mods(modifiers)?;
                     }
-                    let Some(p) = shown.and_then(|r| self.remote_point(r, pos)) else { continue };
-                    if p != self.pointer {
+                    let p = shown.and_then(|r| self.remote_point(r, pos));
+                    let b = self.host_button(button);
+                    // Let go of off the picture (beside it, over the toolbar or a panel): there too.
+                    if p.is_none() && (pressed || b >= 16 || self.buttons & 1 << b == 0) {
+                        continue;
+                    }
+                    if let Some(p) = p
+                        && p != self.pointer
+                    {
                         self.pointer = p;
                         self.host_pointer = Some((p.0 as i16, p.1 as i16));
                         self.send(ToAgent::Pointer { x: p.0, y: p.1 })?;
                     }
-                    let b = self.host_button(button);
                     self.send(ToAgent::Button { button: b, pressed })?;
                     if self.picking.by_click && b == 1 && pressed {
                         self.picking.pressed = true;

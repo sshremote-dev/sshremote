@@ -9,8 +9,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -152,6 +151,12 @@ impl Holder {
     }
 
     fn talk(&mut self, text: &str, hurried: bool) -> Option<Given> {
+        // One that ended by itself (none came for a while) is let go of, and one started anew.
+        match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(Some(_))) => self.child = None,
+            Some(Err(_)) => self.let_go(),
+            _ => {}
+        }
         if self.child.is_none() {
             // This program once more (also one replaced meanwhile by an update).
             self.child = Command::new("/proc/self/exe").arg(FLAG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok();
@@ -163,6 +168,8 @@ impl Holder {
         stdin.write_all(&[&[hurried as u8][..], &by.to_le_bytes(), &(text.len() as u32).to_le_bytes(), text.as_bytes()].concat()).ok()?;
         // Taking the name may wait for another agent's process to give it back.
         if !ready(stdout.as_raw_fd(), WITHIN * 3) {
+            // Not killed mid-request (IBus may abort over that); past `by` it types nothing.
+            self.let_go();
             return None;
         }
         let mut answer = [0];
@@ -172,10 +179,7 @@ impl Holder {
         while answer[0] == GOING {
             if !ready(stdout.as_raw_fd(), WITHIN * 3) || stdout.read_exact(&mut answer).is_err() {
                 // Left to end by itself (an answer of its would be taken for the next text's).
-                if let Some(mut c) = self.child.take() {
-                    drop((c.stdin.take(), c.stdout.take()));
-                    std::thread::spawn(move || c.wait());
-                }
+                self.let_go();
                 return Some(Given::Unsure);
             }
         }
@@ -187,6 +191,14 @@ impl Holder {
             // (Too late for this text alone: 6.)
             _ => Given::Not,
         })
+    }
+
+    /// The process left to end by itself, as it does once nothing more comes.
+    fn let_go(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            drop((c.stdin.take(), c.stdout.take()));
+            std::thread::spawn(move || c.wait());
+        }
     }
 }
 
@@ -307,16 +319,29 @@ enum Sent {
 /// server, which IBus is, loses what comes along with the first line of it.)
 struct Line(UnixStream, String, Duration);
 
+/// A connection to IBus's socket at once or none: a hung IBus's full queue would block for good.
+fn connect(path: &UnixSocket) -> Option<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    let at = match path {
+        UnixSocket::File(path) => socket2::SockAddr::unix(path).ok()?,
+        UnixSocket::Abstract(name) => socket2::SockAddr::unix(std::ffi::OsStr::from_bytes(&[&[0u8][..], name.as_encoded_bytes()].concat())).ok()?,
+        _ => return None,
+    };
+    let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).ok()?;
+    s.set_nonblocking(true).ok()?;
+    if let Err(e) = s.connect(&at) {
+        SLOW.store(e.kind() == std::io::ErrorKind::WouldBlock, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    s.set_nonblocking(false).ok()?;
+    Some(s.into())
+}
+
 impl Line {
     /// `patience`: how long it may take over each answer until it has given a text.
     fn open(address: &Address, patience: Duration) -> Option<Line> {
         let Transport::Unix(unix) = address.transport() else { return None };
-        let mut stream = match unix.path() {
-            UnixSocket::File(path) => UnixStream::connect(path),
-            UnixSocket::Abstract(name) => UnixStream::connect_addr(&SocketAddr::from_abstract_name(name.as_encoded_bytes()).ok()?),
-            _ => return None,
-        }
-        .ok()?;
+        let mut stream = connect(unix.path())?;
         stream.set_read_timeout(Some(patience)).ok()?;
         stream.set_write_timeout(Some(WITHIN)).ok()?;
         let uid = unsafe { libc::getuid() }.to_string();
@@ -342,10 +367,12 @@ impl Line {
     fn panel(address: &Address, patience: Duration) -> Option<Line> {
         let mut line = Line::open(address, patience)?;
         line.name::<String>("GetNameOwner", &(EMOJI,))?;
-        let until = Instant::now() + WITHIN;
+        let until = Instant::now() + patience;
         // In its place (2) or not at all (4); 1 says it was. Another agent's may hold it a moment.
         while line.name::<u32>("RequestName", &(EMOJI, 2u32 | 4))? != 1 {
             if Instant::now() > until {
+                // Held by another agent's: left alone a moment, as an IBus that does not answer.
+                SLOW.store(true, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
             std::thread::sleep(Duration::from_millis(2));

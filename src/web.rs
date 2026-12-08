@@ -1436,7 +1436,7 @@ fn serve_page(
                 }
                 Ask::Upload { id, size, dir, name } => {
                     if size > MAX_TRANSFER || page.uploads.len() >= 8 || page.uploads.contains_key(&id) {
-                        let text = if size > MAX_TRANSFER { "Larger than 2 GB: too large to send from a browser." } else { "Too many page.uploads at once." };
+                        let text = if size > MAX_TRANSFER { "Larger than 2 GB: too large to send from a browser." } else { "Too many uploads at once." };
                         let _ = send_json(&w, serde_json::json!({ "uploaded": { "id": id, "ok": false, "text": text } }));
                         None
                     } else {
