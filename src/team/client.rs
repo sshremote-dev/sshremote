@@ -467,7 +467,8 @@ fn flush_file(f: &std::path::Path, send: impl FnOnce(&[Value]) -> bool) {
         for e in list.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             // (This process's own too: one here is left from a put back that failed, as it flushes alone.)
-            if let Some(pid) = name.strip_prefix("team-events.sending-").and_then(|p| p.split('-').next()?.parse::<u32>().ok())
+            // (Numbers alone after it: not what a write of one leaves beside it for a moment.)
+            if let Some(pid) = name.strip_prefix("team-events.sending-").filter(|p| p.bytes().all(|b| b.is_ascii_digit() || b == b'-')).and_then(|p| p.split('-').next()?.parse::<u32>().ok())
                 && (pid == std::process::id() || !crate::sys::alive(pid))
                 && let Some(text) = read(&e.path())
                 && append(f, &text)
@@ -481,8 +482,11 @@ fn flush_file(f: &std::path::Path, send: impl FnOnce(&[Value]) -> bool) {
     }
     // Taken out whole first: of two services sending (the person's own and the login screen's),
     // one has them, and none is sent twice. (A name of its own each time: never over another.)
+    // (With when this process began: another with its number later never takes the same name.)
     static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let taking = f.with_extension(format!("sending-{}-{}", std::process::id(), TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    static BEGAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let began = BEGAN.get_or_init(crate::sys::now_secs);
+    let taking = f.with_extension(format!("sending-{}-{began}-{}", std::process::id(), TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if std::fs::rename(f, &taking).is_err() {
         return;
     }
@@ -822,6 +826,7 @@ mod tests {
         // What a process that ended left (its number is no process's) is sent with the rest.
         std::fs::write(dir.join("team-events.sending-4194999-0"), b"{\"n\":4}\n").unwrap();
         std::fs::write(dir.join("team-events.sending-4194998"), b"{\"n\":5}\n").unwrap();
+        std::fs::write(dir.join("team-events.sending-4194997-1-0.4194997.0.new"), b"{\"n\":6}\n").unwrap();
         let mut got = Vec::new();
         flush_file(&f, |batch| {
             got = batch.to_vec();
@@ -829,7 +834,7 @@ mod tests {
         });
         got.sort_by_key(|v| v["n"].as_u64());
         assert_eq!(got, [json!({"n": 3}), json!({"n": 4}), json!({"n": 5})]);
-        assert!(lines(&f).is_empty() && taken().is_empty());
+        assert!(lines(&f).is_empty() && taken().len() == 1, "a half-written copy is not sent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
