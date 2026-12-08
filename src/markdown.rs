@@ -619,6 +619,34 @@ fn inline(text: &str, size: f32, th: &Theme, strong: bool) -> (LayoutJob, Links)
             let s = std::mem::take(buf);
             push(job, &s, fmt(b, it, st), chars);
         };
+        // A code span ends at as many backticks as began it.
+        let ticks = rest.len() - rest.trim_start_matches('`').len();
+        let closes = |r: &str| {
+            let mut at = 0;
+            while let Some(i) = r[at..].find('`') {
+                let run = r[at + i..].len() - r[at + i..].trim_start_matches('`').len();
+                if run == ticks {
+                    return Some(at + i);
+                }
+                at += i + run;
+            }
+            None
+        };
+        if ticks > 1
+            && let Some(end) = closes(&rest[ticks..])
+        {
+            flush_buf(&mut job, &mut buf, &mut chars, bold, italic, strike);
+            let f = TextFormat {
+                font_id: FontId::monospace(size * 0.9),
+                color: th.inline_code,
+                background: th.code_bg,
+                line_height: Some(size * 1.55),
+                ..Default::default()
+            };
+            push(&mut job, rest[ticks..ticks + end].trim(), f, &mut chars);
+            rest = &rest[ticks + end + ticks..];
+            continue;
+        }
         if let Some(r) = rest.strip_prefix('`')
             && let Some(end) = r.find('`')
         {
@@ -647,15 +675,26 @@ fn inline(text: &str, size: f32, th: &Theme, strong: bool) -> (LayoutJob, Links)
             continue;
         }
         // A star closes italics wherever it is, and opens them only before a word with a closing star to come.
-        if let Some(r) = rest.strip_prefix('*').filter(|r| italic || (!r.starts_with(' ') && r.contains('*'))) {
+        // (Not a sum's: `2*3`.)
+        let sum = |r: &str| buf.ends_with(|c: char| c.is_ascii_digit()) && r.starts_with(|c: char| c.is_ascii_digit());
+        if let Some(r) = rest.strip_prefix('*').filter(|r| italic || (!r.starts_with(' ') && r.contains('*') && !sum(r))) {
             flush_buf(&mut job, &mut buf, &mut chars, bold, italic, strike);
             italic = !italic;
             rest = r;
             continue;
         }
+        // (Its own label, the brackets in it in pairs; the address with its brackets in pairs.)
         if let Some(r) = rest.strip_prefix('[')
             && let Some(close) = r.find("](")
-            && let Some(end) = r[close..].find(')')
+            && r[..close].chars().try_fold(0i32, |open, c| Some(open + (c == '[') as i32 - (c == ']') as i32).filter(|o| *o >= 0)) == Some(0)
+            && let Some(end) = {
+                let mut open = 0;
+                r[close..].char_indices().skip(1).find(|(_, c)| {
+                    open += (*c == '(') as i32 - (*c == ')') as i32;
+                    open == 0
+                })
+                .map(|(i, _)| i)
+            }
         {
             flush_buf(&mut job, &mut buf, &mut chars, bold, italic, strike);
             let label = &r[..close];
@@ -669,17 +708,30 @@ fn inline(text: &str, size: f32, th: &Theme, strong: bool) -> (LayoutJob, Links)
             continue;
         }
         if (rest.starts_with("https://") || rest.starts_with("http://"))
-            && buf.chars().last().is_none_or(|c| c.is_whitespace() || c == '(')
+            && buf.chars().last().is_none_or(|c| c.is_whitespace() || c == '(' || c == '<')
         {
+            // (Written between angle brackets, without them.)
+            // (A bracket opened in the address is its own.)
+            let mut open = 0;
+            let end = rest
+                .find(|c: char| {
+                    open += (c == '(') as i32 - (c == ')') as i32;
+                    c.is_whitespace() || c == '>' || open < 0
+                })
+                .unwrap_or(rest.len());
+            let angled = buf.ends_with('<') && rest[end..].starts_with('>');
+            if angled {
+                buf.pop();
+            }
             flush_buf(&mut job, &mut buf, &mut chars, bold, italic, strike);
-            let end = rest.find(|c: char| c.is_whitespace() || c == ')' || c == '>').unwrap_or(rest.len());
-            let url = rest[..end].trim_end_matches(['.', ',', ';', ':']);
+            let url = if angled { &rest[..end] } else { rest[..end].trim_end_matches(['.', ',', ';', ':']) };
             let start = chars;
             let mut f = fmt(bold, italic, strike);
             f.color = th.link;
             push(&mut job, url, f, &mut chars);
             links.push((start..chars, url.to_string()));
             rest = &rest[url.len()..];
+            rest = rest.strip_prefix('>').filter(|_| angled).unwrap_or(rest);
             continue;
         }
         if let Some(r) = rest.strip_prefix('\\')
@@ -1588,6 +1640,22 @@ mod tests {
         );
         assert_eq!(b[8], Block::Quote(vec![Block::Para("quoted".into())]));
         assert_eq!(b[9], Block::Rule);
+    }
+
+    /// Code spans end as they began, and stars, brackets and angle brackets that are not marks
+    /// are text.
+    #[test]
+    fn marks_that_are_not_marks_are_text() {
+        let th = Theme::terminal(Color32::BLACK, Color32::WHITE);
+        let shown = |t: &str| inline(t, 14.0, &th, false).0.text;
+        assert_eq!(shown("2*3 and 4*5, 2\u{d55c}"), "2*3 and 4*5, 2\u{d55c}");
+        assert_eq!(shown("**bold** *it* \u{d55c}*\u{ae00}*"), "bold it \u{d55c}\u{ae00}");
+        assert_eq!(shown("``a`b`` c and `` ``` `` d"), "a`b c and ``` d");
+        assert_eq!(shown("<https://x/a)b>"), "<https://x/a)b>");
+        assert_eq!(shown("curl https://a.b/c>out.txt"), "curl https://a.b/c>out.txt");
+        let (job, links) = inline("see [1] and [docs](http://x/a_(b)), [[2]](http://z) or <https://y.>", 14.0, &th, false);
+        assert_eq!(job.text, "see [1] and docs, [2] or https://y.");
+        assert_eq!(links.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["http://x/a_(b)", "http://z", "https://y."]);
     }
 
     #[test]

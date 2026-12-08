@@ -1167,6 +1167,10 @@ impl App {
         } else if lit {
             ui.painter().rect_filled(rect, CornerRadius::same(theme::R_SM), ui.visuals().widgets.hovered.weak_bg_fill);
         }
+        // Reached with the keyboard: seen where it is.
+        if r.has_focus() {
+            ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(theme::R_SM), ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+        }
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.style_mut().interaction.selectable_labels = false;
         (r, row, lit)
@@ -1247,7 +1251,8 @@ impl App {
         }
         let mut right = row.new_child(egui::UiBuilder::new().max_rect(row.max_rect()).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 2.0;
-        if lit {
+        // (Always there: a finger or a pen never hovers.)
+        {
             let (_, open) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
                 crate::gui::menu_look(ui);
                 ui.set_min_width(220.0);

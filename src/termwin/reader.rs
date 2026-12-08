@@ -305,7 +305,8 @@ fn md_tools(ui: &mut egui::Ui, t: &mut Tab, rect: Rect, markdown: &str) {
     }
     let menu_id = egui::Id::unique(("md-menu", t.id));
     let (secondary, pos) = ui.input(|i| (i.pointer.secondary_clicked(), i.pointer.interact_pos()));
-    if secondary && let Some(p) = pos.filter(|p| rect.contains(*p)) {
+    // (Not a click on what lies over the view: a notice.)
+    if secondary && let Some(p) = pos.filter(|p| rect.contains(*p) && ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id())) {
         ui.ctx().data_mut(|d| d.insert_temp(menu_id, p));
     }
     if let Some(p) = ui.ctx().data(|d| d.get_temp::<Pos2>(menu_id)) {

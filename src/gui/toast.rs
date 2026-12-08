@@ -5,6 +5,12 @@ use super::*;
 
 /// How long a notice stays, the last second of it fading.
 const STAY: Duration = Duration::from_secs(6);
+/// A warning stays as long (it lies over what is held there); a right click copies what it says.
+const STAY_WARNING: Duration = STAY;
+
+fn stay(warn: bool) -> Duration {
+    if warn { STAY_WARNING } else { STAY }
+}
 /// The most shown at once; an older one gives way.
 const MOST: usize = 4;
 /// How wide a notice's lines may be, and its room from the area's edges and the next one.
@@ -53,7 +59,7 @@ impl Toasts {
     /// in full screen, at the top of `area`, where the program steps aside for it as for the dock.
     /// A click on one puts it away.
     pub(super) fn draw(&mut self, ctx: &egui::Context, area: Rect, held: &[Rect], bar: Option<Rect>) {
-        self.list.retain(|t| t.2.elapsed() < STAY);
+        self.list.retain(|t| t.2.elapsed() < stay(t.1));
         if self.list.is_empty() {
             return;
         }
@@ -99,7 +105,7 @@ impl Toasts {
         let mut gone = None;
         for (i, rect, wrap) in places {
             let (text, warn, at) = &self.list[i];
-            let fade = (1.0 - (at.elapsed().as_secs_f32() - (STAY.as_secs_f32() - 1.0)).max(0.0)).clamp(0.0, 1.0);
+            let fade = (1.0 - (at.elapsed().as_secs_f32() - (stay(*warn).as_secs_f32() - 1.0)).max(0.0)).clamp(0.0, 1.0);
             let clicked = egui::Area::new(egui::Id::unique(("toast", i)))
                 .order(egui::Order::Foreground)
                 .fixed_pos(rect.min)
@@ -112,6 +118,9 @@ impl Toasts {
                     painter.rect_filled(side, CornerRadius::same(2), (if *warn { super::warn() } else { ACCENT }).gamma_multiply(fade));
                     let galley = painter.layout(text.clone(), font.clone(), Color32::WHITE, wrap);
                     painter.galley(rect.min + Vec2::new(18.0, 10.0), galley, Color32::WHITE.gamma_multiply(fade));
+                    if resp.secondary_clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                 })
                 .inner;
@@ -123,15 +132,15 @@ impl Toasts {
             self.list.remove(i);
             ctx.request_repaint();
         }
-        if let Some(first) = self.list.iter().map(|t| t.2).min() {
+        if let Some(until_fade) = self.list.iter().map(|t| (stay(t.1) - Duration::from_secs(1)).saturating_sub(t.2.elapsed())).min() {
             // Steady until the last second, which fades.
-            let until_fade = (STAY - Duration::from_secs(1)).saturating_sub(first.elapsed());
             ctx.request_repaint_after(if until_fade.is_zero() { Duration::from_millis(50) } else { until_fade });
         }
     }
 
     /// Whether one is still to be seen.
     pub(super) fn due(&self) -> bool {
+        // (A warning's longer stay holds nothing else back.)
         self.list.iter().any(|t| t.2.elapsed() < STAY)
     }
 
