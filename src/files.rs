@@ -351,8 +351,13 @@ fn note_kept(parts: &[PathBuf]) {
     let Some(list) = kept_list().filter(|_| !parts.is_empty()) else { return };
     let text: String = parts.iter().map(|p| format!("{}\n", p.display())).collect();
     let _ = list.parent().map(std::fs::create_dir_all);
-    // Added to, never written over: sessions ending at once each keep theirs.
-    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&list).and_then(|mut f| f.write_all(text.as_bytes()));
+    // Added to, never written over (sessions ending at once each keep theirs), nor through a link.
+    let _ = crate::sys::open_own(&list, true).and_then(|mut f| {
+        crate::sys::private(&f);
+        f.write_all(text.as_bytes())
+    });
+    #[cfg(feature = "remote")]
+    crate::access::hand_back(&list);
 }
 
 /// Deletes the kept parts left alone for longer than `KEEP_FOR`, once a run.
@@ -366,7 +371,12 @@ fn prune_kept() {
 }
 
 fn prune(list: &Path) {
-    let Ok(text) = std::fs::read_to_string(list) else { return };
+    use std::io::Read;
+    // (Read as itself, and a new one put in its place: never through a link.)
+    let mut text = String::new();
+    if crate::sys::open_own(list, false).and_then(|mut f| f.read_to_string(&mut text)).is_err() {
+        return;
+    }
     let mut left = String::new();
     for line in text.lines().filter(|l| l.ends_with(PART)) {
         let Ok(m) = std::fs::metadata(line) else { continue };
@@ -377,7 +387,9 @@ fn prune(list: &Path) {
             left.push('\n');
         }
     }
-    let _ = std::fs::write(list, left);
+    let _ = crate::sys::write_whole(list, left.as_bytes(), true, false);
+    #[cfg(feature = "remote")]
+    crate::access::hand_back(list);
 }
 
 /// Receiving side, writing under the local Downloads folder. A file is written as "name.part"

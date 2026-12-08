@@ -177,9 +177,40 @@ pub fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<
         config.push_str(&format!("header = \"{k}: {v}\"\n"));
     }
     config.push_str("header = \"Accept: application/json\"\n");
+    if body.is_some() {
+        config.push_str("header = \"Content-Type: application/json\"\n");
+    }
+    // The body through a pipe (curl's descriptor 3): no file another could swap for root's to read.
+    #[cfg(unix)]
+    let feed = match body {
+        Some(b) => {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            config.push_str("data-binary = \"@/dev/fd/3\"\n");
+            let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+            // (Above the three the child's standard ones are put on before it runs.)
+            // SAFETY: a copy of a descriptor of ours, owned from here.
+            let r = match unsafe { libc::fcntl(r.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) } {
+                fd if fd >= 3 => unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) },
+                _ => return Err(std::io::Error::last_os_error().to_string()),
+            };
+            let fd = r.as_raw_fd();
+            // SAFETY: only calls safe between fork and exec, on descriptors of this child.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Some((r, w, b.to_vec()))
+        }
+        None => None,
+    };
+    #[cfg(windows)]
     let data = match body {
         Some(b) => {
-            config.push_str("header = \"Content-Type: application/json\"\n");
             let dir = crate::hosts::config_dir().ok_or(n!("no settings folder"))?;
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let tmp = dir.join(format!("team-body-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -192,12 +223,25 @@ pub fn http(method: &str, url: &str, headers: &[(String, String)], body: Option<
     cmd.args(["-K", "-"]).arg(url).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     crate::sys::quiet(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("curl is needed to reach the team server: {e}"))?;
-    {
+    #[cfg(unix)]
+    let fed = feed.map(|(r, mut w, b)| {
+        drop(r);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = w.write_all(&b);
+        })
+    });
+    // (Waited for whatever becomes of the config: no curl is left behind.)
+    let told = {
         use std::io::Write;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
-        stdin.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+        child.stdin.take().ok_or_else(|| "no stdin".to_string()).and_then(|mut stdin| stdin.write_all(config.as_bytes()).map_err(|e| e.to_string()))
+    };
+    let out = child.wait_with_output().map_err(|e| e.to_string()).and_then(|o| told.map(|()| o));
+    #[cfg(unix)]
+    if let Some(t) = fed {
+        let _ = t.join();
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string());
+    #[cfg(windows)]
     if let Some(t) = data {
         let _ = std::fs::remove_file(t);
     }
@@ -375,30 +419,45 @@ pub fn report(event: Value) {
 static FLUSHING: Mutex<()> = Mutex::new(());
 
 /// Lines put back at the end of the record, its file left to its owner.
-fn append(f: &std::path::Path, lines: &str) {
+fn append(f: &std::path::Path, lines: &str) -> bool {
     use std::io::Write;
     if lines.is_empty() {
-        return;
+        return true;
     }
     // Who came in from where: for this user (or the service) alone, and opened as itself only
     // (the login screen's copy writes as root in its person's folder).
-    if let Ok(mut file) = crate::sys::open_own(f, true) {
-        let _ = file.write_all(lines.as_bytes());
-    }
+    let done = crate::sys::open_own(f, true)
+        .and_then(|mut file| {
+            use std::io::{Read, Seek};
+            // (After a line a crash tore, on a line of its own.)
+            let mut last = *b"\n";
+            if file.seek(std::io::SeekFrom::End(-1)).is_ok() {
+                let _ = file.read_exact(&mut last);
+            }
+            if last != *b"\n" {
+                file.write_all(b"\n")?;
+            }
+            file.write_all(lines.as_bytes())
+        })
+        .is_ok();
     // The login screen's service (root) writes in its person's folder: theirs still.
     crate::access::hand_back(f);
+    done
 }
 
 fn flush_events(j: &Joined) {
     let Ok(_one) = FLUSHING.try_lock() else { return };
     let Some(f) = events_file() else { return };
-    let read = |p: &std::path::Path| {
-        let mut text = String::new();
-        if let Ok(mut t) = crate::sys::open_own(p, false) {
-            use std::io::Read;
-            let _ = t.read_to_string(&mut text);
-        }
-        text
+    flush_file(&f, |batch| device_call(j, "POST", "/api/device/events", Some(&json!({"events": batch}))).is_ok());
+}
+
+/// The record at `f` given to `send` (a thousand events at most), what it did not take put back.
+fn flush_file(f: &std::path::Path, send: impl FnOnce(&[Value]) -> bool) {
+    // (A line torn by a crash spoils only itself.)
+    let read = |p: &std::path::Path| -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        crate::sys::open_own(p, false).and_then(|mut t| t.read_to_end(&mut bytes)).ok().map(|_| String::from_utf8_lossy(&bytes).into_owned())
     };
     // Those a process that ended while sending them left are sent again (twice at worst, never
     // lost).
@@ -407,31 +466,49 @@ fn flush_events(j: &Joined) {
     {
         for e in list.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(pid) = name.strip_prefix("team-events.sending-").and_then(|p| p.parse::<u32>().ok())
-                && pid != std::process::id()
-                && !crate::sys::alive(pid)
+            // (This process's own too: one here is left from a put back that failed, as it flushes alone.)
+            if let Some(pid) = name.strip_prefix("team-events.sending-").and_then(|p| p.split('-').next()?.parse::<u32>().ok())
+                && (pid == std::process::id() || !crate::sys::alive(pid))
+                && let Some(text) = read(&e.path())
+                && append(f, &text)
+                && std::fs::remove_file(e.path()).is_err()
+                && crate::sys::write_whole(&e.path(), b"", true, false).is_ok()
             {
-                append(&f, &read(&e.path()));
-                let _ = std::fs::remove_file(e.path());
+                // Put back once only, though it cannot go.
+                crate::access::hand_back(&e.path());
             }
         }
     }
     // Taken out whole first: of two services sending (the person's own and the login screen's),
-    // one has them, and none is sent twice.
-    let taking = f.with_extension(format!("sending-{}", std::process::id()));
-    if std::fs::rename(&f, &taking).is_err() {
+    // one has them, and none is sent twice. (A name of its own each time: never over another.)
+    static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let taking = f.with_extension(format!("sending-{}-{}", std::process::id(), TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if std::fs::rename(f, &taking).is_err() {
         return;
     }
-    let text = read(&taking);
+    let Some(text) = read(&taking) else { return };
     let events: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     // At most a thousand at a time; the rest at the next look, as all of them if the server
     // could not be reached.
     let batch: Vec<Value> = events.iter().take(1000).cloned().collect();
-    let sent = !batch.is_empty() && device_call(j, "POST", "/api/device/events", Some(&json!({"events": batch}))).is_ok();
+    let sent = !batch.is_empty() && send(&batch);
     let keep = if sent { batch.len() } else { 0 };
-    append(&f, &events.iter().skip(keep).map(|e| format!("{e}\n")).collect::<String>());
-    // Gone only once the server has them or they are back in the file.
-    let _ = std::fs::remove_file(&taking);
+    // Removed once put back; else kept without what the server took. (With what was added to it as
+    // it was taken: a report that had it open then.)
+    let mut rest: String = events.iter().skip(keep).map(|e| format!("{e}\n")).collect();
+    if let Some(now) = read(&taking)
+        && let Some(late) = now.get(text.len()..)
+    {
+        rest.push_str(late);
+    }
+    if append(f, &rest) {
+        // (One that cannot go is emptied: put back once only.)
+        if std::fs::remove_file(&taking).is_err() && crate::sys::write_whole(&taking, b"", true, false).is_ok() {
+            crate::access::hand_back(&taking);
+        }
+    } else if sent && crate::sys::write_whole(&taking, rest.as_bytes(), true, false).is_ok() {
+        crate::access::hand_back(&taking);
+    }
 }
 
 /// A ticket as this computer checks it in the handshake: the tag it must be given, and what it
@@ -714,6 +791,47 @@ pub fn book_put(book: &Value, passphrase: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit events are sent once and never lost: put back when the server is not reached, with
+    /// those added meanwhile and those a process that ended left, a torn line spoiling only itself.
+    #[test]
+    fn events_are_sent_once_and_never_lost() {
+        let dir = std::env::temp_dir().join(format!("sshremote-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("team-events.jsonl");
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+        let taken = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("sending-")).collect::<Vec<_>>();
+        // Not reached: all of them are back, a torn line gone alone.
+        std::fs::write(&f, b"{\"n\":1}\n\xff{torn").unwrap();
+        assert!(append(&f, "{\"n\":2}\n"));
+        flush_file(&f, |_| false);
+        assert_eq!(lines(&f), ["{\"n\":1}", "{\"n\":2}"]);
+        assert!(taken().is_empty());
+        // Reached: gone, but for one added while they were being sent.
+        let mut got = Vec::new();
+        flush_file(&f, |batch| {
+            got = batch.to_vec();
+            let mut late = std::fs::OpenOptions::new().append(true).open(&taken()[0]).unwrap();
+            std::io::Write::write_all(&mut late, b"{\"n\":3}\n").unwrap();
+            true
+        });
+        assert_eq!(got, [json!({"n": 1}), json!({"n": 2})]);
+        assert_eq!(lines(&f), ["{\"n\":3}"]);
+        assert!(taken().is_empty());
+        // What a process that ended left (its number is no process's) is sent with the rest.
+        std::fs::write(dir.join("team-events.sending-4194999-0"), b"{\"n\":4}\n").unwrap();
+        std::fs::write(dir.join("team-events.sending-4194998"), b"{\"n\":5}\n").unwrap();
+        let mut got = Vec::new();
+        flush_file(&f, |batch| {
+            got = batch.to_vec();
+            true
+        });
+        got.sort_by_key(|v| v["n"].as_u64());
+        assert_eq!(got, [json!({"n": 3}), json!({"n": 4}), json!({"n": 5})]);
+        assert!(lines(&f).is_empty() && taken().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_address_book_opens_only_with_its_passphrase() {

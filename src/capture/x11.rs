@@ -769,7 +769,7 @@ impl Capture for X11 {
 
     fn commit_text(&mut self, text: &str) -> bool {
         self.settle(true);
-        let done = super::ibus::type_text(text, false) == super::ibus::Given::Typed;
+        let done = super::ibus::type_text(text, false, false) == super::ibus::Given::Typed;
         if done {
             self.last_typed = Some((true, std::time::Instant::now()));
         }

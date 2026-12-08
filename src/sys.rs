@@ -644,6 +644,16 @@ impl Drop for KeepAwake {
     }
 }
 
+/// A file kept for its user alone, one made before with wider permissions too.
+pub fn private(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = f;
+}
+
 /// `path` opened to read, or to append to (made for its user alone if need be), as a file of its
 /// own: never through a link, nor one with another name (or nothing is opened). Root writing in a
 /// person's folder (the login screen's remote access) is so not led to another file by a link

@@ -720,6 +720,7 @@ impl Held {
         } else {
             self.keys.remove(&keysym);
         }
+        capture::KEYS_DOWN.store(!self.keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn button(&mut self, button: u8, pressed: bool) {
@@ -734,6 +735,7 @@ impl Held {
         for keysym in std::mem::take(&mut self.keys) {
             let _ = cap.input(Input::KeyState { keysym, down: false });
         }
+        capture::KEYS_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         for button in std::mem::take(&mut self.buttons) {
             let _ = cap.input(Input::Button { button, pressed: false });
         }

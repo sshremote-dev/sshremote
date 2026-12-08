@@ -32,6 +32,8 @@ const NOBODY: &str = "/org/freedesktop/IBus/InputContext_1";
 const WITHIN: Duration = Duration::from_secs(1);
 /// The same for the first answers of one that did not answer last time.
 const HURRY: Duration = Duration::from_millis(250);
+/// How long IBus may say a text arrived after: all input waits for that, keeping its order.
+const CONFIRM: Duration = Duration::from_secs(5);
 /// How long the name is held after the last text: the panel, made anew each time it gets it back,
 /// keeps some memory each time (about 5 KB), and each connection that ends is a moment IBus can
 /// trip over (below).
@@ -70,12 +72,13 @@ pub enum Given {
 
 /// `text` typed into the text field that has the focus. `key_can_follow`: whether the one asking
 /// can give the key `NotYet` asks for now (said once, so not where it would go unanswered).
-pub fn type_text(text: &str, key_can_follow: bool) -> Given {
+/// `key_held`: a key is down there (as `KEYS_DOWN` says too), whose going up should not wait long.
+pub fn type_text(text: &str, key_can_follow: bool, key_held: bool) -> Given {
     // No IBus here (another input method, or none).
     let Some(at) = address().map(|a| a.to_string()) else {
         return Given::Not;
     };
-    static HOLDER: Mutex<Holder> = Mutex::new(Holder { child: None, stuck: None, typed_at: None });
+    static HOLDER: Mutex<Holder> = Mutex::new(Holder { child: None, stuck: None, typed_at: None, slow: None });
     let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
     // One that did not answer is left alone for a moment (a text in several parts would wait for
     // it at each), then asked with little patience, so it is used again as soon as it answers;
@@ -90,7 +93,8 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
     // Once more if the one there just went, as it had been idle long enough.
     for _ in 0..2 {
         let since = Instant::now();
-        let answer = h.ask(text, hurried);
+        let short = key_held || super::KEYS_DOWN.load(std::sync::atomic::Ordering::Relaxed) || h.slow.as_ref().is_some_and(|(slow, until)| *slow == at && Instant::now() < *until);
+        let answer = h.ask(text, hurried as u8 | (short as u8) << 1);
         // The IBus that answered, if it is still the one: it may have started over meanwhile.
         let now = address().map(|a| a.to_string()).filter(|now| *now == at);
         match answer {
@@ -105,13 +109,18 @@ pub fn type_text(text: &str, key_can_follow: bool) -> Given {
                 return Given::Not;
             }
             // Taken as typed: another way could type it twice, or ahead of it.
+            // (Waited for in full once: for a while, the next ones wait less.)
             Some(Given::Unsure) => {
+                if !short {
+                    h.slow = now.clone().map(|at| (at, Instant::now() + WITHIN * 10));
+                }
                 h.typed_at = now;
                 return Given::Typed;
             }
             Some(given) => {
                 h.stuck = None;
                 if given == Given::Typed {
+                    h.slow = None;
                     h.typed_at = now;
                 }
                 return given;
@@ -134,13 +143,15 @@ struct Holder {
     stuck: Option<(String, Instant, Instant)>,
     /// The address of the IBus that typed here, or was given its chance to.
     typed_at: Option<String>,
+    /// The IBus late to say a text arrived, and until when it is waited for no longer than `WITHIN`.
+    slow: Option<(String, Instant)>,
 }
 
 impl Holder {
-    /// What the process there did with `text`; None if it is gone or does not answer. `hurried`:
-    /// an IBus that is not answering is not waited for.
-    fn ask(&mut self, text: &str, hurried: bool) -> Option<Given> {
-        let answer = self.talk(text, hurried);
+    /// What the process there did with `text`; None if it is gone or does not answer. `how`: 1, an
+    /// IBus that is not answering is not waited for; 2, nor long for it to say the text arrived.
+    fn ask(&mut self, text: &str, how: u8) -> Option<Given> {
+        let answer = self.talk(text, how);
         if answer.is_none()
             && let Some(mut c) = self.child.take()
         {
@@ -150,7 +161,7 @@ impl Holder {
         answer
     }
 
-    fn talk(&mut self, text: &str, hurried: bool) -> Option<Given> {
+    fn talk(&mut self, text: &str, how: u8) -> Option<Given> {
         // One that ended by itself (none came for a while) is let go of, and one started anew.
         match self.child.as_mut().map(Child::try_wait) {
             Some(Ok(Some(_))) => self.child = None,
@@ -165,7 +176,7 @@ impl Holder {
         let (stdin, stdout) = (child.stdin.as_mut()?, child.stdout.as_mut()?);
         // Given to IBus by then or not at all: the wait below ends soon after.
         let by = clock() + (WITHIN * 2).as_millis() as u64;
-        stdin.write_all(&[&[hurried as u8][..], &by.to_le_bytes(), &(text.len() as u32).to_le_bytes(), text.as_bytes()].concat()).ok()?;
+        stdin.write_all(&[&[how][..], &by.to_le_bytes(), &(text.len() as u32).to_le_bytes(), text.as_bytes()].concat()).ok()?;
         // Taking the name may wait for another agent's process to give it back.
         if !ready(stdout.as_raw_fd(), WITHIN * 3) {
             // Not killed mid-request (IBus may abort over that); past `by` it types nothing.
@@ -177,7 +188,7 @@ impl Holder {
         // The text is on its way to IBus from here: whatever becomes of the answer, no other way
         // may type it too.
         while answer[0] == GOING {
-            if !ready(stdout.as_raw_fd(), WITHIN * 3) || stdout.read_exact(&mut answer).is_err() {
+            if !ready(stdout.as_raw_fd(), if how & 2 == 0 { CONFIRM } else { WITHIN } + WITHIN * 2) || stdout.read_exact(&mut answer).is_err() {
                 // Left to end by itself (an answer of its would be taken for the next text's).
                 self.let_go();
                 return Some(Given::Unsure);
@@ -221,12 +232,13 @@ fn ready(fd: i32, within: Duration) -> bool {
 /// before IBus has said it arrived).
 const GOING: u8 = 5;
 
-/// The process that does it: texts in (each a byte, whether an IBus not there yet is asked in a
-/// hurry, eight bytes, the time by `clock` after which the text is no longer to be given, its
-/// length, four bytes, then the text), an answer out for each (1 typed, 2 no text field has the
-/// focus, 3 given but IBus did not say it arrived, 4 IBus did not answer, 6 IBus took too long
-/// before the text could be given, 0 not; `GOING` before it once the text is being given); it
-/// ends once none came for a while, or the agent is gone.
+/// The process that does it: texts in (each a byte, 1 whether an IBus not there yet is asked in a
+/// hurry and 2 whether it is waited for only shortly to say a text arrived, eight bytes, the time
+/// by `clock` after which the text is no longer to be given, its length, four bytes, then the
+/// text), an answer out for each (1 typed, 2 no text field has the focus, 3 given but IBus did not
+/// say it arrived, 4 IBus did not answer, 6 IBus took too long before the text could be given, 0
+/// not; `GOING` before it once the text is being given); it ends once none came for a while, or
+/// the agent is gone.
 pub fn run() -> Result<(), String> {
     // SAFETY: what ends the agent, or stops its service, lets this give the name back.
     unsafe {
@@ -243,7 +255,8 @@ pub fn run() -> Result<(), String> {
         if input.read_exact(&mut head).is_err() {
             break;
         }
-        let patience = if head[0] == 0 { WITHIN } else { HURRY };
+        let patience = if head[0] & 1 == 0 { WITHIN } else { HURRY };
+        let confirm = if head[0] & 2 == 0 { CONFIRM } else { WITHIN };
         let by = u64::from_le_bytes(head[1..9].try_into().expect("eight bytes"));
         let mut text = vec![0; u32::from_le_bytes(head[9..].try_into().expect("four bytes")) as usize];
         input.read_exact(&mut text).map_err(|e| e.to_string())?;
@@ -263,7 +276,7 @@ pub fn run() -> Result<(), String> {
                 said = clock() < by && output.write_all(&[GOING]).and_then(|_| output.flush()).is_ok();
                 said
             };
-            done = panel.as_mut().and_then(|p| p.give(&text, &mut sent, &mut going));
+            done = panel.as_mut().and_then(|p| p.give(&text, &mut sent, &mut going, confirm));
             // (Too late is not the panel's failing: it is kept for the next text.)
             if done.is_some() || sent == Sent::Late {
                 break;
@@ -385,7 +398,7 @@ impl Line {
 
     /// `text` given to the text field that has the focus: whether there is one; None if IBus did not
     /// pass it on as this one's.
-    fn give(&mut self, text: &str, sent: &mut Sent, going: &mut dyn FnMut() -> bool) -> Option<bool> {
+    fn give(&mut self, text: &str, sent: &mut Sent, going: &mut dyn FnMut() -> bool, confirm: Duration) -> Option<bool> {
         let field: OwnedVariant = self.call(BUS, "/org/freedesktop/IBus", "org.freedesktop.DBus.Properties", "Get", &(BUS, "CurrentInputContext"))?;
         // It answers: from here it has the time any does.
         self.2 = WITHIN;
@@ -401,7 +414,10 @@ impl Line {
         self.send(&Message::signal(path, "org.freedesktop.IBus.Panel", "CommitText").build(&(text,)).ok()?)?;
         *sent = Sent::Unanswered;
         // Answered after IBus has passed the text on, and still this one's.
-        let owner: String = self.name("GetNameOwner", &(EMOJI,))?;
+        self.2 = confirm;
+        let owner: Option<String> = self.name("GetNameOwner", &(EMOJI,));
+        self.2 = WITHIN;
+        let owner = owner?;
         *sent = Sent::Answered;
         (owner == self.1).then_some(true)
     }

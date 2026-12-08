@@ -1360,6 +1360,10 @@ fn load_from(path: &std::path::Path) -> Vec<Line> {
 /// Adds a message to `path`; past `limit` bytes the file is written again with the last ones that
 /// fill half of it, so it is not rewritten for every message after.
 fn append_to(path: &std::path::Path, theirs: bool, text: &str, at: u64, limit: u64) {
+    // Never through a link put in its place.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1374,9 +1378,10 @@ fn append_to(path: &std::path::Path, theirs: bool, text: &str, at: u64, limit: u
             size += lines[from].len() as u64;
         }
         // A crash midway leaves the old file whole.
-        let _ = crate::sys::write_whole(path, lines[from..].concat().as_bytes(), false, false);
-    } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = crate::sys::write_whole(path, lines[from..].concat().as_bytes(), true, false);
+    } else if let Ok(mut f) = crate::sys::open_own(path, true) {
         use std::io::Write;
+        crate::sys::private(&f);
         let _ = f.write_all((serde_json::to_string(&(theirs, text, at)).expect("json") + "\n").as_bytes());
     }
 }

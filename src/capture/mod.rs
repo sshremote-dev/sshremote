@@ -294,6 +294,9 @@ pub fn ensure_session_env() {
     session_env::ensure_env();
 }
 
+/// Whether the viewer holds a key down at the host now (the agent says so).
+pub static KEYS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// No screen: what a session has when this computer's screen cannot be shared (a desktop with
 /// no way in yet, nobody signed in): its terminals, files, clipboard and chat still work.
 pub struct NoScreen(pub String);
