@@ -80,6 +80,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         if c.record {
             println!("record:   sessions by ID are recorded in {}", recordings_dir().map(|d| d.display().to_string()).unwrap_or_default());
+            if let Some(d) = login_recordings_dir() {
+                println!("          and those at the login screen in {}", d.display());
+            }
         }
         let way = |w: u8| ["both ways", "from this computer only", "to this computer only"][w.min(2) as usize];
         if c.plain_wallpaper {
@@ -206,8 +209,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("one-time") => {
+            // (Root on a person's settings makes none: theirs to make.)
+            if crate::hosts::serving_person() {
+                return Err("as root on another person's settings, a new one-time password is theirs to make".into());
+            }
             c.one_time = crate::net::new_one_time();
-            c.one_time_spent = false;
+            (c.one_time_spent, c.one_time_ended) = (false, 0);
             save(&c)?;
             println!("one-time: {}", c.one_time);
             Ok(())

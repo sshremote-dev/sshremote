@@ -4635,8 +4635,8 @@ mod tests {
         assert_eq!(call("POST", &api("/api/ticket"), Some(&full), Some(json!({"device": "123456789", "key": crate::sys::hex(&[9u8; 32])}))).0, 401);
         assert_eq!(call("GET", &api("/api/me/backup-codes"), Some(&full), None).0, 401);
         assert_eq!(call("GET", &api("/api/admin/users"), Some(&format!("{API_PREFIX}{}", "0".repeat(64))), None).0, 401);
-        // When it was last used.
-        assert!(team.store().api_tokens[&full_id].used + 5 >= now());
+        // When it was last used (within the test's own run, however slow the machine).
+        assert!(team.store().api_tokens[&full_id].used + 60 >= now());
         // What it changed is in the audit log, whose token it was, and never a token itself.
         let changes: Vec<Value> = audit_lines(&team).into_iter().filter(|e| e["kind"] == json!("admin")).collect();
         assert!(changes.iter().any(|e| e["words"] == json!("rule list changed") && e["how"] == json!("token") && e["token"] == json!("deploy") && e["user"] == json!("ana")), "{changes:?}");

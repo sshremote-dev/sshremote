@@ -329,7 +329,10 @@ fn settings_are_kept() {
     c.enabled = true;
     (c.ask, c.allow) = (true, crate::grant::CONTROL | crate::grant::FILES);
     save(&c).unwrap();
-    assert_eq!(load(), c);
+    let kept = load();
+    assert_eq!(kept.saved, c.saved + 1, "each saving counted");
+    c.saved = kept.saved;
+    assert_eq!(kept, c);
     assert_eq!(c.grant(), crate::grant::ASK | crate::grant::CONTROL | crate::grant::FILES);
     c.password = "abc".into();
     assert!(save(&c).is_err(), "too short");
@@ -346,11 +349,39 @@ fn a_used_one_time_password_is_replaced_after_a_restart_too() {
     save(&c).unwrap();
     one_time_spent(&c.one_time);
     assert!(load().one_time_spent, "noted as one comes in with it");
-    ONE_TIME_IN.fetch_add(1, Ordering::AcqRel);
+    one_time_count(&c.one_time, 1);
+    // A session in by this password keeps no other used one open.
+    let mut other = load();
+    (other.one_time, other.one_time_ended) = ("zzzz-zzzz".into(), 1);
+    assert!(one_time_open(&load()) && !one_time_open(&other));
     one_time_used(&c.one_time);
     let kept = load();
     assert!(kept.one_time == c.one_time && kept.one_time_spent, "for a minute it still lets the viewer back in");
-    // What a restart does once the minute is over.
+    assert!(one_time_open(&kept) && !one_time_due(&kept), "its viewer comes back within the minute, here or at the other copy");
+    // Kept closed here even where the settings did not take it (root's notes not written).
+    let mut unkept = kept.clone();
+    (unkept.one_time_spent, unkept.one_time_ended) = (false, 0);
+    SPENT_HERE.lock().unwrap().iter_mut().for_each(|(_, at)| *at -= 61);
+    assert!(!one_time_open(&unkept), "used here, its minute over");
+    // From here on as another process sees it: by the settings alone.
+    SPENT_HERE.lock().unwrap().clear();
+    // Its minute over (when it ended is kept with it): closed, and due to be replaced.
+    let mut later = kept.clone();
+    later.one_time_ended -= 61;
+    assert!(!one_time_open(&later) && one_time_due(&later));
+    let mut ended_elsewhere = kept.clone();
+    ended_elsewhere.one_time_ended = 0;
+    assert!(!one_time_open(&ended_elsewhere), "used at the other copy, which is in no more: closed at once");
+    // A clock set back a little: still in use; far: closed and replaced (not left closed for days).
+    let mut ahead = kept.clone();
+    ahead.one_time_ended += 30;
+    assert!(one_time_open(&ahead) && !one_time_due(&ahead));
+    ahead.one_time_ended += 3600;
+    assert!(!one_time_open(&ahead) && one_time_due(&ahead));
+    // Not replaced while due as kept now only (its viewer came back meanwhile); then, its minute over, it is.
+    one_time_over(&kept.one_time);
+    assert_eq!(load().one_time, c.one_time);
+    update(|k| k.one_time_ended -= 61).unwrap();
     one_time_over(&kept.one_time);
     let new = load();
     assert!(new.one_time != c.one_time && crate::net::looks_one_time(&new.one_time));
@@ -564,4 +595,56 @@ fn a_windows_changes_go_onto_the_settings_as_kept_now() {
     }
     TEST_DIR.with(|t| *t.borrow_mut() = None);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What root changes on a person's settings at the login screen is noted apart and read with theirs
+/// until the person saves theirs; root makes no one-time password, and the team's key is not noted.
+#[test]
+fn root_notes_its_changes_apart_and_the_persons_own_win() {
+    let mut person = fresh();
+    person.team = serde_json::json!({"url": "https://team.example", "id": "1", "key": "aa".repeat(32), "policy": {}, "policy_at": 1});
+    let mut root = person.clone();
+    root.one_time_spent = true;
+    root.trusted = vec![Trusted { hash: "t1".into(), at: 5, used: 0, from: String::new(), key: String::new() }];
+    root.id = "999999999".into();
+    root.team["policy_at"] = serde_json::json!(9);
+    // (Root's own new one-time password is not kept: the one it replaced counts as used.)
+    let mut rotated = person.clone();
+    rotated.one_time = crate::net::new_one_time();
+    assert!(with_login_changes(&person, "v1", &login_changes(&person, "v1", &rotated)).one_time_spent);
+    let noted = login_changes(&person, "v1", &root);
+    assert!(!noted.to_string().contains(&"aa".repeat(32)), "{noted}");
+    let seen = with_login_changes(&person, "v1", &noted);
+    assert!(seen.one_time_spent && seen.trusted.len() == 1 && seen.id == root.id, "a new ID for a taken one too: {seen:?}");
+    assert_eq!((seen.team["policy_at"].as_u64(), seen.team["key"].as_str()), (Some(9), Some("aa".repeat(32).as_str())));
+    // The person forgets the device root trusted, which leaves theirs as it was but for one more
+    // saving: it stays gone.
+    let mut saved = person.clone();
+    saved.saved += 1;
+    assert!(with_login_changes(&saved, "v2", &noted).trusted.is_empty());
+    // The person forgot every device, and made a new one-time password: root's notes stand no more.
+    let mut later = person.clone();
+    later.trusted.clear();
+    later.trusted.push(Trusted { hash: "t2".into(), at: 6, used: 0, from: String::new(), key: String::new() });
+    later.one_time = crate::net::new_one_time();
+    let seen = with_login_changes(&later, "v3", &noted);
+    assert!(!seen.one_time_spent && seen.trusted.iter().all(|t| t.hash == "t2"), "{seen:?}");
+}
+
+/// Root's changes put again on settings the person saved meanwhile: theirs stay, its own are added,
+/// and its one-time notes go with the password they were about.
+#[test]
+fn roots_changes_go_onto_what_the_person_saved_meanwhile() {
+    let device = |h: &str| Trusted { hash: h.into(), at: 5, used: 0, from: String::new(), key: String::new() };
+    let person = fresh();
+    let mut root = person.clone();
+    root.trusted = vec![device("t1")];
+    root.one_time_spent = true;
+    let mut theirs = person.clone();
+    theirs.trusted = vec![device("t2")];
+    let redone = rebased(&theirs, &person.to_json(), &root.to_json()).unwrap();
+    let hashes: Vec<&str> = redone.trusted.iter().map(|t| t.hash.as_str()).collect();
+    assert_eq!((hashes, redone.one_time_spent), (vec!["t2", "t1"], true));
+    theirs.one_time = crate::net::new_one_time();
+    assert!(!rebased(&theirs, &person.to_json(), &root.to_json()).unwrap().one_time_spent, "a new password of theirs is not the used one");
 }

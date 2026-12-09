@@ -203,12 +203,6 @@ pub fn with_policy(mut c: Config) -> Config {
 pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     #[cfg(target_os = "linux")]
     crate::print::renew();
-    // A one-time password used before a restart (an update between sessions) goes all the same.
-    if let Ok(Some(c)) = stored()
-        && c.one_time_spent
-    {
-        replace_one_time(c.one_time, ONE_TIME_GRACE);
-    }
     // In a team, its policy over the settings; looked up each minute, with the record sent.
     let keep = move || keep().map(with_policy);
     // While this run lasts (the threads that follow the settings end with it).
@@ -260,9 +254,27 @@ pub fn run(keep: impl Fn() -> Option<Config> + Send + Sync + Copy + 'static) {
     {
         let watching = watching.clone();
         thread::spawn(move || {
+            // (When a note of the one-time password's use last failed to land: tried again later.)
+            let mut tried: Option<std::time::Instant> = None;
             while watching.load(Ordering::Relaxed) {
                 if let Some(k) = keep() {
                     end_sessions_but(Some(&k));
+                    let retry = tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+                    // (Used by an older copy, which keeps no time: its minute from now, as kept, before any replacing.)
+                    if k.one_time_spent && k.one_time_ended == 0 {
+                        if retry {
+                            tried = Some(std::time::Instant::now());
+                            one_time_kept_in_use(&k.one_time);
+                        }
+                    } else if one_time_due(&k) {
+                        one_time_over(&k.one_time);
+                    }
+                    // (Noted while in use, so a copy that ends without a word leaves its viewer the minute.)
+                    let now = crate::sys::now_secs();
+                    if one_time_in(&k.one_time) && (now < k.one_time_ended || now - k.one_time_ended >= 30) && retry {
+                        tried = Some(std::time::Instant::now());
+                        one_time_in_use(&k.one_time);
+                    }
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -719,7 +731,7 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     let policy = crate::team::client::policy();
     let passwords = policy.as_ref().is_none_or(|p| p.password);
     let lasting = cfg.passwords.lasting().then_some(cfg.password.as_str()).filter(|_| passwords);
-    let one_time = cfg.passwords.one_time().then_some(cfg.one_time.as_str()).filter(|p| !p.is_empty() && passwords);
+    let one_time = cfg.passwords.one_time().then_some(cfg.one_time.as_str()).filter(|p| !p.is_empty() && passwords && one_time_open(cfg));
     // A request without a password: one at a time, and a breath after the last, so nobody can
     // fill the screen with them.
     let took = std::cell::Cell::new(None);
@@ -773,12 +785,20 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
         guard.passed(&at);
     }
     let once = came == crate::net::Came::OneTime;
-    if once && ONE_TIME_IN.fetch_add(1, Ordering::AcqRel) == 0 {
-        one_time_mark(true);
+    // (Counted out however the session ends, a panic too: else the password would stay open.)
+    struct OneTime(Option<String>);
+    impl Drop for OneTime {
+        fn drop(&mut self) {
+            if let Some(used) = self.0.take() {
+                one_time_used(&used);
+            }
+        }
     }
-    if once {
+    let _one_time = OneTime(once.then(|| {
+        one_time_count(&cfg.one_time, 1);
         one_time_spent(&cfg.one_time);
-    }
+        cfg.one_time.clone()
+    }));
     // Someone who asked is always let in by a click, which the code backs.
     let code = if let crate::net::Came::Request(c) = &came { Some(c.replace(' ', "")) } else { None };
     struct Request(Option<std::time::Instant>);
@@ -849,9 +869,6 @@ fn serve_call(mut s: TcpStream, cfg: &Config, guard: &Guard, relayed: bool, from
     };
     note_visit(serde_json::json!({ "out": n, "at": at, "secs": crate::sys::now_secs().saturating_sub(at), "path": path }));
     crate::team::client::report(serde_json::json!({ "time": crate::sys::now_secs(), "kind": "out", "session": n, "how": team_how, "user": team_user, "from": from.map(|a| a.to_string()), "secs": crate::sys::now_secs().saturating_sub(at) }));
-    if once {
-        one_time_used(&cfg.one_time);
-    }
     SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _, _)| *k != n);
     SINCE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != n);
 }
@@ -904,88 +921,175 @@ fn request_done(taken: Option<std::time::Instant>) {
     }
 }
 
-/// Sessions in now with the one-time password.
-static ONE_TIME_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Sessions in now by one-time password, each password with how many.
+static ONE_TIME_IN: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// One more session in (`by`), or one fewer, by the one-time password `p`.
+fn one_time_count(p: &str, by: isize) {
+    let mut v = ONE_TIME_IN.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|(q, _)| q == p) {
+        Some((_, n)) => *n = n.saturating_add_signed(by),
+        None if by > 0 => v.push((p.to_string(), by as usize)),
+        None => {}
+    }
+    v.retain(|(_, n)| *n > 0);
+    // (As older copies look for it: "one-time-in-PID" in the person's folder, by their own copy only.)
+    if !crate::hosts::serving_person()
+        && let Some(f) = crate::hosts::person_dir().map(|d| d.join(format!("one-time-in-{}", std::process::id())))
+    {
+        if v.is_empty() {
+            let _ = std::fs::remove_file(&f);
+        } else if !f.exists() {
+            let _ = crate::sys::write_whole(&f, b"", false, false);
+        }
+    }
+}
+
+/// Whether a session is in here by the one-time password `p`.
+fn one_time_in(p: &str) -> bool {
+    ONE_TIME_IN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(q, _)| q == p)
+}
 /// How long a one-time password still works after the connection with it ended: a viewer whose
 /// network dropped comes back in with it.
 const ONE_TIME_GRACE: Duration = Duration::from_secs(60);
 
-/// A session with the one-time password `used` ended: a minute later, with nobody in with it
-/// again, it is replaced.
+/// One-time passwords used here, and when last in: what is kept stays closed should the
+/// settings not take it (root's notes not written).
+static SPENT_HERE: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+fn spent_here(used: &str) {
+    let now = crate::sys::now_secs();
+    let mut s = SPENT_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    s.retain(|(p, _)| p != used);
+    s.push((used.to_string(), now));
+    let n = s.len();
+    s.drain(..n.saturating_sub(16));
+    // Root at the login screen also tells the person's copy, apart from its notes on their settings
+    // (which a saving of theirs can outrun): the used password's checksum and when.
+    #[cfg(all(unix, not(test)))]
+    if crate::hosts::serving_person()
+        && let Some(f) = crate::hosts::config_dir().map(|d| d.join(USED_FILE))
+    {
+        let _ = write_for_person(&f, format!("{} {now}\n", used_mark(used)).as_bytes());
+    }
+}
+
+/// Where root says which one-time password was used at the login screen, and when.
+const USED_FILE: &str = "one-time-used";
+
+/// A checksum standing for one-time password `p`.
+fn used_mark(p: &str) -> String {
+    use sha2::Digest;
+    crate::sys::hex(&sha2::Sha256::digest(format!("sshremote one-time {p}"))[..12])
+}
+
+/// When root last had a session in by the one-time password `p` at the login screen, if it did.
+fn used_at_login_screen(p: &str) -> Option<u64> {
+    let dir = if crate::hosts::serving_person() { crate::hosts::config_dir() } else { crate::hosts::login_dir() }?;
+    use std::io::Read;
+    let mut text = String::new();
+    crate::sys::open_own(&dir.join(USED_FILE), false).ok()?.take(256).read_to_string(&mut text).ok()?;
+    let (mark, at) = text.trim().split_once(' ')?;
+    (mark == used_mark(p)).then(|| at.parse().ok()).flatten()
+}
+
+/// Whether the one-time password was used, and when its session was last in: as kept, or as known here.
+fn one_time_state(c: &Config) -> (bool, u64) {
+    let here = SPENT_HERE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| *p == c.one_time).map(|(_, at)| *at);
+    let here = match (here, used_at_login_screen(&c.one_time)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    match here {
+        Some(at) => (true, if c.one_time_spent { c.one_time_ended.max(at) } else { at }),
+        None => (c.one_time_spent, c.one_time_ended),
+    }
+}
+
+/// Whether the one-time password still lets one in: unused, in use, or a minute after its session was last in at either copy.
+fn one_time_open(c: &Config) -> bool {
+    // (A clock set back a little: still in use; set back far: closed.)
+    let ((spent, ended), now, grace) = (one_time_state(c), crate::sys::now_secs(), ONE_TIME_GRACE.as_secs());
+    !spent || one_time_in(&c.one_time) || now.abs_diff(ended) < grace
+}
+
+/// A session with the one-time password `used` ended: noted, with when (`one_time_ended`).
 fn one_time_used(used: &str) {
-    if ONE_TIME_IN.fetch_sub(1, Ordering::AcqRel) == 1 {
-        one_time_mark(false);
-    }
-    one_time_spent(used);
-    ONE_TIME_ENDS.fetch_add(1, Ordering::AcqRel);
-    replace_one_time(used.to_string(), ONE_TIME_GRACE);
-}
-
-/// Sessions with the one-time password ended: a replacement waits a minute after the last.
-static ONE_TIME_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Notes in the settings that the one-time password `used` was used.
-fn one_time_spent(used: &str) {
-    edit(|c| {
-        let new = c.one_time == used && !c.one_time_spent;
-        c.one_time_spent |= new;
-        new
-    });
-}
-
-/// After `wait`, a new one-time password in place of `used`, unless it was used again meanwhile.
-fn replace_one_time(used: String, wait: Duration) {
-    let ends = ONE_TIME_ENDS.load(Ordering::Acquire);
-    thread::spawn(move || {
-        thread::sleep(wait);
-        if ONE_TIME_ENDS.load(Ordering::Acquire) == ends {
-            one_time_over(&used);
-        }
-    });
-}
-
-/// A new one-time password in place of `used`, unless someone is in with it here or at the other copy.
-fn one_time_over(used: &str) {
-    if ONE_TIME_IN.load(Ordering::Acquire) > 0 || one_time_elsewhere() {
-        return;
-    }
+    one_time_count(used, -1);
+    spent_here(used);
     edit(|c| {
         let new = c.one_time == used;
         if new {
-            c.one_time = crate::net::new_one_time();
-            c.one_time_spent = false;
+            (c.one_time_spent, c.one_time_ended) = (true, crate::sys::now_secs());
         }
         new
     });
 }
 
-/// Beside the settings, a file for each process with a session in by the one-time password
-/// ("one-time-in-PID"), while it has one.
-fn one_time_mark(on: bool) {
-    let Some(f) = crate::hosts::config_dir().map(|d| d.join(format!("one-time-in-{}", std::process::id()))) else { return };
-    if on {
-        let _ = crate::sys::write_whole(&f, b"", false, false);
-        hand_back(&f);
-    } else {
-        let _ = std::fs::remove_file(&f);
-    }
+/// Notes in the settings that the one-time password `used` was used, and is in use now (also
+/// when it was used before: a viewer back within its minute).
+fn one_time_spent(used: &str) {
+    spent_here(used);
+    edit(|c| {
+        let same = c.one_time == used;
+        if same {
+            (c.one_time_spent, c.one_time_ended) = (true, crate::sys::now_secs());
+        }
+        same
+    });
 }
 
-/// Whether another process that runs on these settings has a session in by the one-time password.
-fn one_time_elsewhere() -> bool {
-    let Some(dir) = crate::hosts::config_dir() else { return false };
-    std::fs::read_dir(&dir).into_iter().flatten().flatten().any(|e| {
-        let pid = e.file_name().to_str().and_then(|n| n.strip_prefix("one-time-in-")).and_then(|p| p.parse::<u32>().ok());
-        match pid {
-            Some(p) if p != std::process::id() && crate::sys::alive(p) => true,
-            // One that ended without a word.
-            Some(p) if p != std::process::id() => {
-                let _ = std::fs::remove_file(e.path());
-                false
-            }
-            _ => false,
+/// Notes that the one-time password `used` is still in use here (`one_time_ended`).
+fn one_time_in_use(used: &str) {
+    spent_here(used);
+    one_time_kept_in_use(used);
+}
+
+/// The same, in the settings only.
+fn one_time_kept_in_use(used: &str) {
+    edit(|c| {
+        let same = c.one_time == used;
+        if same {
+            c.one_time_ended = crate::sys::now_secs();
         }
+        same
+    });
+}
+
+/// Whether a used one-time password is due to be replaced here (never by root: the person's copy makes it).
+fn one_time_due(c: &Config) -> bool {
+    let (spent, ended) = one_time_state(c);
+    // (No time kept yet, by an older copy: given its minute first.)
+    spent && ended != 0 && !one_time_open(c) && !crate::hosts::serving_person() && !older_copy_in()
+}
+
+/// Whether an older copy (which marks its one-time sessions "one-time-in-PID" in the person's
+/// folder) has one in now.
+fn older_copy_in() -> bool {
+    let Some(dir) = crate::hosts::person_dir() else { return false };
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        let pid = e.file_name().to_str().and_then(|n| n.strip_prefix("one-time-in-")).and_then(|p| p.parse::<u32>().ok());
+        // (From before the computer started: left by one that ended without a word, its number another's since.)
+        let fresh = e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| crate::sys::booted().is_none_or(|b| t >= b));
+        let alive = fresh && pid.is_some_and(|p| p != std::process::id() && crate::sys::alive(p));
+        // (One whose process is gone is taken away, by the person's own copy only, never its own.)
+        if pid.is_some_and(|p| p != std::process::id()) && !alive && !crate::hosts::serving_person() {
+            let _ = std::fs::remove_file(e.path());
+        }
+        alive
     })
+}
+
+
+/// A new one-time password in place of `used`, if still due as kept now.
+fn one_time_over(used: &str) {
+    edit(|c| {
+        let new = c.one_time == used && one_time_due(c);
+        if new {
+            (c.one_time, c.one_time_spent, c.one_time_ended) = (crate::net::new_one_time(), false, 0);
+        }
+        new
+    });
 }
 
 /// The agent as a process of its own, its input and output the sealed stream.

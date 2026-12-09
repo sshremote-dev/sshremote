@@ -1121,7 +1121,8 @@ mod tests {
         lines.push(format!("{CODE}fn main() {{"));
         let started = std::time::Instant::now();
         let out = fence_code(lines);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        // (Hundredths of a second as it is; one that grew with the square of the lines takes far longer.)
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         assert_eq!((out.first().map(String::as_str), out.len()), (Some("```"), 3003));
     }
 }

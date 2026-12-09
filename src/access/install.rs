@@ -163,7 +163,8 @@ pub fn login_window(on: bool) -> Result<(), String> {
         let owner = if ours { std::env::var_os(OWNER_EXE_VAR).map(PathBuf::from).ok_or("whose program to follow was not said")? } else { exe.clone() };
         let app = owner.parent().and_then(|m| m.parent()).and_then(|c| c.parent()).filter(|a| a.extension().is_some_and(|e| e == "app") && owner.parent().is_some_and(|m| m.ends_with("Contents/MacOS")));
         let root_exe = login_window_exe(app.is_some());
-        let base = crate::hosts::config_dir().and_then(|d| d.parent().map(PathBuf::from)).ok_or("no settings folder")?;
+        // (The person's, also when root's copy puts its newer self in place.)
+        let base = crate::hosts::person_dir().and_then(|d| d.parent().map(PathBuf::from)).ok_or("no settings folder")?;
         let xml = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.sshremote.loginwindow</string>\n<key>ProgramArguments</key><array><string>{}</string><string>remote-access</string><string>run</string><string>--service</string></array>\n<key>EnvironmentVariables</key><dict><key>XDG_CONFIG_HOME</key><string>{}</string><key>{OWNER_EXE_VAR}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>LimitLoadToSessionType</key><string>LoginWindow</string>\n<key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n",

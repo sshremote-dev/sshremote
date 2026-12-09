@@ -192,6 +192,8 @@ fn visit_files() -> Vec<PathBuf> {
     #[cfg(windows)]
     out.extend(state_file().map(|f| f.with_file_name("visits.txt")));
     out.extend(crate::hosts::config_dir().map(|d| d.join("visits.txt")));
+    // (Those at the login screen, which root keeps in its own folder for this person.)
+    out.extend(crate::hosts::login_dir().map(|d| d.join("visits.txt")));
     out
 }
 
@@ -209,6 +211,8 @@ pub(super) fn note_visit(v: serde_json::Value) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(f) = visits_written() else { return };
+    #[cfg(unix)]
+    let shared = crate::hosts::serving_person();
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -216,13 +220,19 @@ pub(super) fn note_visit(v: serde_json::Value) {
     if let Ok(mut t) = crate::sys::open_own(&f, false)
         && t.metadata().is_ok_and(|m| m.len() > VISITS_MOST)
     {
+        // (No more than a record that size holds: root's at the login screen is the person's file.)
         let mut text = String::new();
-        if t.read_to_string(&mut text).is_ok() {
+        if (&mut t).take(VISITS_MOST * 4).read_to_string(&mut text).is_ok() {
             let _ = crate::sys::write_whole(&f, newer_half(&text).as_bytes(), true, false);
         }
     }
     if let Ok(mut out) = crate::sys::open_own(&f, true) {
         let _ = writeln!(out, "{v}");
+        // (Root's at the login screen, in its own folder: the person's to read, nobody else's.)
+        #[cfg(unix)]
+        if let Some(uid) = crate::hosts::person_uid().filter(|_| shared) {
+            let _ = std::os::unix::fs::fchown(&out, Some(uid), None);
+        }
         hand_back(&f);
     }
 }

@@ -244,7 +244,7 @@ impl App {
                             if small_icon(ui, ic::ARROWS_CLOCKWISE, fresh).clicked() {
                                 if once {
                                     cfg.one_time = crate::net::new_one_time();
-                                    cfg.one_time_spent = false;
+                                    (cfg.one_time_spent, cfg.one_time_ended) = (false, 0);
                                 } else {
                                     cfg.password = access::new_password();
                                 }
@@ -570,7 +570,8 @@ impl App {
                             egui::Label::new(RichText::new(t!("They are listed after the monitors; the person at the computer is told each time one is looked at.")).weak().size(12.0)).wrap(),
                         );
                         ui.add_space(4.0);
-                        let folder = crate::access::recordings_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                        // (With those of the login screen, which root keeps for this person.)
+                        let folder = [crate::access::recordings_dir(), crate::access::login_recordings_dir()].into_iter().flatten().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
                         if locked_checkbox(ui, &mut cfg.record, fixed_by(policy.as_ref().and_then(|p| p.record)), t!("Record each session by ID")) {
                             changed = true;
                         }

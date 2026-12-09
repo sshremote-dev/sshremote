@@ -128,8 +128,19 @@ fn parse_ssh_hosts(text: &str) -> Vec<String> {
     out
 }
 
+/// Where this program keeps what it writes: the person's settings folder, or root's own for them
+/// (`login_dir`) when root runs on their settings (the login screen's copy).
 pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     // Found once: it does not move while the program runs (tests that change HOME run alone).
+    #[cfg(not(test))]
+    if serving_person() {
+        return own_login_dir();
+    }
+    person_dir()
+}
+
+/// The person's settings folder, which root, running on their settings, only reads.
+pub(crate) fn person_dir() -> Option<std::path::PathBuf> {
     #[cfg(not(test))]
     {
         static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -137,6 +148,140 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     }
     #[cfg(test)]
     find_config_dir()
+}
+
+/// Whether this is root running on a person's settings (their folder is theirs, not root's).
+pub(crate) fn serving_person() -> bool {
+    // (Once so, so for good; not so yet is looked at again: a home mounted at sign-in.)
+    #[cfg(not(test))]
+    {
+        static FOUND: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+        let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((yes, at)) = *found
+            && (yes || at.elapsed() < std::time::Duration::from_secs(5))
+        {
+            return yes;
+        }
+        let yes = find_serving_person();
+        *found = Some((yes, std::time::Instant::now()));
+        yes
+    }
+    #[cfg(test)]
+    find_serving_person()
+}
+
+fn find_serving_person() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        // (Only the copy the login screen's service or window starts says so; root run by hand, with
+        // sudo say, keeps to the folder it is given as before.)
+        let started_so = std::env::var_os("SSHREMOTE_OWNER_EXE").is_some();
+        // (Whose it is: the folder's owner, or, not made yet, the owner of the folder it goes in.)
+        let owner = person_dir().and_then(|d| d.ancestors().take(3).find_map(|a| std::fs::symlink_metadata(a).ok())).map(|m| m.uid());
+        root && started_so && owner.is_some_and(|u| u != 0)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Where root keeps, for each person whose settings it runs on, what it writes.
+#[cfg(unix)]
+pub(crate) const ROOT_BASE: &str = if cfg!(target_os = "macos") { "/Library/Application Support/SSH Remote" } else { "/var/lib/sshremote" };
+
+/// Root's folder for the person of `uid`: named after their settings' secret, so only they and root find it.
+#[cfg(unix)]
+fn login_dir_of(uid: u32, token: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    let tag = crate::sys::hex(&sha2::Sha256::digest(format!("sshremote login folder {token}"))[..8]);
+    std::path::Path::new(ROOT_BASE).join(uid.to_string()).join(tag)
+}
+
+/// The settings' own secret (`token`), as kept in the person's folder: read again every few
+/// seconds (settings made anew, or put back from a backup, bring another).
+#[cfg(unix)]
+fn person_token() -> Option<String> {
+    static READ: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, t)) = read.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return t.clone();
+    }
+    let t = (|| {
+        use std::io::Read;
+        let f = person_dir()?.join("remote-access.json");
+        let mut text = String::new();
+        // (Root: the person's file as itself only, no link or pipe they put there.)
+        if serving_person() {
+            crate::sys::open_own(&f, false).ok()?.take(1 << 20).read_to_string(&mut text).ok()?;
+        } else {
+            text = std::fs::read_to_string(&f).ok()?;
+        }
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        v["token"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
+    })();
+    *read = Some((std::time::Instant::now(), t.clone()));
+    t
+}
+
+/// The uid that owns the person's folder.
+#[cfg(unix)]
+pub(crate) fn person_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(person_dir()?).ok().map(|m| m.uid())
+}
+
+/// Root's folder for this person, made (root's alone, but for what they may read in it); made
+/// again for the settings' secret as it is now.
+#[cfg(not(test))]
+fn own_login_dir() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        static MADE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+        let dir = login_dir_of(person_uid()?, &person_token()?);
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if made.as_ref() != Some(&dir) {
+            *made = make_login_dir(&dir).then(|| dir.clone());
+        }
+        made.clone()
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Makes root's folder `dir` and the two above it, each root's own with its mode.
+#[cfg(all(unix, not(test)))]
+fn make_login_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    (|| {
+        let person = dir.parent()?;
+        for (d, mode) in [(std::path::Path::new(ROOT_BASE), 0o755), (person, 0o711), (dir, 0o755)] {
+            let _ = std::fs::DirBuilder::new().mode(mode).create(d);
+            // Root's own folder, as made: not a link, not someone else's.
+            let m = std::fs::symlink_metadata(d).ok()?;
+            if !m.is_dir() || m.uid() != 0 {
+                return None;
+            }
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).ok()?;
+        }
+        Some(())
+    })()
+    .is_some()
+}
+
+/// Root's folder for this person, where it notes what it did on their settings: read here.
+pub(crate) fn login_dir() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid cannot fail.
+        let dir = login_dir_of(unsafe { libc::getuid() }, &person_token()?);
+        dir.is_dir().then_some(dir)
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 fn find_config_dir() -> Option<std::path::PathBuf> {
@@ -163,9 +308,26 @@ fn find_config_dir() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
+fn lines_in(dir: Option<std::path::PathBuf>, name: &str) -> Vec<String> {
+    dir.map(|d| std::fs::read_to_string(d.join(name)).unwrap_or_default().lines().map(str::to_string).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
+/// What this program reads: root at the login screen reads the person's choices after its own
+/// (their language), but for those it took away (its lines "!PREFIX").
 fn read_lines(name: &str) -> Vec<String> {
-    let Some(p) = config_dir().map(|d| d.join(name)) else { return Vec::new() };
-    std::fs::read_to_string(p).unwrap_or_default().lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
+    let (masks, mut lines): (Vec<String>, Vec<String>) = lines_in(config_dir(), name).into_iter().partition(|l| l.starts_with('!'));
+    if serving_person() {
+        // (The person's file as itself, no link or pipe they put there, and not much of it.)
+        let theirs = (|| {
+            use std::io::Read;
+            let mut text = String::new();
+            crate::sys::open_own(&person_dir()?.join(name), false).ok()?.take(1 << 20).read_to_string(&mut text).ok()?;
+            Some(text)
+        })()
+        .unwrap_or_default();
+        lines.extend(theirs.lines().filter(|l| !l.is_empty() && !masks.iter().any(|m| l.starts_with(&m[1..]))).map(str::to_string));
+    }
+    lines
 }
 
 fn write_lines(name: &str, lines: &[String]) {
@@ -216,22 +378,36 @@ pub fn setting_now(key: &str) -> Option<String> {
 pub fn set_setting(key: &str, value: &str) {
     let prefix = format!("{key}=");
     with_settings(|lines| {
+        // (Its own lines only: root keeps no copy of the person's.)
+        let mut own = lines_in(config_dir(), "settings.txt");
+        own.retain(|l| !l.starts_with(&prefix));
+        let line = format!("{prefix}{value}");
+        own.push(line.clone());
+        write_lines("settings.txt", &own);
         *lines = read_lines("settings.txt");
-        lines.retain(|l| !l.starts_with(&prefix));
-        lines.push(format!("{prefix}{value}"));
-        write_lines("settings.txt", lines);
+        // (Kept for this run even should it not be written.)
+        if !lines.contains(&line) {
+            lines.retain(|l| !l.starts_with(&prefix));
+            lines.insert(0, line);
+        }
     });
 }
 
 /// Forgets the preferences whose line starts with `prefix` ("key=" for one key).
 pub fn remove_settings(prefix: &str) {
     with_settings(|lines| {
-        *lines = read_lines("settings.txt");
-        let before = lines.len();
-        lines.retain(|l| !l.starts_with(prefix));
-        if lines.len() != before {
-            write_lines("settings.txt", lines);
+        let mut own = lines_in(config_dir(), "settings.txt");
+        let before = own.clone();
+        own.retain(|l| !l.starts_with(prefix));
+        // (Root: the person's too, taken away for itself.)
+        let mask = format!("!{prefix}");
+        if serving_person() && !own.contains(&mask) {
+            own.push(mask);
         }
+        if own != before {
+            write_lines("settings.txt", &own);
+        }
+        *lines = read_lines("settings.txt");
     });
 }
 

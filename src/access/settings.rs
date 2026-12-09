@@ -40,6 +40,10 @@ pub struct Config {
     pub one_time: String,
     /// Whether the one-time password was used (a restart replaces it a minute after, too).
     pub one_time_spent: bool,
+    /// When a session with it was last in (seconds since 1970): its viewer may come back for a minute.
+    pub one_time_ended: u64,
+    /// One more each time they are saved (root's notes are taken against one saving: `login_changes`).
+    pub saved: u64,
     /// Whether someone without a password may ask to come in: the person at the screen then
     /// decides, comparing the code both screens show.
     pub requests: bool,
@@ -96,9 +100,18 @@ pub fn recordings_dir() -> Option<PathBuf> {
     if crate::console_user::running_as_system() || service_installed() {
         return state_file().and_then(|f| f.parent().map(|d| d.join("Session recordings")));
     }
+    // (Root's, at the login screen: in its own folder, as Windows' service keeps them.)
+    if crate::hosts::serving_person() {
+        return crate::hosts::config_dir().map(|d| d.join("Session recordings"));
+    }
     let downloads = crate::files::downloads();
     let base = downloads.parent().map(|h| h.join("Videos")).filter(|p| p.is_dir()).unwrap_or(downloads);
     Some(base.join("SSH Remote sessions"))
+}
+
+/// Where root keeps the sessions it recorded at the login screen for this person, if any.
+pub fn login_recordings_dir() -> Option<PathBuf> {
+    crate::hosts::login_dir().map(|d| d.join("Session recordings")).filter(|d| d.is_dir())
 }
 
 /// The same, made if need be, for none but its owner (Windows' service: SYSTEM and the
@@ -123,6 +136,10 @@ pub fn recordings_made() -> Result<PathBuf, String> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // (Root's at the login screen: the person's to open; each recording is made anew in it.)
+        if let Some(uid) = crate::hosts::person_uid().filter(|_| crate::hosts::serving_person()) {
+            std::os::unix::fs::chown(&dir, Some(uid), None).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
     }
     Ok(dir)
 }
@@ -252,54 +269,85 @@ pub(super) struct Writing {
     // (Let go of in this order: the other processes' lock before this process's.)
     #[cfg(unix)]
     _folder: Option<std::fs::File>,
+    #[cfg(unix)]
+    _person: Option<std::fs::File>,
     #[cfg(windows)]
     _machine: machine_lock::Held,
     _one: std::sync::MutexGuard<'static, ()>,
 }
 
-pub(super) fn writing() -> Writing {
-    let one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(unix)]
-    let folder = file().and_then(|f| f.parent().map(PathBuf::from)).and_then(|d| {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: geteuid cannot fail.
-        let root = unsafe { libc::geteuid() } == 0;
-        // (Made first, so two first settings are not made at once; never by root, in a person's home.)
-        if !root {
-            let _ = d.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
+/// The lock beside the settings in `d`, held: made there if `mine` (this process's own folder),
+/// else only someone else's plain file of their own, opened to read and waited for half a second.
+#[cfg(unix)]
+fn held_lock(d: &std::path::Path, mine: bool) -> Option<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: geteuid cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    // (Made first, so two first settings are not made at once; never by root, in a person's home.)
+    if mine && !root {
+        let _ = d.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
+    }
+    // (The folder itself, not a link put in its place; root makes nothing in a folder not its own.)
+    let owner = std::fs::symlink_metadata(d).ok()?.uid();
+    let mine = mine && (!root || owner == 0);
+    let f = std::fs::OpenOptions::new().read(true).write(mine).create(mine).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(d.join(LOCK)).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || (!mine && (m.uid() != owner || m.nlink() != 1)) {
+        return None;
+    }
+    for _ in 0..if mine { 200 } else { 50 } {
+        // SAFETY: a descriptor this owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(f);
         }
-        // (Root, in a person's folder: their own plain file only, read, and waited for briefly.)
-        use std::os::unix::fs::MetadataExt;
-        // (The folder itself: a link put in its place does not make it root's.)
-        let owner = std::fs::symlink_metadata(&d).ok()?.uid();
-        let mine = !root || owner == 0;
-        let f = std::fs::OpenOptions::new().read(true).write(mine).create(mine).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(d.join(LOCK)).ok()?;
-        let m = f.metadata().ok()?;
-        if !m.is_file() || (!mine && (m.uid() != owner || m.nlink() != 1)) {
+        // (Held by another: waited for. A folder that cannot be locked (some network ones): not.)
+        if !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
             return None;
         }
-        for _ in 0..if mine { 200 } else { 20 } {
-            // SAFETY: a descriptor this owns.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Some(f);
-            }
-            // (Held by another: waited for. A folder that cannot be locked (some network ones): not.)
-            if !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
-    });
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+pub(super) fn writing() -> Writing {
+    let one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    // (Where this process writes them: root running on a person's, its own folder.)
+    #[cfg(unix)]
+    let folder = if crate::hosts::serving_person() { crate::hosts::config_dir() } else { file().and_then(|f| f.parent().map(PathBuf::from)) }.and_then(|d| held_lock(&d, true));
+    // Root on a person's settings holds their lock too, so no saving of theirs lands between its read and its notes.
+    #[cfg(all(unix, not(test)))]
+    let person = crate::hosts::serving_person().then(|| crate::hosts::person_dir().and_then(|d| held_lock(&d, false))).flatten();
+    #[cfg(all(unix, test))]
+    let person = None;
+    #[cfg(not(test))]
+    if crate::hosts::serving_person() {
+        HELD_PERSON.with(|h| *h.borrow_mut() = Some(stored_here_as_written()));
+    }
     Writing {
         _one: one,
         #[cfg(unix)]
         _folder: folder,
+        #[cfg(unix)]
+        _person: person,
         #[cfg(windows)]
         _machine: machine_lock::take(),
     }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        HELD_PERSON.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+// The person's settings as read when this thread, root on them, took `writing`.
+thread_local!(static HELD_PERSON: std::cell::RefCell<Option<Result<Option<(Config, String)>, String>>> = const { std::cell::RefCell::new(None) });
+
+/// The person's settings: as read when this change began, while one is under way here.
+fn person_settings() -> Result<Option<(Config, String)>, String> {
+    HELD_PERSON.with(|h| h.borrow().clone()).unwrap_or_else(stored_here_as_written)
 }
 
 /// Windows: the machine-wide mutex every process that changes the settings holds meanwhile.
@@ -384,7 +432,7 @@ mod machine_lock {
 }
 
 /// A field and those that come with it when it is changed (a new two-step secret: devices trusted under the old one go).
-const WITH: &[(&str, &[&str])] = &[("one_time", &["one_time_spent"]), ("id", &["own_id"]), ("totp", &["trusted"])];
+const WITH: &[(&str, &[&str])] = &[("one_time", &["one_time_spent", "one_time_ended"]), ("id", &["own_id"]), ("totp", &["trusted"])];
 
 /// Keeps only what a copy changed from `was` to `now`, on the settings as kept now (whole without `was`).
 pub fn save_changes(was: Option<&Config>, now: &Config) -> Result<(), String> {
@@ -539,7 +587,7 @@ impl Passwords {
 
 impl Config {
     pub(super) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "id": self.id, "token": self.token, "password": self.password, "relay": self.relay, "enabled": self.enabled, "ask": self.ask, "allow": self.allow, "lan": self.lan, "direct": self.direct, "punch": self.punch, "totp": self.totp, "passwords": self.passwords.word(), "one_time": self.one_time, "one_time_spent": self.one_time_spent, "requests": self.requests, "from": self.from, "relay_key": self.relay_key, "relays": self.relays, "relay_keys": self.relay_keys, "cameras": self.cameras, "idle": self.idle, "trusted": self.trusted.iter().map(Trusted::json).collect::<Vec<_>>(), "proxy": self.proxy, "record": self.record, "ids": self.ids, "id_keys": self.id_keys.iter().map(|(i, k, at)| serde_json::json!({ "id": i, "key": k, "at": at })).collect::<Vec<_>>(), "auto_update": self.auto_update, "clip_way": self.clip_way, "files_way": self.files_way, "plain_wallpaper": self.plain_wallpaper, "headless": self.headless, "own_id": self.own_id, "team": self.team })
+        serde_json::json!({ "id": self.id, "token": self.token, "password": self.password, "relay": self.relay, "enabled": self.enabled, "ask": self.ask, "allow": self.allow, "lan": self.lan, "direct": self.direct, "punch": self.punch, "totp": self.totp, "passwords": self.passwords.word(), "one_time": self.one_time, "one_time_spent": self.one_time_spent, "one_time_ended": self.one_time_ended, "saved": self.saved, "requests": self.requests, "from": self.from, "relay_key": self.relay_key, "relays": self.relays, "relay_keys": self.relay_keys, "cameras": self.cameras, "idle": self.idle, "trusted": self.trusted.iter().map(Trusted::json).collect::<Vec<_>>(), "proxy": self.proxy, "record": self.record, "ids": self.ids, "id_keys": self.id_keys.iter().map(|(i, k, at)| serde_json::json!({ "id": i, "key": k, "at": at })).collect::<Vec<_>>(), "auto_update": self.auto_update, "clip_way": self.clip_way, "files_way": self.files_way, "plain_wallpaper": self.plain_wallpaper, "headless": self.headless, "own_id": self.own_id, "team": self.team })
     }
 
     /// The rights and whether to ask, as the agent takes them (`--grant`).
@@ -568,6 +616,8 @@ impl Config {
             passwords: s("passwords").and_then(|w| Passwords::from_word(&w)).unwrap_or(Passwords::Lasting),
             // (One made anew here was used by nobody.)
             one_time_spent: one_time.is_some() && v.get("one_time_spent").and_then(|x| x.as_bool()).unwrap_or(false),
+            one_time_ended: if one_time.is_some() { v.get("one_time_ended").and_then(|x| x.as_u64()).unwrap_or(0) } else { 0 },
+            saved: v.get("saved").and_then(|x| x.as_u64()).unwrap_or(0),
             one_time: one_time.unwrap_or_else(crate::net::new_one_time),
             // Off unless chosen: anyone with the ID could ask.
             requests: v.get("requests").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -630,7 +680,8 @@ pub fn file() -> Option<PathBuf> {
     if let Some(d) = TEST_DIR.with(|d| d.borrow().clone()) {
         return Some(d.join("remote-access.json"));
     }
-    crate::hosts::config_dir().map(|d| d.join("remote-access.json"))
+    // (The person's, also for root running on them, which only reads it: `login_changes`.)
+    crate::hosts::person_dir().map(|d| d.join("remote-access.json"))
 }
 
 #[cfg(test)]
@@ -697,18 +748,238 @@ mod machine {
     }
 }
 
-/// The stored settings: `Ok(None)` when there are none yet, `Err` when they cannot be read.
+/// The stored settings, with what root changed in them at the login screen: `Ok(None)` when there
+/// are none yet, `Err` when they cannot be read.
 pub fn stored() -> Result<Option<Config>, String> {
+    #[cfg_attr(test, allow(unused_mut))]
+    #[cfg_attr(test, allow(unused_variables))]
+    let Some((mut c, written)) = person_settings()? else { return Ok(None) };
+    #[cfg(not(test))]
+    if let Some(changes) = read_notes() {
+        let with = with_login_changes(&c, &written, &changes);
+        // (Taken only as settings: an ID root noted that is none is not.)
+        if valid_id(&with.id) {
+            c = with;
+        }
+    }
+    Ok(Some(c))
+}
+
+/// What root may change in a person's settings it runs on (the login screen's copy), each with
+/// the fields whose value it was changed from, and those it changes: noted in its own folder.
+const LOGIN_FIELDS: &[(&[&str], &[&str])] = &[
+    // (A one-time password used: noted, never a new one, which only the person's copy makes.)
+    (&["one_time", "one_time_spent", "one_time_ended"], &["one_time_spent", "one_time_ended"]),
+    (&["trusted"], &["trusted"]),
+    (&["id_keys"], &["id_keys"]),
+    // (The team's move to another relay too.)
+    // (A new ID for one another computer has, as the relay says.)
+    (&["id", "own_id"], &["id", "own_id"]),
+    (&["relay"], &["relay"]),
+    (&["relays"], &["relays"]),
+    (&["relay_key"], &["relay_key"]),
+    (&["relay_keys"], &["relay_keys"]),
+    (&["team"], &["team"]),
+];
+
+/// Root's notes as they are now.
+#[cfg(not(test))]
+fn read_notes() -> Option<serde_json::Value> {
+    use std::io::Read;
+    let mut text = String::new();
+    crate::sys::open_own(&login_changes_file()?, false).ok()?.take(1 << 20).read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// `theirs` with root's own changes (from `p` to `n`) put on it: a list entry by entry, and the
+/// one-time notes only for the password they were about.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn rebased(theirs: &Config, p: &serde_json::Value, n: &serde_json::Value) -> Option<Config> {
+    let mut redone = theirs.to_json();
+    for (base, fields) in LOGIN_FIELDS {
+        if base[0] == "one_time" && redone["one_time"] != p["one_time"] {
+            continue;
+        }
+        for f in *fields {
+            if p[*f] == n[*f] {
+                continue;
+            }
+            // (A list: what root added or took away; a value they changed since: theirs stays.)
+            match LISTS.iter().find(|(l, ..)| l == f) {
+                Some((_, by, all)) => redone[*f] = merged_list(&p[*f], &n[*f], &redone[*f], by, *all).unwrap_or_else(|| redone[*f].clone()),
+                None if redone[*f] == p[*f] => redone[*f] = n[*f].clone(),
+                None => {}
+            }
+        }
+    }
+    Config::from_json(&redone)
+}
+
+/// Where root notes what it changed: in its own folder for the person (`hosts::login_dir`).
+#[cfg(not(test))]
+fn login_changes_file() -> Option<PathBuf> {
+    let dir = if crate::hosts::serving_person() { crate::hosts::config_dir() } else { crate::hosts::login_dir() };
+    dir.map(|d| d.join("login-changes.json"))
+}
+
+/// A checksum of the values of `fields` in `v`.
+fn base_of(v: &serde_json::Value, fields: &[&str]) -> String {
+    use sha2::Digest;
+    let values: Vec<&serde_json::Value> = fields.iter().map(|f| &v[*f]).collect();
+    crate::sys::hex(&sha2::Sha256::digest(serde_json::to_vec(&values).unwrap_or_default())[..12])
+}
+
+/// What `now` changed from the person's own settings `person`, in the fields root may change
+/// (the team without its key, which root has no need to note).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) fn login_changes(person: &Config, written: &str, now: &Config) -> serde_json::Value {
+    let mut out = login_changes_of(person, now);
+    // (Against their settings as written: once they save, root's notes (kept in that) stand no more.)
+    if let Some(o) = out.as_object_mut() {
+        o.insert("of".into(), serde_json::json!(written));
+    }
+    out
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn login_changes_of(person: &Config, now: &Config) -> serde_json::Value {
+    // (A new one-time password is the person's copy's to make: this one is noted as used.)
+    let mut now = now.clone();
+    if now.one_time != person.one_time {
+        (now.one_time, now.one_time_spent, now.one_time_ended) = (person.one_time.clone(), true, crate::sys::now_secs());
+    }
+    let (p, n) = (person.to_json(), now.to_json());
+    let mut out = serde_json::Map::new();
+    for (base, changed) in LOGIN_FIELDS {
+        if changed.iter().all(|f| p[*f] == n[*f]) {
+            continue;
+        }
+        let mut value: serde_json::Map<String, serde_json::Value> = changed.iter().map(|f| (f.to_string(), n[*f].clone())).collect();
+        if let Some(team) = value.get_mut("team").and_then(|t| t.as_object_mut()) {
+            team.remove("key");
+        }
+        out.insert(base[0].to_string(), serde_json::json!({ "base": base_of(&p, base), "value": value }));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// `person`'s settings with what root changed in them, where theirs is still what root changed.
+pub(super) fn with_login_changes(person: &Config, written: &str, changes: &serde_json::Value) -> Config {
+    let p = person.to_json();
+    if changes["of"].as_str() != Some(written) {
+        return person.clone();
+    }
+    let mut out = p.clone();
+    for (base, fields) in LOGIN_FIELDS {
+        let Some(change) = changes.get(base[0]).filter(|c| c["base"].as_str() == Some(base_of(&p, base).as_str())) else { continue };
+        for f in *fields {
+            if let Some(v) = change["value"].get(*f) {
+                out[*f] = v.clone();
+            }
+        }
+        // (The team's key stays the person's.)
+        if base[0] == "team" && out["team"].is_object() {
+            out["team"]["key"] = p["team"]["key"].clone();
+        }
+    }
+    Config::from_json(&out).unwrap_or_else(|| person.clone())
+}
+
+/// Root running on a person's settings: what it changed, noted in its own folder, theirs untouched.
+#[cfg(all(unix, not(test)))]
+fn note_login_changes(now: &Config) -> Result<(), String> {
+    // (Against theirs as root read it: a change of theirs since is not undone.)
+    let (person, written) = person_settings()?.ok_or(n!("remote access is not set up"))?;
+    // What root may not change on them is said, never left out unsaid.
+    let (p, n) = (person.to_json(), now.to_json());
+    let noted: Vec<&str> = LOGIN_FIELDS.iter().flat_map(|(_, f)| f.iter().copied()).chain(["one_time"]).collect();
+    let other: Vec<&String> = n.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !noted.contains(&k.as_str()) && p.get(k.as_str()) != n.get(k.as_str())).collect();
+    if !other.is_empty() {
+        return Err(format!("as root on another person's settings, these stay theirs to change: {}", other.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    // A saving of theirs that came meanwhile (their lock was not to be had): root's own changes
+    // are noted again on what they saved, a few times at most.
+    let mut against = written;
+    let mut notes = login_changes(&person, &against, now);
+    for round in 0..4 {
+        write_notes(&notes)?;
+        if round == 3 {
+            break;
+        }
+        let Some((theirs, now_written)) = stored_here_as_written()? else { break };
+        if now_written == against {
+            break;
+        }
+        let Some(redone) = rebased(&theirs, &p, &n) else { break };
+        notes = login_changes(&theirs, &now_written, &redone);
+        against = now_written;
+    }
+    Ok(())
+}
+
+/// Root's notes put in place whole: the person's to read and nobody else's, already so before.
+#[cfg(all(unix, not(test)))]
+fn write_notes(notes: &serde_json::Value) -> Result<(), String> {
+    write_for_person(&login_changes_file().ok_or(n!("no settings folder"))?, notes.to_string().as_bytes())
+}
+
+/// A file of root's own folder put in place whole, the person's to read and nobody else's.
+#[cfg(all(unix, not(test)))]
+pub(super) fn write_for_person(f: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    let tmp = f.with_extension(format!("{}.new", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut h = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        h.write_all(data)?;
+        if let Some(uid) = crate::hosts::person_uid() {
+            std::os::unix::fs::fchown(&h, Some(uid), None)?;
+        }
+        h.sync_all()?;
+        std::fs::rename(&tmp, f)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(|e| format!("{}: {e}", f.display()))
+}
+
+/// The settings as kept in the person's own folder (or the machine's, on Windows).
+fn stored_here() -> Result<Option<Config>, String> {
+    Ok(stored_here_as_written()?.map(|(c, _)| c))
+}
+
+/// `stored_here`, with a checksum of the text as written (what root's notes are taken against:
+/// a parse makes some values anew, such as a one-time password older settings lack).
+fn stored_here_as_written() -> Result<Option<(Config, String)>, String> {
     #[cfg(all(windows, not(test)))]
     let text = machine::read()?;
     #[cfg(any(not(windows), test))]
     let text = match file() {
-        Some(f) if f.exists() => Some(std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?),
+        // (Root reads the person's as itself only, no link or pipe they put there; they read theirs as they keep it.)
+        Some(f) if f.exists() => Some(if crate::hosts::serving_person() { read_own(&f) } else { std::fs::read_to_string(&f) }.map_err(|e| format!("{}: {e}", f.display()))?),
         _ => None,
     };
     let Some(text) = text else { return Ok(None) };
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| crate::lang::fill(n!("the remote access settings are damaged: {}"), &[&e]))?;
-    Config::from_json(&v).filter(|c| valid_id(&c.id)).map(Some).ok_or_else(|| n!("the remote access settings are damaged").into())
+    let c = Config::from_json(&v).filter(|c| valid_id(&c.id)).ok_or_else(|| String::from(n!("the remote access settings are damaged")))?;
+    Ok(Some((c, written_as(&text))))
+}
+
+/// The settings file as itself (no link, no pipe), and no more of it than settings take.
+#[cfg(any(not(windows), test))]
+fn read_own(f: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    crate::sys::open_own(f, false)?.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// A checksum of settings as written.
+fn written_as(text: &str) -> String {
+    use sha2::Digest;
+    crate::sys::hex(&sha2::Sha256::digest(text.as_bytes())[..12])
 }
 
 /// When [`recent`] last read the settings, from where, and what it found.
@@ -758,6 +1029,8 @@ pub fn fresh() -> Config {
         passwords: Passwords::Both,
         one_time: crate::net::new_one_time(),
         one_time_spent: false,
+        one_time_ended: 0,
+        saved: 0,
         requests: false,
         from: String::new(),
         relay_key: String::new(),
@@ -840,6 +1113,14 @@ fn write_config(c: &Config) -> Result<(), String> {
     if c.password.trim().chars().count() < 8 {
         return Err(n!("The password needs at least 8 characters").into());
     }
+    #[cfg(all(unix, not(test)))]
+    if crate::hosts::serving_person() {
+        let done = note_login_changes(c);
+        *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return done;
+    }
+    let mut c = c.clone();
+    c.saved = stored_here().ok().flatten().map_or(0, |k| k.saved).max(c.saved) + 1;
     let text = serde_json::to_string_pretty(&c.to_json()).map_err(|e| e.to_string())?;
     let done = write_settings(&text);
     // The loops that wait on the settings see these at once.
