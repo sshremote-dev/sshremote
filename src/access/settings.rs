@@ -231,10 +231,9 @@ fn unmask(secret: &str, kept: &str) -> Option<[u8; 32]> {
     (!secret.is_empty()).then(|| std::array::from_fn(|i| k[i] ^ m[i]))
 }
 
-/// Changes the stored settings as they are now, one change at a time in this process (the
-/// sessions' threads each write some), keeping them when `change` says so.
+/// Changes the settings as kept now, keeping them when `change` says so.
 pub(super) fn edit(change: impl FnOnce(&mut Config) -> bool) {
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = writing();
     // Settings that cannot be read now are never written over with new ones.
     let Ok(Some(mut c)) = stored() else { return };
     if change(&mut c) {
@@ -244,6 +243,223 @@ pub(super) fn edit(change: impl FnOnce(&mut Config) -> bool) {
 
 /// Held while this process reads the settings to change them and writes them back.
 static WRITING: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+pub(super) const LOCK: &str = ".remote-access.lock";
+
+/// The settings held for one change, from this process's threads and other processes (two seconds at most).
+pub(super) struct Writing {
+    // (Let go of in this order: the other processes' lock before this process's.)
+    #[cfg(unix)]
+    _folder: Option<std::fs::File>,
+    #[cfg(windows)]
+    _machine: machine_lock::Held,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(super) fn writing() -> Writing {
+    let one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    let folder = file().and_then(|f| f.parent().map(PathBuf::from)).and_then(|d| {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: geteuid cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        // (Made first, so two first settings are not made at once; never by root, in a person's home.)
+        if !root {
+            let _ = d.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
+        }
+        // (Root, in a person's folder: their own plain file only, read, and waited for briefly.)
+        use std::os::unix::fs::MetadataExt;
+        // (The folder itself: a link put in its place does not make it root's.)
+        let owner = std::fs::symlink_metadata(&d).ok()?.uid();
+        let mine = !root || owner == 0;
+        let f = std::fs::OpenOptions::new().read(true).write(mine).create(mine).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(d.join(LOCK)).ok()?;
+        let m = f.metadata().ok()?;
+        if !m.is_file() || (!mine && (m.uid() != owner || m.nlink() != 1)) {
+            return None;
+        }
+        for _ in 0..if mine { 200 } else { 20 } {
+            // SAFETY: a descriptor this owns.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(f);
+            }
+            // (Held by another: waited for. A folder that cannot be locked (some network ones): not.)
+            if !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    });
+    Writing {
+        _one: one,
+        #[cfg(unix)]
+        _folder: folder,
+        #[cfg(windows)]
+        _machine: machine_lock::take(),
+    }
+}
+
+/// Windows: the machine-wide mutex every process that changes the settings holds meanwhile.
+#[cfg(windows)]
+mod machine_lock {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+    /// Whether the mutex's owner is SYSTEM or the administrators.
+    fn made_by_admins(h: HANDLE) -> bool {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: a handle this owns; the descriptor is freed below.
+        let r = unsafe { GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd) };
+        if r != 0 {
+            return false;
+        }
+        // SAFETY: `owner` points into `sd`, alive until freed.
+        let ok = unsafe { IsWellKnownSid(owner, WinLocalSystemSid) != 0 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 };
+        unsafe { LocalFree(sd as _) };
+        ok
+    }
+
+    /// The mutexes held, let go of last first.
+    pub struct Held(Vec<HANDLE>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            for h in self.0.drain(..).rev() {
+                // SAFETY: a mutex this thread holds, and its handle.
+                unsafe {
+                    ReleaseMutex(h);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    /// Held by the plain name (unless a squatter made it) and by one from a secret only administrators read.
+    pub fn take() -> Held {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut held = Vec::new();
+        held.extend(one(r"Global\SSHRemote-settings", until));
+        let secret = super::stored().ok().flatten().map(|c| {
+            use sha2::Digest;
+            crate::sys::hex(&sha2::Sha256::digest(format!("sshremote settings lock {}", c.token))[..8])
+        });
+        if let Some(s) = secret {
+            held.extend(one(&format!(r"Global\SSHRemote-settings-{s}"), until));
+        }
+        Held(held)
+    }
+
+    fn one(name: &str, until: std::time::Instant) -> Option<HANDLE> {
+        // Only those who may change the settings may hold it.
+        let sd = crate::sys::Descriptor::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)").ok()?;
+        let sa = sd.attributes();
+        let name = crate::sys::wide(name);
+        // SAFETY: valid attributes and name; the handle is closed by `Held` or here.
+        let h = unsafe { CreateMutexW(&sa, 0, name.as_ptr()) };
+        let there = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        drop(sd);
+        if h.is_null() {
+            return None;
+        }
+        // (One someone else made first, to hold for ever, is not waited for.)
+        if there && !made_by_admins(h) {
+            unsafe { CloseHandle(h) };
+            return None;
+        }
+        let wait = until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+        match unsafe { WaitForSingleObject(h, wait) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(h),
+            _ => {
+                unsafe { CloseHandle(h) };
+                None
+            }
+        }
+    }
+}
+
+/// A field and those that come with it when it is changed (a new two-step secret: devices trusted under the old one go).
+const WITH: &[(&str, &[&str])] = &[("one_time", &["one_time_spent"]), ("id", &["own_id"]), ("totp", &["trusted"])];
+
+/// Keeps only what a copy changed from `was` to `now`, on the settings as kept now (whole without `was`).
+pub fn save_changes(was: Option<&Config>, now: &Config) -> Result<(), String> {
+    let _one = writing();
+    let whole = || {
+        let mut c = now.clone();
+        tidy(&mut c);
+        keep(&c)
+    };
+    let Some(was) = was else { return whole() };
+    let Some(kept) = stored()? else { return whole() };
+    let (was, now) = (was.to_json(), now.to_json());
+    let changed = |k: &str| was.get(k) != now.get(k);
+    let kept_json = kept.to_json();
+    let mut out = kept_json.clone();
+    if let (Some(out), Some(fields)) = (out.as_object_mut(), now.as_object()) {
+        for (k, v) in fields {
+            let led = WITH.iter().any(|(lead, with)| with.contains(&k.as_str()) && changed(lead));
+            if led {
+                out.insert(k.clone(), v.clone());
+            } else if changed(k) {
+                // (A list of devices: what this one took off or added, not its whole old list.)
+                let merged = LISTS.iter().find(|(f, ..)| f == k).and_then(|(_, by, all)| merged_list(&was[k.as_str()], v, &kept_json[k.as_str()], by, *all));
+                out.insert(k.clone(), merged.unwrap_or_else(|| v.clone()));
+            }
+        }
+    }
+    let mut c = Config::from_json(&out).ok_or(n!("the remote access settings are damaged"))?;
+    tidy(&mut c);
+    keep(&c)
+}
+
+/// No devices of IDs not on the list, and the main relay not also one of the others.
+fn tidy(c: &mut Config) {
+    keep_listed_devices(c);
+    let relay = crate::computers::relay_name(&c.relay);
+    c.relays.retain(|r| crate::computers::relay_name(r) != relay);
+}
+
+/// Lists of devices: each entry known by these fields, and whether emptied means all forgotten.
+const LISTS: &[(&str, &[&str], bool)] = &[("trusted", &["hash"], true), ("id_keys", &["id", "key"], false)];
+
+/// `kept`, less what `was` had and `now` has not, plus what `now` has and `was` had not (each known by `by`).
+fn merged_list(was: &serde_json::Value, now: &serde_json::Value, kept: &serde_json::Value, by: &[&str], all: bool) -> Option<serde_json::Value> {
+    let key = |e: &serde_json::Value| by.iter().map(|f| e.get(f).cloned()).collect::<Vec<_>>();
+    let (was, now, kept) = (was.as_array()?, now.as_array()?, kept.as_array()?);
+    // ("Forget them": all of them, those trusted meanwhile too.)
+    if all && now.is_empty() && !was.is_empty() {
+        return Some(serde_json::Value::Array(Vec::new()));
+    }
+    let has = |l: &[serde_json::Value], e: &serde_json::Value| l.iter().any(|x| key(x) == key(e));
+    let mut out: Vec<serde_json::Value> = kept.iter().filter(|e| !has(was, e) || has(now, e)).cloned().collect();
+    let added: Vec<serde_json::Value> = now.iter().filter(|e| !has(was, e) && !has(&out, e)).cloned().collect();
+    out.extend(added);
+    Some(serde_json::Value::Array(out))
+}
+
+/// Changes the kept settings by `change`, on what is kept now.
+pub fn update(change: impl FnOnce(&mut Config)) -> Result<(), String> {
+    let _one = writing();
+    let mut c = stored()?.ok_or(n!("remote access is not set up"))?;
+    change(&mut c);
+    tidy(&mut c);
+    keep(&c)
+}
+
+/// Keeps `c` as the settings when there are none yet; the settings kept, either way.
+pub fn create(c: &Config) -> Result<Config, String> {
+    let _one = writing();
+    if let Some(kept) = stored()? {
+        return Ok(kept);
+    }
+    keep(c)?;
+    Ok(c.clone())
+}
 
 /// Whether `t` is the device.
 fn is_device(t: &Trusted, d: &Device, secret: &str) -> bool {
@@ -596,8 +812,10 @@ pub(crate) fn hand_back(p: &std::path::Path) {
     let _ = p;
 }
 
+/// Keeps `c` as the settings, whole (tests).
+#[cfg(test)]
 pub fn save(c: &Config) -> Result<(), String> {
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = writing();
     keep(c)
 }
 
@@ -612,7 +830,7 @@ fn keep(c: &Config) -> Result<(), String> {
 
 /// Joins this computer's settings to a team (`team::client`), or out of one with null.
 pub fn set_team(team: serde_json::Value) -> Result<(), String> {
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = writing();
     let mut c = stored()?.unwrap_or_else(fresh);
     c.team = team;
     write_config(&c)

@@ -4,15 +4,23 @@ use super::*;
 
 /// `sshremote remote-access [status | on | off | run | id [NUMBER] | also RELAY...|none | clipboard|files both|out|in | wallpaper on|off | auto-update on|off | headless on|off (Linux) | password [NEW] | relay HOST | install | uninstall]`
 pub fn cli(args: &[String]) -> Result<(), String> {
-    let mut c = load();
     // Settings that cannot be read are never written over with new ones (a new ID and password,
     // out of the team, its trusted devices gone): what cannot be read is said instead.
-    let damaged = stored().err();
+    let (was, damaged) = match stored() {
+        Ok(c) => (c, None),
+        Err(e) => (None, Some(e)),
+    };
+    // (Each command's change goes onto the settings as kept then, even ones made meanwhile.)
+    let base = was.unwrap_or_else(fresh);
+    let mut c = base.clone();
     let save = |c: &Config| match &damaged {
         Some(e) => Err(e.clone()),
-        None => save(c),
+        None => save_changes(Some(&base), c),
     };
     let show = |c: &Config| {
+        // As kept: what others wrote meanwhile (a new one-time password) is said as it is now.
+        let kept = stored().ok().flatten().filter(|_| damaged.is_none());
+        let c = kept.as_ref().unwrap_or(c);
         println!("ID:       {}", crate::computers::spaced(&c.id));
         if c.passwords.lasting() {
             println!("password: {}", c.password);
@@ -94,7 +102,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         None | Some("status") => {
             if stored()?.is_none() {
-                save(&c)?;
+                c = create(&c)?;
             }
             show(&c);
             Ok(())
@@ -166,8 +174,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // Devices let in without the two-step code, and forgetting them.
         Some("trusted") => {
             if args.get(1).map(String::as_str) == Some("forget") {
-                c.trusted.clear();
-                save(&c)?;
+                // (All of them as kept now, those trusted since this read them too.)
+                if let Some(e) = &damaged {
+                    return Err(e.clone());
+                }
+                if stored()?.is_some() {
+                    update(|c| c.trusted.clear())?;
+                }
                 println!("no device is trusted now: each gives the code again");
                 return Ok(());
             }
@@ -265,7 +278,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if !bad.is_empty() {
                 return Err(format!("not an ID: {} (6 to 12 digits, a star standing for any)", bad.join(", ")));
             }
-            keep_listed_devices(&mut c);
+            // (Devices of IDs taken off it go as it is kept.)
             save(&c)?;
             println!("{}", if c.ids.is_empty() { "viewers may come from any ID".to_string() } else { format!("viewers come in only as {}, each from the device it first came from", c.ids) });
             Ok(())
@@ -323,9 +336,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         Some("relay") => {
             c.relay = args.get(1).map(|r| crate::computers::relay_name(r)).unwrap_or_else(default_relay);
-            c.relays.retain(|r| *r != c.relay);
             save(&c)?;
-            println!("relay: {}", c.relay);
+            println!("relay: {}", stored()?.map_or(c.relay, |k| k.relay));
             Ok(())
         }
         // Other relays it is reachable at too, each a line of its own under the same ID.
@@ -337,7 +349,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             c.relays = if given == ["none"] { Vec::new() } else { given.iter().map(|r| crate::computers::relay_name(r)).filter(|r| *r != c.relay).take(8).collect() };
             c.relays.dedup();
             save(&c)?;
-            println!("also at: {}", if c.relays.is_empty() { "no other relay".into() } else { c.relays.join(", ") });
+            let relays = stored()?.map_or(c.relays, |k| k.relays);
+            println!("also at: {}", if relays.is_empty() { "no other relay".into() } else { relays.join(", ") });
             Ok(())
         }
         Some("install") => {
@@ -369,7 +382,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // service that runs it. `--parent PID`: ends with that process (a window that started it).
         Some("run") => {
             if stored()?.is_none() {
-                save(&c)?;
+                c = create(&c)?;
             }
             // Older units lack `--service`: systemd names the process it started itself (248+).
             let unit_started = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|p| p == std::process::id().to_string());

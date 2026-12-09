@@ -730,8 +730,8 @@ impl App {
                             let w = (ui.available_width() - 70.0).max(120.0);
                             ui.add(egui::TextEdit::singleline(&mut self.access.ids).hint_text(t!("Any")).desired_width(w).margin(egui::Margin::symmetric(8, 6)));
                             if ui.add_enabled(bad.is_empty() && typed != cfg.ids, kit::secondary(t!("Use"))).clicked() {
+                                // (Devices of IDs taken off it go as it is kept: `access::save_changes`.)
                                 cfg.ids = typed.clone();
-                                access::keep_listed_devices(&mut cfg);
                                 self.access.ids = typed;
                                 changed = true;
                             }

@@ -396,9 +396,8 @@ impl App {
                     // Remote access by ID here too, which a service reads from its own settings.
                     #[cfg(feature = "remote")]
                     match crate::access::stored() {
-                        Ok(Some(mut c)) if c.proxy != url => {
-                            c.proxy = url.clone();
-                            if let Err(e) = crate::access::save(&c) {
+                        Ok(Some(c)) if c.proxy != url => {
+                            if let Err(e) = crate::access::update(|c| c.proxy.clone_from(&url)) {
                                 said = Err(t!("In use for this person; remote access by ID keeps its own until saved as administrator ({})", crate::lang::tr_msg(&e)));
                             }
                         }

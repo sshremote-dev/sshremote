@@ -318,11 +318,10 @@ fn device_call(j: &Joined, method: &str, path: &str, body: Option<&Value>) -> Re
 #[cfg(feature = "remote")]
 pub fn join(url: &str, token: &str) -> Result<Value, String> {
     let url = tidy_url(url);
-    let mut cfg = crate::access::load();
-    if crate::access::stored()?.is_none() {
-        crate::access::save(&cfg)?;
-    }
-    cfg = crate::access::load();
+    let cfg = match crate::access::stored()? {
+        Some(c) => c,
+        None => crate::access::create(&crate::access::fresh())?,
+    };
     let name = crate::here::look().name;
     let body = json!({"token": token.trim(), "id": cfg.id, "name": name, "os": std::env::consts::OS, "version": env!("CARGO_PKG_VERSION")}).to_string();
     // In this team already: signed with the key it has, which only this computer holds.
@@ -340,8 +339,7 @@ pub fn join(url: &str, token: &str) -> Result<Value, String> {
     if let Some(relay) = team["relay"].as_str().filter(|r| !r.trim().is_empty())
         && relay != cfg.relay
     {
-        cfg.relay = relay.to_string();
-        crate::access::save(&cfg)?;
+        crate::access::update(|c| c.relay = relay.to_string())?;
     }
     change(|s| s.joined = Some(Joined { url: url.clone(), id: cfg.id.clone(), key, team: team.clone(), policy: Policy::default(), policy_at: 0 }))?;
     let _ = refresh();
@@ -377,11 +375,10 @@ pub fn refresh() -> Result<bool, String> {
     // look for it there.
     let relay = |t: &Value| t["relay"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
     if let Some(r) = relay(&team).filter(|r| relay(&j.team).as_ref() != Some(r))
-        && let Some(mut cfg) = crate::access::stored()?
+        && let Some(cfg) = crate::access::stored()?
         && cfg.relay != r
     {
-        cfg.relay = r;
-        crate::access::save(&cfg)?;
+        crate::access::update(|c| c.relay = r)?;
     }
     // Written when something changed, else every few minutes (when it was read, for the window).
     if policy != j.policy || team != j.team || super::now().saturating_sub(j.policy_at) >= 300 {

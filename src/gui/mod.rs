@@ -1281,6 +1281,8 @@ impl App {
             #[cfg(feature = "remote")]
             {
                 self.access.cfg = None;
+                // (A read begun before the tray changed them is old.)
+                self.access.saves = self.access.saves.wrapping_add(1);
                 self.access.looked = None;
             }
         }

@@ -37,9 +37,12 @@ pub(super) struct AccessUi {
     pub(super) looked: Option<std::time::Instant>,
     /// The service: installed, running, and running this program file; looked up in the background.
     pub(super) service: Shared<Option<Service>>,
-    /// The settings read again in the background (remote access writes some of them itself).
+    /// The settings read again in the background, and `saves` when that read began.
     #[cfg(feature = "remote")]
-    pub(super) fresh: Shared<Option<Option<crate::access::Config>>>,
+    pub(super) fresh: Shared<Option<(u32, Option<crate::access::Config>)>>,
+    /// How many times this window saved them: a read begun before the last save is old.
+    #[cfg(feature = "remote")]
+    pub(super) saves: u32,
     pub(super) service_looked: Option<std::time::Instant>,
     /// What the service tells anyone here, for a window without the rights to read the settings,
     /// and until when it stands.
@@ -111,9 +114,8 @@ impl App {
             match access::stored() {
                 Ok(Some(c)) => a.cfg = Some(c),
                 Ok(None) => {
-                    let c = access::fresh();
-                    match access::save(&c) {
-                        Ok(()) => a.cfg = Some(c),
+                    match access::create(&access::fresh()) {
+                        Ok(c) => a.cfg = Some(c),
                         Err(e) => a.problem = Some(e),
                     }
                 }
@@ -124,12 +126,14 @@ impl App {
             a.service_looked = Some(std::time::Instant::now());
             // Read again now and then: remote access writes some of them itself.
             if a.cfg.is_some() {
-                in_background(&a.fresh, &FRESH_BUSY, ctx, || access::stored().ok().flatten());
+                let saves = a.saves;
+                in_background(&a.fresh, &FRESH_BUSY, ctx, move || (saves, access::stored().ok().flatten()));
             }
             in_background(&a.service, &SERVICE_BUSY, ctx, || Service { known: true, installed: access::service_installed(), runs: access::service_runs(), this: access::service_is_this() });
         }
-        if let Some(Some(c)) = a.fresh.lock().unwrap_or_else(|e| e.into_inner()).take()
+        if let Some((saves, Some(c))) = a.fresh.lock().unwrap_or_else(|e| e.into_inner()).take()
             && a.cfg.is_some()
+            && saves == a.saves
         {
             a.cfg = Some(c);
         }
@@ -206,34 +210,19 @@ impl App {
 
     /// Keeps changed remote access settings; the relay is asked again about the new ones.
     #[cfg(feature = "remote")]
-    pub(super) fn save_access(&mut self, mut cfg: crate::access::Config) {
+    pub(super) fn save_access(&mut self, cfg: crate::access::Config) {
         // What remote access itself wrote since this window read them (devices trusted, a new
         // one-time password, a new ID for a taken one, devices and relay keys pinned) stays,
         // unless changed here.
-        if let (Some(was), Ok(Some(now))) = (self.access.cfg.as_ref(), crate::access::stored()) {
-            if cfg.trusted == was.trusted {
-                cfg.trusted = now.trusted;
-            }
-            if cfg.one_time == was.one_time {
-                cfg.one_time = now.one_time;
-                cfg.one_time_spent = now.one_time_spent;
-            }
-            if cfg.id == was.id {
-                cfg.id = now.id;
-            }
-            if cfg.id_keys == was.id_keys {
-                cfg.id_keys = now.id_keys;
-            }
-            if cfg.relay_key == was.relay_key {
-                cfg.relay_key = now.relay_key;
-            }
-            if cfg.relay_keys == was.relay_keys {
-                cfg.relay_keys = now.relay_keys;
-            }
-        }
-        match crate::access::save(&cfg) {
+        self.access.saves = self.access.saves.wrapping_add(1);
+        let relays_changed = self.access.cfg.as_ref().is_some_and(|was| was.relay != cfg.relay || was.relays != cfg.relays);
+        match crate::access::save_changes(self.access.cfg.as_ref(), &cfg) {
             Ok(()) => {
-                self.access.cfg = Some(cfg);
+                self.access.cfg = crate::access::stored().ok().flatten().or(Some(cfg));
+                // (The other relays as kept, when changed here: the main one is never also one of them.)
+                if let Some(c) = self.access.cfg.as_ref().filter(|_| relays_changed) {
+                    self.access.also = c.relays.join(", ");
+                }
                 self.access.looked = None;
                 *self.access.online.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }

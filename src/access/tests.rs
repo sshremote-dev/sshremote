@@ -441,3 +441,127 @@ fn trusted_devices_come_in_until_their_time_or_a_new_secret() {
     let _ = std::fs::remove_dir_all(&d);
     TEST_DIR.with(|t| *t.borrow_mut() = None);
 }
+
+/// A window keeps only what it changed: what others wrote since it read the settings stays.
+#[test]
+fn a_windows_changes_go_onto_the_settings_as_kept_now() {
+    let d = std::env::temp_dir().join(format!("sshremote-changes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    TEST_DIR.with(|t| *t.borrow_mut() = Some(d.clone()));
+    let was = create(&fresh()).unwrap();
+    // Meanwhile remote access itself: the one-time password used, a relay key pinned.
+    update(|c| {
+        c.one_time_spent = true;
+        c.relay_keys = "relay.example 00ff".into();
+    })
+    .unwrap();
+    let mut now = was.clone();
+    now.ask = true;
+    now.ids = "123456789".into();
+    save_changes(Some(&was), &now).unwrap();
+    let kept = load();
+    assert!(kept.ask, "the window's change is kept");
+    assert!(kept.one_time_spent && kept.relay_keys == "relay.example 00ff", "and so is what was written meanwhile");
+    // A device pinned meanwhile for a listed ID stays; one of an ID taken off the list goes.
+    update(|c| {
+        c.ids = "123456789, 987654321".into();
+        c.id_keys = vec![("123456789".into(), "aa".into(), 1), ("987654321".into(), "bb".into(), 1)];
+    })
+    .unwrap();
+    let was = load();
+    let mut now = was.clone();
+    now.ids = "123456789, 555555555".into();
+    update(|c| {
+        c.ids = "123456789, 555555555".into();
+        c.id_keys.push(("555555555".into(), "cc".into(), 2));
+    })
+    .unwrap();
+    save_changes(Some(&was), &now).unwrap();
+    let ids: Vec<String> = load().id_keys.into_iter().map(|k| k.0).collect();
+    assert_eq!(ids, ["123456789", "555555555"]);
+    // Devices all forgotten in the window are all gone, those trusted meanwhile too.
+    update(|c| c.trusted = vec![Trusted { hash: "01".into(), at: crate::sys::now_secs(), used: 0, from: String::new(), key: String::new() }]).unwrap();
+    let was = load();
+    update(|c| c.trusted.push(Trusted { hash: "02".into(), at: crate::sys::now_secs(), used: 0, from: String::new(), key: String::new() })).unwrap();
+    let mut now = was.clone();
+    now.trusted.clear();
+    save_changes(Some(&was), &now).unwrap();
+    assert!(load().trusted.is_empty());
+    // A device forgotten in the window goes, not another its ID came from meanwhile.
+    update(|c| {
+        c.ids = "111111111".into();
+        c.id_keys = vec![("111111111".into(), "k1".into(), 1)];
+    })
+    .unwrap();
+    let was = load();
+    update(|c| c.id_keys = vec![("111111111".into(), "k2".into(), 2)]).unwrap();
+    let mut now = was.clone();
+    now.id_keys.clear();
+    save_changes(Some(&was), &now).unwrap();
+    assert_eq!(load().id_keys, [("111111111".to_string(), "k2".to_string(), 2)], "and emptied, the others stay");
+    update(|c| {
+        c.ids = "123456789, 555555555".into();
+        c.id_keys = vec![("123456789".into(), "aa".into(), 1), ("555555555".into(), "cc".into(), 2)];
+    })
+    .unwrap();
+    // A device forgotten in the window goes; one pinned meanwhile stays.
+    let was = load();
+    update(|c| {
+        c.ids = "123456789, 555555555, 123456780".into();
+        c.id_keys.push(("123456780".into(), "dd".into(), 3));
+    })
+    .unwrap();
+    let mut now = was.clone();
+    now.ids = load().ids;
+    now.id_keys.retain(|k| k.0 != "123456789");
+    save_changes(Some(&was), &now).unwrap();
+    let ids: Vec<String> = load().id_keys.into_iter().map(|k| k.0).collect();
+    assert_eq!(ids, ["555555555", "123456780"]);
+    // The relay made the main one is not also one of the others, which another process added meanwhile.
+    let was = load();
+    update(|c| c.relays = vec!["relay2.example".into()]).unwrap();
+    let mut now = was.clone();
+    now.relay = "relay2.example".into();
+    save_changes(Some(&was), &now).unwrap();
+    assert_eq!((load().relay, load().relays), ("relay2.example".to_string(), Vec::<String>::new()));
+    // Devices forgotten in one window bring back no two-step secret another changed meanwhile.
+    update(|c| c.trusted = vec![Trusted { hash: "00".into(), at: crate::sys::now_secs(), used: 0, from: String::new(), key: String::new() }]).unwrap();
+    let was = load();
+    update(|c| c.totp = "JBSWY3DPEHPK3PXP".into()).unwrap();
+    let mut now = was.clone();
+    now.trusted.clear();
+    save_changes(Some(&was), &now).unwrap();
+    assert_eq!(load().totp, "JBSWY3DPEHPK3PXP");
+    // Settings another process made after this one found none: only what this one changed goes on them.
+    let base = fresh();
+    let made = load();
+    let mut now = base.clone();
+    now.enabled = !base.enabled;
+    save_changes(Some(&base), &now).unwrap();
+    assert_eq!((load().id, load().password, load().enabled), (made.id.clone(), made.password.clone(), now.enabled));
+    // A new one-time password from the window comes unused, though the old one was used meanwhile.
+    update(|c| c.one_time_spent = false).unwrap();
+    let was = load();
+    update(|c| c.one_time_spent = true).unwrap();
+    let mut now = was.clone();
+    now.one_time = crate::net::new_one_time();
+    save_changes(Some(&was), &now).unwrap();
+    assert_eq!((load().one_time, load().one_time_spent), (now.one_time.clone(), false), "taken together");
+    // While one process changes them, another waits: the folder is locked.
+    // (Root makes no folder: not tested as root.)
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::io::AsRawFd;
+        // Locked before the first settings are made too: the folder is made for it.
+        let _ = std::fs::remove_dir_all(&d);
+        let held = writing();
+        let other = std::fs::File::open(d.join(LOCK)).unwrap();
+        // SAFETY: a descriptor this owns.
+        assert_ne!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "held by the one writing");
+        drop(held);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "let go after");
+    }
+    TEST_DIR.with(|t| *t.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&d);
+}

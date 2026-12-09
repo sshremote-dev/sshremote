@@ -171,11 +171,7 @@ fn act(n: usize, status: &Status) -> Result<(), String> {
     #[cfg(feature = "remote")]
     {
         use crate::access;
-        let change = |f: &dyn Fn(&mut access::Config)| -> Result<(), String> {
-            let mut c = access::stored()?.ok_or(t!("remote access is not set up"))?;
-            f(&mut c);
-            access::save(&c)
-        };
+        let change = |f: &dyn Fn(&mut access::Config)| -> Result<(), String> { access::update(|c| f(c)) };
         let set = status.settings.unwrap_or_default();
         let word = |on: bool| if on { "on" } else { "off" };
         match n {
