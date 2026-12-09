@@ -1870,6 +1870,18 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 mod tests {
     use super::*;
 
+    /// The gateway started on another thread, once it listens (a loaded machine is slow to start it).
+    fn connect_soon(addr: &str) -> TcpStream {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => return s,
+                Err(e) if std::time::Instant::now() > until => panic!("{addr}: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
     /// Thousands of specks apart, as a host may send in one picture, are merged at once into a
     /// few rectangles covering them all, never in time that grows with their cube.
     #[test]
@@ -1943,13 +1955,13 @@ mod tests {
         std::thread::spawn(move || run(&args));
         std::thread::sleep(Duration::from_millis(300));
         let addr = format!("127.0.0.1:{port}");
-        let mut page = TcpStream::connect(&addr).unwrap();
+        let mut page = connect_soon(&addr);
         page.write_all(b"GET /web/ HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut body = String::new();
         page.read_to_string(&mut body).unwrap();
         assert!(body.starts_with("HTTP/1.1 200") && body.contains("xterm.js"));
         // The page's script comes as a file, which the page's policy lets run.
-        let mut script = TcpStream::connect(&addr).unwrap();
+        let mut script = connect_soon(&addr);
         script.write_all(b"GET /web/app.js HTTP/1.1
 Host: localhost
 
@@ -1959,7 +1971,7 @@ Host: localhost
         assert!(js.starts_with("HTTP/1.1 200") && js.contains("class Client") && !body.contains("<script>"));
         // The page's words in the visitor's language, for the app's languages only.
         let get_file = |path: &str| {
-            let mut s = TcpStream::connect(&addr).unwrap();
+            let mut s = connect_soon(&addr);
             s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
@@ -1972,7 +1984,7 @@ Host: localhost
         // Another site's name turned to point here (DNS rebinding): its page and socket are
         // refused, even with its own origin; through a proxy here the name is the proxy's to check.
         let ask = |head: &str| {
-            let mut s = TcpStream::connect(&addr).unwrap();
+            let mut s = connect_soon(&addr);
             s.write_all(format!("GET /web/ws HTTP/1.1\r\n{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
             let mut line = String::new();
             BufReader::new(s).read_line(&mut line).unwrap();
@@ -1984,7 +1996,7 @@ Host: localhost
         assert!(ask("Host: remote.example\r\nOrigin: https://remote.example\r\nX-Real-IP: 203.0.113.9\r\n").starts_with("HTTP/1.1 101"));
 
         let open = || {
-            let mut s = TcpStream::connect(&addr).unwrap();
+            let mut s = connect_soon(&addr);
             s.write_all(format!("GET /web/ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
@@ -2119,7 +2131,7 @@ Host: localhost
         let addr = format!("127.0.0.1:{port}");
         // One sign-in, its answer as text.
         let try_once = move |first: String| -> String {
-            let mut s = TcpStream::connect(&addr).unwrap();
+            let mut s = connect_soon(&addr);
             s.write_all(format!("GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
@@ -2318,7 +2330,7 @@ Host: localhost
         std::thread::spawn(move || run(&args));
         std::thread::sleep(Duration::from_millis(300));
 
-        let mut s = TcpStream::connect(&addr).unwrap();
+        let mut s = connect_soon(&addr);
         s.write_all(format!("GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut line = String::new();

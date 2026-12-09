@@ -1043,9 +1043,9 @@ fn file_words(m: &Option<crate::proto::ToAgent>) -> Option<String> {
 }
 
 /// What a viewer sends by itself: settings, acknowledgements, pings, pausing, refreshing,
-/// accessibility state, density, transfers it resumes after a broken connection, and asking to
-/// be trusted.
-const AUTOMATIC: [u8; 12] = [1, 2, 7, 8, 18, 22, 36, 46, 51, 52, 53, 54];
+/// accessibility state, density, transfers it resumes after a broken connection, asking to be
+/// trusted, and its version.
+const AUTOMATIC: [u8; 13] = [1, 2, 7, 8, 18, 22, 36, 46, 51, 52, 53, 54, 70];
 
 impl Frames {
     /// Follows `b`; true when a message it begins is the person's doing.

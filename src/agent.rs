@@ -760,6 +760,7 @@ fn serve_with(
         | crate::proto::CAN_TUNNELS
         | crate::proto::CAN_WINDOWS
         | crate::proto::CAN_SHARED
+        | crate::proto::CAN_HELLO
         | if screens.adds() { crate::proto::CAN_SCREENS } else { 0 }
         | if screens.adds_with_helper() { crate::proto::CAN_SCREENS_WITH_HELPER } else { 0 }
         | if printer { crate::proto::CAN_PRINT } else { 0 }
@@ -1092,7 +1093,7 @@ fn serve_with(
                 }
                 _ => None,
             };
-            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::PortWindow { .. } | ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true)) {
+            if !matches!(m, ToAgent::PortOpen { .. } | ToAgent::PortData { .. } | ToAgent::PortClose { .. } | ToAgent::PortEof { .. } | ToAgent::PortWindow { .. } | ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } | ToAgent::Ping(_) | ToAgent::Ack(_) | ToAgent::Pause(true) | ToAgent::Hello { .. }) {
                 // A connection that said it only forwards gave the screen up: nothing else is
                 // done for it (but ending it, which the computer's side asks).
                 if tunnel.is_some() && !matches!(m, ToAgent::End(_)) {
@@ -1100,7 +1101,7 @@ fn serve_with(
                 }
                 more_than_ports = true;
             }
-            if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. }) {
+            if chat.to_tell && !matches!(m, ToAgent::Tunnel { .. } | ToAgent::TunnelMore { .. } | ToAgent::Hello { .. }) {
                 let _ = chat.notice(allowed);
             }
             match m {
@@ -1333,6 +1334,8 @@ fn serve_with(
                     send(enc, &m).map_err(io_err)?;
                 }
                 ToAgent::Ping(t) => send(enc, &ToClient::Pong(t)).map_err(io_err)?,
+                // (What the viewer can do is not looked at yet: none of its `can` bits is in use.)
+                ToAgent::Hello { .. } => send(enc, &ToClient::Version(env!("CARGO_PKG_VERSION").into())).map_err(io_err)?,
                 ToAgent::Key { keysym, mods } => report(cap.input(Input::Key { keysym, mods })),
                 ToAgent::Text(text) => put_text(&text, &mut typed, &mut clip, cap.as_mut()),
                 ToAgent::Pointer { x, y } => {

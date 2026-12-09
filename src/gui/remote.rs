@@ -1460,7 +1460,10 @@ impl Remote {
             _ => t!("Connection poor"),
         };
         let rate = t!("Round trip {} ms, {} KB/s, {} fps", format!("{:.0}", self.ctl.rtt), format!("{:.0}", self.ctl.kbps), format!("{:.0}", self.ctl.fps_now));
-        format!("{state}\n{rate}\n{}\n{}", self.label, crate::lang::tr_msg(&self.ctl.describe()))
+        // (That computer's version, under its name.)
+        let there = self.sess.host_version();
+        let there = if there.is_empty() { String::new() } else { format!("\n{}", t!("Version {}", there)) };
+        format!("{state}\n{rate}\n{}{there}\n{}", self.label, crate::lang::tr_msg(&self.ctl.describe()))
     }
 
     /// Watching only: keys, clicks and the wheel do not reach the host.

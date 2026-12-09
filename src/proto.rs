@@ -1,5 +1,13 @@
 //! Wire messages. Client to agent is plain framing; agent to client is the same
 //! framing inside one long-lived zstd stream that is flushed after each message.
+//!
+//! How the two sides keep reading each other's versions:
+//! - a message's kind and bytes never change once released (`the_wire_stays_as_released`);
+//! - something new is a new kind, or bytes added at the end that an older reader leaves unread
+//!   (a sample of its own beside the released one);
+//! - a reader passes over a kind it does not know, and says so once (the other side is newer);
+//! - so nothing an older side would not know is sent before it says it knows it: the agent's
+//!   `ToClient::Can` bits, and the viewer's `ToAgent::Hello` (sent once the agent has `CAN_HELLO`).
 
 use std::io::{self, Read, Write};
 
@@ -86,6 +94,8 @@ pub const CAN_WINDOWS: u32 = 128;
 /// It carries several forwards on one connection (`ToAgent::TunnelMore`), and takes a viewer
 /// that says at the door that it only forwards (no screen is opened for it).
 pub const CAN_SHARED: u32 = 256;
+/// It takes `ToAgent::Hello` and answers with its version (`ToClient::Version`).
+pub const CAN_HELLO: u32 = 512;
 
 /// `ToAgent::Tunnel`'s kinds: a port at the viewer that leads to `host`:`port` there, a port
 /// `port` there that leads to the viewer's, and a SOCKS proxy at the viewer that goes out there.
@@ -345,6 +355,11 @@ pub enum ToAgent {
         kind: u8,
         host: String,
         port: u16,
+    },
+    /// The viewer's version and what it can do that older ones cannot (none yet), for `CAN_HELLO`.
+    Hello {
+        can: u32,
+        version: String,
     },
     /// This connection only forwards (`TUNNEL_*`): no screen is sent on it, and the person at
     /// the computer is told what it does. `TUNNEL_REMOTE` also opens `port` on the computer
@@ -739,6 +754,8 @@ pub enum ToClient {
         id: u32,
         port: u16,
     },
+    /// The agent's version, answering `ToAgent::Hello`.
+    Version(String),
     /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
     PortListening {
         ok: bool,
@@ -1096,6 +1113,11 @@ impl ToAgent {
                 b.extend_from_slice(t.as_bytes());
                 65
             }
+            ToAgent::Hello { can, version } => {
+                b.extend_from_slice(&can.to_le_bytes());
+                put_str(&mut b, version);
+                70
+            }
             ToAgent::Host { act, on } => {
                 b.extend_from_slice(&[*act, *on as u8]);
                 38
@@ -1262,6 +1284,8 @@ impl ToAgent {
             42 => ToAgent::PortClose { id: c.u32()? },
             67 => ToAgent::PortEof { id: c.u32()? },
             68 => ToAgent::PortWindow { id: c.u32()?, add: c.u32()? },
+            // (Its length first: more may follow it from a newer viewer.)
+            70 => ToAgent::Hello { can: c.u32()?, version: c.str()? },
             69 => ToAgent::TunnelMore { add: c.u8()? != 0, kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             66 => ToAgent::Tunnel { kind: c.u8()?, port: c.u16()?, host: String::from_utf8_lossy(c.rest()).into_owned() },
             39 => {
@@ -1626,6 +1650,10 @@ impl ToClient {
                 b.extend_from_slice(&port.to_le_bytes());
                 155
             }
+            ToClient::Version(v) => {
+                put_str(&mut b, v);
+                156
+            }
             ToClient::PortListening { ok, text } => {
                 b.push(*ok as u8);
                 b.extend_from_slice(text.as_bytes());
@@ -1877,6 +1905,7 @@ impl ToClient {
             152 => ToClient::PortEof { id: c.u32()? },
             153 => ToClient::PortWindow { id: c.u32()?, add: c.u32()? },
             154 => ToClient::PortListening2 { port: c.u16()?, ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
+            156 => ToClient::Version(c.str()?),
             155 => ToClient::PortAccepted2 { id: c.u32()?, port: c.u16()? },
             151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             150 => ToClient::PortAccepted { id: c.u32()? },
@@ -2011,6 +2040,18 @@ mod tests {
             ToAgent::PortEof { id: 2 },
             ToAgent::PortWindow { id: 2, add: 4096 },
             ToAgent::TunnelMore { add: true, kind: TUNNEL_REMOTE | TUNNEL_COUNTS, host: String::new(), port: 8081 },
+            ToAgent::Hello { can: 0, version: "0.33.45".into() },
+            ToAgent::SelectMonitor(1),
+            ToAgent::Audio(true),
+            ToAgent::Chat("hi".into()),
+            ToAgent::Pause(true),
+            ToAgent::Snapshot,
+            ToAgent::ClipImage(vec![1, 2, 3]),
+            ToAgent::End("bye".into()),
+            ToAgent::AskElevation,
+            ToAgent::SwitchSides { address: "sshremote://123456789@relay".into(), password: "pw".into() },
+            ToAgent::OnTaken(1),
+            ToAgent::SharePointer("Ann".into()),
             ToAgent::PasteFiles { batch: "3".into(), names: vec!["a.txt".into(), "photos".into()] },
         ]
     }
@@ -2096,7 +2137,90 @@ mod tests {
             },
             ToClient::Modes { list: vec![(2560, 1440), (1920, 1080)], current: (1920, 1080), own: (2560, 1440) },
             ToClient::Modes { list: vec![], current: (800, 600), own: (800, 600) },
+            ToClient::Version("0.33.45".into()),
+            ToClient::Hello { w: 1920, h: 1080, backend: "x11".into() },
+            ToClient::Frame(Frame {
+                id: 9,
+                w: 64,
+                h: 32,
+                mode: Mode::Mono,
+                moves: vec![Move { x: 0, y: 10, w: 64, h: 15, dy: -3, dx: 0 }],
+                palette: None,
+                tiles: vec![Tile { x: 1, y: 2, w: 3, h: 4, data: vec![1, 2] }],
+                video: Some(Tile { x: 0, y: 0, w: 16, h: 16, data: vec![0, 0, 1] }),
+            }),
+            ToClient::Error("no".into()),
+            ToClient::Pong(3),
+            ToClient::Clipboard("text".into()),
+            ToClient::FileProgress { id: 1, received: 4096 },
+            ToClient::FileDone { id: 1, ok: true, text: "saved".into() },
+            ToClient::Audio(vec![1, 2]),
+            ToClient::Notice("note".into()),
+            ToClient::Chat("hi".into()),
+            ToClient::Snapshot(vec![137, 80]),
+            ToClient::ClipImage(vec![1, 2, 3]),
+            ToClient::Unelevated,
         ]
+    }
+
+    /// Each sample's kind and a checksum of its bytes.
+    fn wire_of(k: u8, p: &[u8]) -> String {
+        use sha2::Digest;
+        format!("{k}:{}", crate::sys::hex(&sha2::Sha256::digest(p)[..6]))
+    }
+
+    /// Prints the samples' wire, for the lists below when a message is released.
+    #[test]
+    #[ignore]
+    fn print_wire() {
+        let a: Vec<String> = agent_samples().iter().map(|m| { let (k, p) = m.encode(); wire_of(k, &p) }).collect();
+        let c: Vec<String> = client_samples().iter().map(|m| { let (k, p) = m.encode(); wire_of(k, &p) }).collect();
+        println!("AGENT {}", a.join(" "));
+        println!("CLIENT {}", c.join(" "));
+    }
+
+    /// The samples' wire as released (`wire_of`): what an older or newer side still reads.
+    const RELEASED_AGENT: &[&str] = &[
+    "1:10f00455d0ab", "2:e8613f5a5bc9", "3:0516a70eaa6d", "4:1b9fd5354aba", "5:9dcf97a184f3", "6:aa687b58b0e7", "7:e3b0c44298fc",
+    "8:2594b6a92ebf", "9:373c3c33921b", "10:3e151409ace9", "11:2cf24dba5fb0", "46:f04ba8caf5a3", "12:e3b0c44298fc", "13:309a493d3425",
+    "14:7123811a98fa", "15:67abdd721024", "16:2cc974af6afc", "17:35a70e2c9b7d", "18:26369dcab99f", "24:2a33f819e1df", "25:463cb0043d5e",
+    "26:97998bf7e6be", "27:de378e8cd722", "51:e3b0c44298fc", "56:fd52cb3f301e", "54:4bf5122f3445", "54:e3b0c44298fc", "55:59d937723564",
+    "52:8c2f5fbc4ef7", "53:95ccb7f04bf0", "28:ac402f4adda0", "29:ddceea9b627c", "30:693cef0b351c", "31:67abdd721024", "32:e3b0c44298fc",
+    "33:755772a2bf2d", "34:e3b0c44298fc", "35:e3b0c44298fc", "36:283a21696ec8", "37:993936b21c38", "47:e3b0c44298fc", "48:1b1472d372bf",
+    "49:027971a60ca9", "57:61360f9330b3", "58:eddad2cf94d2", "59:4bf5122f3445", "60:fb5e512425fc", "65:cc03a66c46f7", "38:38b8bc5c86db",
+    "43:4bf5122f3445", "44:bd7c250566c6", "40:975f3731cb3f", "41:c96b49b14e32", "42:26b25d457597", "66:dc763b773110", "67:26b25d457597",
+    "68:4e125379b1f4", "69:b2bfe6c846b7", "70:888b0b228442", "19:4bf5122f3445", "20:4bf5122f3445", "21:8f434346648f", "22:4bf5122f3445",
+    "23:e3b0c44298fc", "45:039058c6f2c0", "50:b49f425a7e1f", "61:e3b0c44298fc", "62:1bcea16d8ea7", "63:4bf5122f3445", "64:17239b6e2501",
+    "39:5457a12d7ebb",
+    ];
+    const RELEASED_CLIENT: &[&str] = &[
+    "108:844f4f9a8759", "109:072ffb2d2e5e", "110:67c60c661292", "111:67c60c661292", "117:1b66c7375155", "125:12c66a4e900a",
+    "118:bc812f98f122", "126:98b2b3669b29", "141:67abdd721024", "144:a8029a93550a", "145:ba95e444e33e", "142:aa6e3eaf80f0",
+    "143:819865318720", "119:89dcfaf5231d", "120:9c2cfc26b795", "121:0597771d9100", "122:c990f9d764ed", "139:76f21c84a2ae",
+    "140:b361aa7a1188", "140:e3b0c44298fc", "147:2bad1f906234", "148:7d13d18d51d1", "149:bd64a0e64b2b", "149:e3b0c44298fc",
+    "136:57d658c22627", "137:608caf006820", "123:790e758453c9", "124:d2bfcea93923", "127:e77b9a9ae9e3", "128:f1ffbc981e61",
+    "133:039058c6f2c0", "134:dbc1b4c900ff", "130:125e1113806d", "131:506395557e7d", "132:26b25d457597", "151:52e5175140fd",
+    "150:1f38e773e3b2", "152:26b25d457597", "153:4e125379b1f4", "154:d2d41ab30819", "155:231caec7a02d", "129:6be51876faca",
+    "112:e386b877e9c7", "138:2d2a04137b8c", "138:4f7758cc308d", "156:0088b4f37d81", "101:bc8696198e87", "102:5f22f0d6cd9d",
+    "103:9390298f3fb0", "104:9d9f290527a6", "105:982d9e3eb996", "106:10ecd8791b4f", "107:85db35d485d7", "113:a12871fee210",
+    "114:edb465624291", "115:8f434346648f", "116:ceb31d4697a6", "135:039058c6f2c0", "146:e3b0c44298fc",
+    ];
+
+    /// A released message is sent as it was, and every kind either side knows has a sample here.
+    #[test]
+    fn the_wire_stays_as_released() {
+        let wire = |l: Vec<(u8, Vec<u8>)>| l.iter().map(|(k, p)| wire_of(*k, p)).collect::<Vec<_>>();
+        let agent: Vec<(u8, Vec<u8>)> = agent_samples().iter().map(ToAgent::encode).collect();
+        let client: Vec<(u8, Vec<u8>)> = client_samples().iter().map(ToClient::encode).collect();
+        let (now_a, now_c) = (wire(agent.clone()), wire(client.clone()));
+        let changed: Vec<&&str> = RELEASED_AGENT.iter().filter(|r| !now_a.iter().any(|n| n == **r)).chain(RELEASED_CLIENT.iter().filter(|r| !now_c.iter().any(|n| n == **r))).collect();
+        assert!(changed.is_empty(), "released messages sent otherwise now: {changed:?}");
+        let known = |ok: &dyn Fn(u8) -> bool| (0..=255u8).filter(|k| ok(*k)).collect::<Vec<_>>();
+        let a_known = known(&|k| ToAgent::decode(k, &[]).map_or_else(|e| !is_unknown(&e), |_| true));
+        let c_known = known(&|k| ToClient::decode(k, &[]).map_or_else(|e| !is_unknown(&e), |_| true));
+        let a_missing: Vec<u8> = a_known.into_iter().filter(|k| !agent.iter().any(|(s, _)| s == k)).collect();
+        let c_missing: Vec<u8> = c_known.into_iter().filter(|k| !client.iter().any(|(s, _)| s == k)).collect();
+        assert!(a_missing.is_empty() && c_missing.is_empty(), "kinds with no sample: to the agent {a_missing:?}, to the viewer {c_missing:?}");
     }
 
     #[test]

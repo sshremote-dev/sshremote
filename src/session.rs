@@ -2,7 +2,7 @@
 //! the decoded framebuffer, settings, statistics and the auto preset.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -137,6 +137,10 @@ pub struct Session {
     pub tx_bytes: u64,
     pub desk: (u16, u16),
     pub backend: String,
+    /// The agent's version, once it has said it (`ToClient::Version`).
+    host_version: Arc<Mutex<String>>,
+    /// The agent takes `ToAgent::Hello`, sent after this viewer's next message.
+    hello_due: Arc<AtomicBool>,
     waker: Waker,
 }
 
@@ -188,6 +192,12 @@ fn ssh_chatter(line: &str) -> bool {
 /// recognised.
 fn windows_shell(error: &str) -> bool {
     ["connection closed", "incomplete frame"].contains(&error) || error.contains("is not recognized as")
+}
+
+/// This viewer's `ToAgent::Hello`; the bytes written.
+fn hello(w: &mut impl Write) -> u64 {
+    let (k, p) = ToAgent::Hello { can: 0, version: env!("CARGO_PKG_VERSION").into() }.encode();
+    write_msg(w, k, &p).map_or(0, |()| 5 + p.len() as u64)
 }
 
 impl Session {
@@ -286,8 +296,11 @@ impl Session {
             _ => None,
         };
         let waker: Waker = Arc::new(Mutex::new(None));
+        let host_version = Arc::new(Mutex::new(String::new()));
+        let hello_due = Arc::new(AtomicBool::new(false));
         {
             let (tx, n, waker, gate) = (tx.clone(), rx_bytes.clone(), waker.clone(), Arc::downgrade(&rx.gate));
+            let (hello_due, host_version) = (hello_due.clone(), host_version.clone());
             thread::spawn(move || {
                 let reader = BufReader::with_capacity(1 << 16, Counting { inner: reader, n });
                 let mut dec = match zstd::stream::read::Decoder::with_buffer(reader) {
@@ -303,6 +316,19 @@ impl Session {
                                 Ok(m) => {
                                     if let (ToClient::Can(bits), Some(door)) = (&m, &door) {
                                         crate::porttunnel::learn_door(door, bits & crate::proto::CAN_SHARED != 0);
+                                    }
+                                    // An agent that takes it: this viewer's version, answered with its own.
+                                    if let ToClient::Can(bits) = &m {
+                                        hello_due.store(bits & crate::proto::CAN_HELLO != 0, Ordering::Release);
+                                    }
+                                    if let ToClient::Version(v) = m {
+                                        // (Shown: a version's characters, and not many.)
+                                        let v: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || ".+-".contains(*c)).take(32).collect();
+                                        *host_version.lock().unwrap_or_else(|e| e.into_inner()) = v;
+                                        if let Some(w) = waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                            w();
+                                        }
+                                        continue;
                                     }
                                     Ok(m)
                                 }
@@ -348,6 +374,8 @@ impl Session {
             tx_bytes: 0,
             desk: (0, 0),
             backend: String::new(),
+            host_version,
+            hello_due,
             waker,
         };
         sess.keep_up();
@@ -393,6 +421,9 @@ impl Session {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let w = writer.as_mut().ok_or_else(|| io::Error::other("closed"))?;
         write_msg(w, k, &p)?;
+        if self.hello_due.swap(false, Ordering::AcqRel) {
+            self.tx_bytes += hello(w);
+        }
         w.flush()
     }
 
@@ -407,6 +438,7 @@ impl Session {
     /// Ends with the session.
     fn keep_up(&self) {
         let (writer, sent_at, started, rx) = (Arc::downgrade(&self.writer), self.sent_at.clone(), self.started, self.rx_bytes.clone());
+        let hello_due = self.hello_due.clone();
         thread::spawn(move || {
             // Bytes heard so far, and when they last grew.
             let mut heard = (rx.load(Ordering::Relaxed), 0);
@@ -424,12 +456,24 @@ impl Session {
                     continue;
                 }
                 let (k, p) = ToAgent::Ping(0).encode();
-                if write_msg(w, k, &p).and_then(|_| w.flush()).is_err() {
+                if write_msg(w, k, &p).is_err() {
+                    return;
+                }
+                // (A quiet session says its hello here, after a ping.)
+                if hello_due.swap(false, Ordering::AcqRel) {
+                    hello(w);
+                }
+                if w.flush().is_err() {
                     return;
                 }
                 sent_at.store(now, Ordering::Relaxed);
             }
         });
+    }
+
+    /// The agent's version, once it has said it (an older one does not).
+    pub fn host_version(&self) -> String {
+        self.host_version.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A re-announced desktop (another monitor or shared area): the new size and backend.
@@ -1061,6 +1105,30 @@ mod tests {
         wait(&|l| l.iter().any(|o| o.1 == "ana@desk" && (o.2 - 300).abs() <= 1));
         a.send(ToAgent::SharePointer(String::new())).unwrap();
         wait(&|l| l.iter().all(|o| o.1 != "ana@desk"));
+    }
+
+    /// Versions said both ways, or with an older agent (SSHREMOTE_TEST_OLDER=1) neither, unremarked.
+    /// SSHREMOTE_EXE=... cargo test -- --ignored the_two_sides_say_their_versions
+    #[test]
+    #[ignore]
+    fn the_two_sides_say_their_versions() {
+        let target = Target::Local { capture: "synthetic".into() };
+        let (mut sess, _tx, rx) = Session::open(&target, true).expect("the agent answers");
+        let older = std::env::var_os("SSHREMOTE_TEST_OLDER").is_some();
+        let until = Instant::now() + Duration::from_secs(if older { 2 } else { 10 });
+        let mut heard = Vec::new();
+        while sess.host_version().is_empty() && Instant::now() < until {
+            // (The hello goes after the viewer's own words.)
+            sess.send(ToAgent::Ping(1)).unwrap();
+            if let Ok(Ev::Net(m)) = rx.recv_timeout(Duration::from_millis(100)) {
+                heard.push(format!("{m:?}").chars().take(60).collect::<String>());
+            }
+        }
+        assert_eq!(sess.host_version(), if older { "" } else { env!("CARGO_PKG_VERSION") });
+        while let Ok(Ev::Net(m)) = rx.recv_timeout(Duration::from_millis(500)) {
+            heard.push(format!("{m:?}").chars().take(60).collect::<String>());
+        }
+        assert!(!heard.iter().any(|m| m.starts_with("Notice")), "{heard:?}");
     }
 
     /// gets its pictures. SSHREMOTE_EXE=... SSHREMOTE_TEST_CAMERA=1 cargo test -- --ignored
