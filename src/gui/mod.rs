@@ -626,7 +626,71 @@ pub(crate) fn field_selecting(
 }
 
 pub(crate) fn icon(ui: &mut egui::Ui, glyph: &str, tip: &str, on: bool) -> egui::Response {
-    ui.add(tool_button(glyph, on)).on_hover_text(tip)
+    ui.add(tool_button(glyph, on)).tip(tip)
+}
+
+/// An icon button's tooltip, which a screen reader says for it too (`named`).
+pub(crate) trait Tip {
+    fn tip(self, text: impl AsRef<str>) -> egui::Response;
+}
+
+impl Tip for egui::Response {
+    fn tip(self, text: impl AsRef<str>) -> egui::Response {
+        let r = self.on_hover_text(text.as_ref());
+        named(&r, text.as_ref());
+        r
+    }
+}
+
+/// A screen reader says an icon control's tooltip, not its glyph.
+pub(crate) fn named(r: &egui::Response, name: &str) {
+    named_as(r, name, egui::Role::Button, None);
+}
+
+/// `named`, with the role of a control drawn by hand and whether it is the one `picked`.
+pub(crate) fn named_as(r: &egui::Response, name: &str, role: egui::Role, picked: Option<bool>) {
+    // (Only a control egui made a node for: none for what is only looked at.)
+    if !r.ctx.has_accesskit_node(r.id) {
+        return;
+    }
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        // (Its words without the icon glyphs, which a screen reader cannot say.)
+        let words = node.label().map(|l| l.chars().filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "));
+        // (One with words of its own, not a glyph and a count, keeps them; a label is its words.)
+        let own = node.role() == egui::Role::Label || words.as_deref().is_some_and(|w| w != name && w.chars().any(char::is_alphabetic));
+        if own {
+            if let Some(w) = words.filter(|w| node.role() != egui::Role::Label && Some(w.as_str()) != node.label()) {
+                node.set_label(w);
+            }
+        } else {
+            node.set_label(name);
+            // (Not said again as its description: the tooltip it was given.)
+            if node.description() == Some(name) {
+                node.clear_description();
+            }
+        }
+        // (A control drawn by hand says nothing of what it is.)
+        if matches!(node.role(), egui::Role::Unknown | egui::Role::GenericContainer) {
+            node.set_role(role);
+        }
+        // (Only the one picked: "not selected" said of every other would be noise.)
+        if picked == Some(true) {
+            node.set_selected(true);
+        }
+    });
+}
+
+/// Whether a screen reader is reading `r` (a name worth making for it).
+pub(crate) fn read_aloud(r: &egui::Response) -> bool {
+    r.ctx.has_accesskit_node(r.id)
+}
+
+/// A tooltip that changes while shown (a clock, a round trip), kept from a screen reader that would say each change.
+pub(crate) fn passing_tip(r: egui::Response, text: impl Into<egui::WidgetText>) -> egui::Response {
+    r.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(text);
+    })
 }
 
 /// A square icon button: the icon alone, a tint when hovered, and when on an outline over a tint
@@ -1678,6 +1742,43 @@ pub(crate) use crate::sys::human;
 mod tests {
     use crate::gui::snapshot::RunTest;
     use super::*;
+
+    /// A screen reader says what an icon button does (its tooltip), not the glyph drawn for it.
+    #[test]
+    fn icons_are_named_for_screen_readers() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let out = ctx.run_test(egui::RawInput::default(), |ui| {
+            icon(ui, "\u{e270}", "Open the settings", false);
+        });
+        let tree = out.platform_output.accesskit_update.expect("a tree for the screen reader");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Open the settings") && n.role() == egui::Role::Button && n.description().is_none()));
+        // One with words of its own keeps them; its tooltip is what it describes.
+        let out = ctx.run_test(egui::RawInput::default(), |ui| {
+            ui.button("Terminal").tip("What this pane shows");
+        });
+        let tree = out.platform_output.accesskit_update.expect("a tree for the screen reader");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Terminal") && n.description() == Some("What this pane shows")));
+        // Words beside a glyph are its name, without the glyph.
+        let out = ctx.run_test(egui::RawInput::default(), |ui| {
+            ui.button(format!("{}  Terminal  {}", ic::TERMINAL, ic::CARET_DOWN)).tip("What this pane shows");
+        });
+        let tree = out.platform_output.accesskit_update.expect("a tree for the screen reader");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Terminal")));
+        // A glyph with a count beside it is no name: the tooltip is.
+        let out = ctx.run_test(egui::RawInput::default(), |ui| {
+            ui.button(format!("{} 3", ic::CHAT)).tip("Chat");
+        });
+        let tree = out.platform_output.accesskit_update.expect("a tree for the screen reader");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Chat")));
+        // Drawn by hand and given only a tooltip: named by it once, as what it is.
+        let out = ctx.run_test(egui::RawInput::default(), |ui| {
+            let r = ui.allocate_response(egui::vec2(20.0, 20.0), egui::Sense::click());
+            r.tip("Close");
+        });
+        let tree = out.platform_output.accesskit_update.expect("a tree for the screen reader");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Close") && n.role() == egui::Role::Button && n.description().is_none()));
+    }
 
     /// An empty composition while nothing is composed is dropped (GNOME answers each told
     /// position with one, which drew the window again for ever); one that ends a composition,

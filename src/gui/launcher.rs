@@ -7,6 +7,7 @@ use eframe::egui::{self, Key, Modifiers, RichText, Sense, Vec2};
 
 use crate::gui::ic;
 use crate::proto::DirEntry;
+use crate::gui::Tip;
 
 /// The drives above a drive's root (Windows), as a folder's path (`files::DRIVES`).
 pub(crate) const DRIVES: &str = "::";
@@ -328,10 +329,10 @@ impl Launcher {
         let at = self.folder.as_ref().map(|f| f.path.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             let up = parent(&at);
-            if ui.add_enabled(!at.is_empty() && up != at, egui::Button::new(ic::ARROW_UP)).on_hover_text(t!("The folder it is in")).clicked() {
+            if ui.add_enabled(!at.is_empty() && up != at, egui::Button::new(ic::ARROW_UP)).tip(t!("The folder it is in")).clicked() {
                 ask = Some(Ask::List(up));
             }
-            if ui.button(ic::HOUSE).on_hover_text(t!("The home folder")).clicked() {
+            if ui.button(ic::HOUSE).tip(t!("The home folder")).clicked() {
                 ask = Some(Ask::List(String::new()));
             }
             let hint = if at == DRIVES { t!("The drives").to_string() } else { t!("A folder, or a file to open").to_string() };

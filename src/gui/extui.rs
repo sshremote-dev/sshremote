@@ -4,6 +4,7 @@
 use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use super::{ic, theme};
+use crate::gui::Tip;
 
 pub(super) const BAR: f32 = 24.0;
 const SIDE: f32 = 360.0;
@@ -65,7 +66,7 @@ fn status_bar(ui: &mut egui::Ui, rect: Rect, items: &[crate::exthost::Item], has
     c.spacing_mut().item_spacing.x = 4.0;
     if has_panels {
         let glyph = if side.open { ic::LAYOUT } else { ic::ARTICLE };
-        if c.add(egui::Button::new(RichText::new(glyph).size(13.0)).frame_when_inactive(false)).on_hover_text(t!("Extension panels")).clicked() {
+        if c.add(egui::Button::new(RichText::new(glyph).size(13.0)).frame_when_inactive(false)).tip(t!("Extension panels")).clicked() {
             side.open = !side.open;
         }
     }
@@ -110,7 +111,7 @@ fn side_panel(ui: &mut egui::Ui, rect: Rect, panels: &[crate::exthost::Panel], s
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(ic::X).frame_when_inactive(false)).on_hover_text(t!("Hide the panels")).clicked() {
+            if ui.add(egui::Button::new(ic::X).frame_when_inactive(false)).tip(t!("Hide the panels")).clicked() {
                 side.open = false;
             }
         });

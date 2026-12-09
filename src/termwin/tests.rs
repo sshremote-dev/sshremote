@@ -179,7 +179,7 @@ fn coloured_code_and_framed_prompts() {
     t.parser.advance(&mut t.term, out.as_bytes());
     let (first, last) = reader::input_rows(t);
     let md = reader::screen_markdown(t, 0, first);
-    assert!(md.contains("  ```\n  def f(x):\n      return \"x\"\n  ```"), "{md}");
+    assert!(md.contains("  ```python\n  def f(x):\n      return \"x\"\n  ```"), "{md}");
     assert!(md.contains("after"), "{md}");
     assert!(!md.contains('\u{2500}'), "the frame goes with the prompt: {md}");
     assert_eq!(last - first, 3, "rule, prompt, rule, status");
@@ -205,10 +205,10 @@ fn claude_code_blocks_stay_whole() {
     let md = reader::screen_markdown(t, 0, 24);
     assert!(md.contains("\n\u{273B} Thinking\u{2026} (3s \u{B7} 9 tokens)\n\ntmux off"), "a status line is text: {md}");
     assert!(md.contains("      let x = 1;\n      x\n      Ok(x)"), "{md}");
-    assert!(md.ends_with("```\n  use std::io;\n  ```"), "a lone first row of code: {md}");
+    assert!(md.ends_with("```rust\n  use std::io;\n  ```"), "a lone first row of code: {md}");
     assert!(!md.contains("Jump to bottom"), "{md}");
     assert_eq!(md.matches("```").count(), 4, "one block, and the lone row: {md}");
-    assert!(md.contains("```\n  use std::fmt;\n\n  enum E {\n      Empty,"), "{md}");
+    assert!(md.contains("```rust\n  use std::fmt;\n\n  enum E {\n      Empty,"), "named by what it says: {md}");
     assert!(md.contains("      Ok(x)\n  }\n  ```"), "{md}");
     assert!(md.starts_with("\u{276F} explain errors"), "{md}");
     assert!(md.contains("# Error Handling"), "{md}");
@@ -438,7 +438,7 @@ fn python_blocks_stay_whole() {
     t.parser.advance(&mut t.term, out.as_bytes());
     let md = reader::screen_markdown(t, 0, 20);
     assert_eq!(md.matches("```").count(), 2, "one block: {md}");
-    assert!(md.starts_with("## Word Count\n\n  1. Read the file.\n\n  ```\n  \"\"\"Count words.\"\"\""), "{md}");
+    assert!(md.starts_with("## Word Count\n\n  1. Read the file.\n\n  ```python\n  \"\"\"Count words.\"\"\""), "{md}");
     assert!(md.contains("  # Words shorter than this are skipped.\n  MIN = 3\n\n\n  def read(path):\n      # Lowercase it.\n      return path\n  ```\n\nThat is all."), "{md}");
 }
 

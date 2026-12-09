@@ -1,6 +1,7 @@
 //! The remote pane's toolbar and its share picker.
 
 use super::*;
+use crate::gui::Tip;
 
 impl Remote {
     /// Chooses what the remote host shares, as in a video call: a screen, a window or a program.
@@ -167,7 +168,7 @@ impl Remote {
                 (ic::ARROW_RIGHT, t!("Forward (Alt+Right)"), xk::RIGHT, crate::proto::MOD_ALT),
                 (ic::ARROW_CLOCKWISE, t!("Reload (F5)"), xk::F1 + 4, 0),
             ] {
-                if ui.add(crate::gui::tool_button(glyph, false)).on_hover_text(tip).clicked() {
+                if ui.add(crate::gui::tool_button(glyph, false)).tip(tip).clicked() {
                     *action = Some(Box::new(move |r, _| r.send(ToAgent::Key { keysym, mods })));
                 }
             }
@@ -198,7 +199,11 @@ impl Remote {
             self.term_button(ui, action);
         }
         let chat_glyph = if self.chat.unread > 0 { format!("{} {}", ic::CHAT, self.chat.unread) } else { ic::CHAT.into() };
-        let chat_tip = t!("Chat with the person at the SSH host's screen");
+        // (The count is in its name too: a screen reader does not read the glyph's.)
+        let chat_tip = match self.chat.unread {
+            0 => t!("Chat with the person at the SSH host's screen").to_string(),
+            n => format!("{} ({n})", t!("Chat with the person at the SSH host's screen")),
+        };
         let shot_tip = t!("Screenshot: save the SSH host's screen as a PNG in Pictures");
         let (pause_glyph, pause_tip) = if self.pause.on {
             (ic::PLAY, t!("Resume the picture"))
@@ -206,7 +211,7 @@ impl Remote {
             (ic::PAUSE, t!("Pause the picture to save traffic; fetch single frames when needed"))
         };
         // Chat is with the person at the screen: shown with the screen only.
-        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, chat_tip, self.chat.open.is_some()).clicked();
+        let chat = screen && crate::modules::on("chat") && icon(ui, &chat_glyph, &chat_tip, self.chat.open.is_some()).clicked();
         let shot = screen && icon(ui, ic::CAMERA, shot_tip, false).clicked();
         // Recording: the button shows how long it has gone on.
         if screen {
@@ -219,7 +224,15 @@ impl Remote {
             };
             let b = tool_button(ic::RECORD, self.recording.is_some());
             let b = if self.recording.is_some() { b.fill(crate::gui::bad().gamma_multiply(0.35)) } else { b };
-            if ui.add(b).on_hover_text(tip).clicked() {
+            let r = ui.add(b);
+            // (Named without its clock while it records: a screen reader would say it each second.)
+            let r = if self.recording.is_some() {
+                crate::gui::named(&r, t!("Stop recording"));
+                crate::gui::passing_tip(r, tip)
+            } else {
+                r.tip(tip)
+            };
+            if r.clicked() {
                 *action = Some(Box::new(|r, _| {
                     r.toggle_recording();
                     Ok(())
@@ -230,7 +243,7 @@ impl Remote {
         let (mut pause, mut frame, mut helper) = (false, false, false);
         if screen {
             let b = tool_button(pause_glyph, self.pause.on);
-            pause = ui.add(b).on_hover_text(pause_tip).clicked();
+            pause = ui.add(b).tip(pause_tip).clicked();
             frame = self.pause.on && icon(ui, ic::ARROW_CLOCKWISE, t!("Fetch one frame"), false).clicked();
         }
 
@@ -289,7 +302,7 @@ impl Remote {
                     }
                 }
             });
-            more.on_hover_text(t!("Options"));
+            more.tip(t!("Options"));
         }
         if helper {
             // The answer shows in the window chooser, opened on its windows' page.
@@ -537,7 +550,9 @@ impl Remote {
             (list, (w, h), _) if !list.is_empty() => t!("Display: {}; its screen {} \u{d7} {}, its resolution can be set here; view {}", describe, w, h, fit),
             _ => t!("Display: {}; view {}", describe, fit),
         };
-        display.on_hover_text(tip);
+        // (What it says of the picture changes as the picture does: shown, not read out each time.)
+        crate::gui::named(&display, t!("Picture quality"));
+        crate::gui::passing_tip(display, tip);
     }
 
     /// The host's screens: a button each when they are few, and a menu of them.
@@ -641,7 +656,7 @@ impl Remote {
                     }
                 }
             });
-            screens.on_hover_text(t!("Its screens: {} of {} shows here; Ctrl+Alt+Shift+1, 2, ... picks one", self.screens.current + 1, self.screens.list.len()));
+            screens.tip(t!("Its screens: {} of {} shows here; Ctrl+Alt+Shift+1, 2, ... picks one", self.screens.current + 1, self.screens.list.len()));
         }
     }
 
@@ -770,7 +785,7 @@ impl Remote {
                 ui.close();
             }
         });
-        keys.on_hover_text(t!("Send special keys"));
+        keys.tip(t!("Send special keys"));
     }
 
     /// The terminal: under the screen, in its place, or in a window of its own.
@@ -985,6 +1000,6 @@ impl Remote {
                 }
             }
         });
-        menu.on_hover_text(t!("That computer: lock, restart, keep its keyboard out, hide its screen"));
+        menu.tip(t!("That computer: lock, restart, keep its keyboard out, hide its screen"));
     }
 }

@@ -8,6 +8,7 @@ mod bar;
 mod layout;
 
 use layout::Node;
+use crate::gui::Tip;
 
 /// What a pane shows of its connection.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -652,7 +653,7 @@ impl Workspace {
                 }
             }
         });
-        r.on_hover_text(t!("Projects: keep these tabs, or open kept ones"));
+        r.tip(t!("Projects: keep these tabs, or open kept ones"));
     }
 
     /// Asks the name to keep these tabs under, while asked.

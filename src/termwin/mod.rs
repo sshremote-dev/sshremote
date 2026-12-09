@@ -26,6 +26,7 @@ use input::*;
 pub(crate) use paint::open_url;
 use paint::*;
 use reader::*;
+use crate::gui::Tip;
 
 /// A colour scheme: name, background, foreground, the sixteen ANSI colours.
 struct Scheme(&'static str, [u8; 3], [u8; 3], [[u8; 3]; 16]);
@@ -1257,7 +1258,7 @@ impl TermWindow {
 
     fn system_button(&mut self, ui: &mut egui::Ui) {
         if let Some(cmd) = &self.system
-            && ui.add(crate::gui::tool_button(ic::ARROW_SQUARE_OUT, false)).on_hover_text(t!("Open this host in the system terminal (ssh)")).clicked()
+            && ui.add(crate::gui::tool_button(ic::ARROW_SQUARE_OUT, false)).tip(t!("Open this host in the system terminal (ssh)")).clicked()
         {
             let _ = spawn_system(cmd);
         }
@@ -1353,10 +1354,10 @@ impl TermWindow {
                     }
                 })
                 .0
-                .on_hover_text(t!("How this shell is shown"));
+                .tip(t!("How this shell is shown"));
         } else {
             for &(v, glyph, _, tip) in &views {
-                if ui.add(crate::gui::tool_button(glyph, t.view == v)).on_hover_text(tip).clicked() {
+                if ui.add(crate::gui::tool_button(glyph, t.view == v)).tip(tip).clicked() {
                     pick = Some(v);
                 }
             }

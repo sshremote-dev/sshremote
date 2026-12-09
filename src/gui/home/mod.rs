@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::gui::kit;
+use crate::gui::Tip;
 
 pub(super) mod connect;
 pub(super) mod quick;
@@ -164,7 +165,7 @@ impl App {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        close = ui.add(egui::Button::new(RichText::new(ic::X).size(13.0)).frame_when_inactive(false)).on_hover_text(t!("Dismiss")).clicked();
+                        close = ui.add(egui::Button::new(RichText::new(ic::X).size(13.0)).frame_when_inactive(false)).tip(t!("Dismiss")).clicked();
                     });
                 });
             });

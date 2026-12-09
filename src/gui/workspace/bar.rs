@@ -1,6 +1,7 @@
 //! The title bar: tabs and +, the active pane's mode and controls, and the layout buttons.
 
 use super::*;
+use crate::gui::Tip;
 
 impl Workspace {
     /// The title bar's contents at their natural width: the tabs at their widest (up to four), the
@@ -62,7 +63,7 @@ impl Workspace {
                     t!("Full screen: the window on the whole monitor, as it is (F11 goes to the remote computer; Ctrl+Alt+Enter fills the screen with this one)"),
                 ),
             };
-            if ui.add(tool_button(glyph, self.full.on)).on_hover_text(tip).clicked() {
+            if ui.add(tool_button(glyph, self.full.on)).tip(tip).clicked() {
                 let on = !self.full.on;
                 self.set_full(ui.ctx(), on);
             }
@@ -81,7 +82,7 @@ impl Workspace {
                         ui.horizontal_wrapped(|ui| self.layout_buttons(ui, false));
                     }
                 });
-                more.on_hover_text(t!("More"));
+                more.tip(t!("More"));
                 self.mode_menu(ui, active);
             } else {
                 // The mode then its controls, left to right, at the width they took last time.
@@ -99,7 +100,7 @@ impl Workspace {
         let right_left = right.min_rect().left().min(full.right());
         let width = (right_left - ui.cursor().left() - AFTER_TABS_W - 12.0).max(84.0);
         let tab_rects = self.tab_strip(ui, width);
-        if ui.add(tool_button(ic::PLUS, false)).on_hover_text(t!("Open: a terminal, a screen or files in a new tab (Ctrl+Shift+T)")).clicked() {
+        if ui.add(tool_button(ic::PLUS, false)).tip(t!("Open: a terminal, a screen or files in a new tab (Ctrl+Shift+T)")).clicked() {
             self.picker = Some(Place::Tab);
         }
         self.projects_menu(ui);
@@ -124,7 +125,7 @@ impl Workspace {
             view_w = width - 34.0;
         } else if over {
             let start = ui.cursor().left();
-            if ui.add(tool_button(ic::CARET_LEFT, false)).on_hover_text(t!("Scroll the tabs")).clicked() {
+            if ui.add(tool_button(ic::CARET_LEFT, false)).tip(t!("Scroll the tabs")).clicked() {
                 self.tab_first = self.tab_first.saturating_sub(1);
             }
             // The arrow's width, with its spacing, for it, the other arrow and the list.
@@ -246,12 +247,18 @@ impl Workspace {
                 self.select_tab(t);
                 self.drag.grab_dx = r.interact_pointer_pos().map_or(fit / 2.0, |p| p.x - slot.left());
             }
+            let plain = name.clone();
             let mut tip = name;
             if let Some(ms) = rtt {
                 tip.push_str(&format!("  ·  {}", t!("{} ms", format!("{ms:.0}"))));
             }
             if order_len > 1 {
                 tip.push_str(&format!("  ·  {}", t!("{} panes", order_len)));
+            }
+            // (Named by its name alone, which does not change as the round trip does.)
+            crate::gui::named_as(&r, &plain, egui::Role::Tab, Some(on));
+            if crate::gui::read_aloud(&xr) {
+                crate::gui::named(&xr, &format!("{}: {plain}", t!("Close")));
             }
             shapes.push((r, tip));
         }
@@ -266,7 +273,7 @@ impl Workspace {
         }
         for (r, tip) in shapes {
             if self.drag.tab.is_none() {
-                r.on_hover_text(tip);
+                crate::gui::passing_tip(r, tip);
             }
         }
         // A tab dragged over from another window: where it would go in.
@@ -292,7 +299,7 @@ impl Workspace {
         self.drag.strip = on_screen(view);
         self.drag.tabs = rects.iter().map(|r| if r.is_finite() && r.is_positive() { on_screen(*r) } else { Rect::NOTHING }).collect();
         if over {
-            if !cramped && ui.add(tool_button(ic::CARET_RIGHT, false)).on_hover_text(t!("Scroll the tabs")).clicked() {
+            if !cramped && ui.add(tool_button(ic::CARET_RIGHT, false)).tip(t!("Scroll the tabs")).clicked() {
                 self.tab_first += 1;
             }
             let names: Vec<(String, &'static str)> = (0..n).map(|t| (self.name(self.tabs[t].active).0, self.glyph(self.tabs[t].active).0)).collect();
@@ -308,7 +315,7 @@ impl Workspace {
                         }
                     }
                 });
-                r.on_hover_text(t!("All {} tabs", n));
+                r.tip(t!("All {} tabs", n));
             });
             if let Some(t) = pick {
                 self.select_tab(t);
@@ -414,7 +421,9 @@ impl Workspace {
                     }
                 }
             });
-        r.on_hover_text(t!("What this pane shows of its connection; switching does not connect again"));
+        // (Named by what it shows now, as its words say when there is room for them.)
+        crate::gui::named(&r, crate::lang::tr(cur.name()));
+        r.tip(t!("What this pane shows of its connection; switching does not connect again"));
         // Laid out left to right here or right to left in the bar: the width either way.
         let w = (ui.cursor().left() - start).abs();
         if w > 20.0 {
@@ -449,7 +458,7 @@ impl Workspace {
         } else {
             (ic::X, t!("Close this pane (Ctrl+Shift+W)"))
         };
-        if ui.add(tool_button(glyph, false)).on_hover_text(tip).clicked() {
+        if ui.add(tool_button(glyph, false)).tip(tip).clicked() {
             self.confirm = Some(Confirm::Pane(id));
         }
     }
@@ -484,7 +493,7 @@ impl Workspace {
             let on = what == 0 && zoomed;
             // Zoom and moving need another pane; splitting is how one gets there.
             let enabled = matches!(what, 1 | 2) || many || (what == 0 && zoomed);
-            let button = ui.add_enabled(enabled, tool_button(glyph, on)).on_hover_text(tip);
+            let button = ui.add_enabled(enabled, tool_button(glyph, on)).tip(tip);
             let button = button.on_disabled_hover_text(t!("{}: for a tab of two panes or more", tip));
             if !button.clicked() {
                 continue;
@@ -523,7 +532,7 @@ impl Workspace {
                     }
                 }
             })
-            .on_hover_text(tip)
+            .tip(tip)
             .on_disabled_hover_text(t!("Layout: for a tab of two panes or more"));
         });
         if let Some(layout) = chosen {

@@ -392,16 +392,16 @@ pub(super) fn screen(
                             alacritty_terminal::index::Direction::Left
                         });
                     }
-                    if ui.small_button(ic::CARET_UP).on_hover_text(t!("Previous (Enter)")).clicked() {
+                    if ui.small_button(ic::CARET_UP).tip(t!("Previous (Enter)")).clicked() {
                         search_step = Some(alacritty_terminal::index::Direction::Left);
                     }
-                    if ui.small_button(ic::CARET_DOWN).on_hover_text(t!("Next (Shift+Enter)")).clicked() {
+                    if ui.small_button(ic::CARET_DOWN).tip(t!("Next (Shift+Enter)")).clicked() {
                         search_step = Some(alacritty_terminal::index::Direction::Right);
                     }
                     if search.missing {
                         ui.label(RichText::new(t!("none")).small().color(crate::gui::bad()));
                     }
-                    if ui.small_button(ic::X).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if ui.small_button(ic::X).tip(t!("Close (Esc)")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                         close_search = true;
                     }
                 });

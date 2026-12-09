@@ -438,7 +438,7 @@ impl App {
                 });
                 ui.add(egui::Label::new(RichText::new(url)).truncate());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !known && ui.add(kit::ghost(ic::PLUS)).on_hover_text(t!("Keep it in the list, to open again with a click")).clicked() {
+                    if !known && ui.add(kit::ghost(ic::PLUS)).tip(t!("Keep it in the list, to open again with a click")).clicked() {
                         crate::computers::update(url, |c| c.last_used = crate::sys::now_secs());
                         self.computers_at = None;
                     }
@@ -910,6 +910,10 @@ impl App {
         let mut act = None;
         let key = format!("team:{}", d.id);
         let (r, mut row, lit) = self.row_frame(ui, picked, &key);
+        if crate::gui::read_aloud(&r) {
+            let name = if d.name.is_empty() { t!("ID {}", crate::computers::spaced(&d.id)) } else { d.name.clone() };
+            crate::gui::named_as(&r, &name, egui::Role::ListItem, None);
+        }
         let weak = row.visuals().weak_text_color();
         kit::mark(&mut row, ic::DESKTOP, if d.online { super::super::brand() } else { weak });
         // Online or not, on the mark's edge.
@@ -922,7 +926,7 @@ impl App {
         let mut right = row.new_child(egui::UiBuilder::new().max_rect(row.max_rect()).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 2.0;
         if lit {
-            let (_, menu) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
+            let (dots, menu) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
                 crate::gui::menu_look(ui);
                 ui.set_min_width(220.0);
                 if PaneMode::Screen.on() && ui.button(format!("{}  {}", ic::MONITOR, t!("Screen sharing"))).clicked() {
@@ -938,6 +942,7 @@ impl App {
                     ui.ctx().copy_text(d.id.clone());
                 }
             });
+            crate::gui::named(&dots, t!("More"));
             self.menu_open(&key, menu.is_some());
             if PaneMode::Files.on() && files && icon(&mut right, ic::FOLDER, t!("Files"), false).clicked() {
                 act = Some(open(PaneMode::Files));
@@ -983,6 +988,7 @@ impl App {
         let mut act = None;
         let key = format!("book:{book}:{}", b.id);
         let (r, mut row, lit) = self.row_frame(ui, picked, &key);
+        crate::gui::named_as(&r, if b.name.is_empty() { &b.address } else { &b.name }, egui::Role::ListItem, None);
         let weak = row.visuals().weak_text_color();
         let target = book_target(&b.address);
         let by_id = target.as_ref().is_some_and(|t| t.2);
@@ -990,7 +996,7 @@ impl App {
         let mut right = row.new_child(egui::UiBuilder::new().max_rect(row.max_rect()).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 2.0;
         if lit && target.is_some() {
-            let (_, menu) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
+            let (dots, menu) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
                 crate::gui::menu_look(ui);
                 ui.set_min_width(220.0);
                 if PaneMode::Screen.on() && ui.button(format!("{}  {}", ic::MONITOR, t!("Screen sharing"))).clicked() {
@@ -1006,6 +1012,7 @@ impl App {
                     ui.ctx().copy_text(b.address.clone());
                 }
             });
+            crate::gui::named(&dots, t!("More"));
             self.menu_open(&key, menu.is_some());
             if PaneMode::Files.on() && icon(&mut right, ic::FOLDER, t!("Files"), false).clicked() {
                 act = Some(RowAct::Open(How::Files));
@@ -1085,7 +1092,7 @@ impl App {
             let said = |ui: &mut egui::Ui| ui.add(egui::Label::new(RichText::new(&self.lan.said).color(super::super::brand())).wrap());
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    close = ui.add(egui::Button::new(RichText::new(ic::X).size(13.0)).frame_when_inactive(false)).on_hover_text(t!("Close")).clicked();
+                    close = ui.add(egui::Button::new(RichText::new(ic::X).size(13.0)).frame_when_inactive(false)).tip(t!("Close")).clicked();
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         if titled {
                             ui.label(RichText::new(t!("On this network")).strong());
@@ -1155,6 +1162,10 @@ impl App {
     /// space for its buttons on the right. Returns the row's response and its inner ui.
     fn row_frame(&mut self, ui: &mut egui::Ui, picked: bool, key: &str) -> (egui::Response, egui::Ui, bool) {
         let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), egui::Sense::click());
+        // (The one picked, as a screen reader is told: one in the list.)
+        if picked && crate::gui::read_aloud(&r) {
+            r.ctx.accesskit_node_builder(r.id, |node| node.set_selected(true));
+        }
         // Its menu open keeps its buttons there, the pointer gone over to the menu.
         let picked = picked || self.row_menu.as_deref() == Some(key);
         // Brought into view when the arrow keys reach it, not while the wheel scrolls past it.
@@ -1180,13 +1191,14 @@ impl App {
     fn here_row(&mut self, ui: &mut egui::Ui, picked: bool) -> Option<RowAct> {
         let mut act = None;
         let (r, mut row, lit) = self.row_frame(ui, picked, "");
+        crate::gui::named_as(&r, t!("This computer"), egui::Role::ListItem, None);
         kit::mark(&mut row, ic::HOUSE, super::super::brand());
         let mut right = row.new_child(egui::UiBuilder::new().max_rect(row.max_rect()).layout(egui::Layout::right_to_left(egui::Align::Center)));
         right.spacing_mut().item_spacing.x = 2.0;
         let profiles = crate::termwin::local_profiles();
         if lit {
             if profiles.len() > 1 || cfg!(feature = "test-desktop") {
-                let (_, open) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
+                let (dots, open) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
                     crate::gui::menu_look(ui);
                     ui.set_min_width(200.0);
                     for p in &profiles {
@@ -1198,6 +1210,7 @@ impl App {
                         act = Some(RowAct::Open(How::TestDesktop));
                     }
                 });
+                crate::gui::named(&dots, t!("More"));
                 self.menu_open("", open.is_some());
             }
             if PaneMode::Files.on() && icon(&mut right, ic::FOLDER, t!("This computer's files"), false).clicked() {
@@ -1234,6 +1247,9 @@ impl App {
     fn computer_row(&mut self, ui: &mut egui::Ui, c: &Computer, picked: bool) -> Option<RowAct> {
         let mut act = None;
         let (r, mut row, lit) = self.row_frame(ui, picked, &c.address);
+        if crate::gui::read_aloud(&r) {
+            crate::gui::named_as(&r, &crate::lang::tr_msg(&c.label()), egui::Role::ListItem, None);
+        }
         let by_id = c.id().is_some();
         let web = is_web(c);
         let weak = row.visuals().weak_text_color();
@@ -1253,7 +1269,7 @@ impl App {
         right.spacing_mut().item_spacing.x = 2.0;
         // (Always there: a finger or a pen never hovers.)
         {
-            let (_, open) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
+            let (dots, open) = egui::containers::menu::MenuButton::from_button(tool_button(ic::DOTS, false)).ui(&mut right, |ui| {
                 crate::gui::menu_look(ui);
                 ui.set_min_width(220.0);
                 if ui.button(format!("{}  {}", ic::PENCIL, t!("Edit\u{2026}"))).clicked() {
@@ -1291,13 +1307,14 @@ impl App {
                     act = Some(RowAct::Remove);
                 }
             });
+            crate::gui::named(&dots, t!("More"));
             self.menu_open(&c.address, open.is_some());
         }
         if lit || c.favorite {
             let mut star = RichText::new(ic::STAR).size(16.0);
             star = if c.favorite { star.family(filled()).color(warn()) } else { star.color(right.visuals().weak_text_color()) };
             let tip = if c.favorite { t!("Remove from favorites") } else { t!("Add to favorites") };
-            if right.add(egui::Button::new(star).frame_when_inactive(false).min_size(Vec2::splat(28.0))).on_hover_text(tip).clicked() {
+            if right.add(egui::Button::new(star).frame_when_inactive(false).min_size(Vec2::splat(28.0))).tip(tip).clicked() {
                 act = Some(RowAct::Star(!c.favorite));
             }
         }

@@ -2,6 +2,7 @@
 //! computers, and what is chosen opens in that workspace, where it was asked for.
 
 use super::*;
+use crate::gui::Tip;
 
 impl App {
     /// Quick open over workspace `w`, when it asks for it.
@@ -27,7 +28,7 @@ impl App {
             let close = ui
                 .horizontal(|ui| {
                     ui.label(RichText::new(t!("Open")).size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(tool_button(ic::X, false)).on_hover_text(t!("Close (Esc)")).clicked())
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(tool_button(ic::X, false)).tip(t!("Close (Esc)")).clicked())
                         .inner
                 })
                 .inner;

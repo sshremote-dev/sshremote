@@ -2,6 +2,7 @@
 //! and terminal styles read back as Markdown.
 
 use super::*;
+use crate::gui::Tip;
 
 /// Draws a shell and passes keys, paste and the mouse wheel to it.
 /// The whole buffer as text, plain or read as Markdown.
@@ -260,9 +261,9 @@ fn find_bar(ui: &mut egui::Ui, t: &mut Tab, rect: Rect, keys: bool) {
     let (enter, shift, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
     let n = f.hits.len();
     ui.label(if f.query.is_empty() { String::new() } else if n == 0 { t!("No results").into() } else { t!("{} of {}", f.at + 1, n) });
-    let prev = ui.add_enabled(n > 1, crate::gui::tool_button(ic::CARET_UP, false)).on_hover_text(t!("Previous (Shift+Enter)")).clicked();
-    let next = ui.add_enabled(n > 1, crate::gui::tool_button(ic::CARET_DOWN, false)).on_hover_text(t!("Next (Enter)")).clicked();
-    if ui.add(crate::gui::tool_button(ic::X, false)).on_hover_text(t!("Close (Escape)")).clicked() {
+    let prev = ui.add_enabled(n > 1, crate::gui::tool_button(ic::CARET_UP, false)).tip(t!("Previous (Shift+Enter)")).clicked();
+    let next = ui.add_enabled(n > 1, crate::gui::tool_button(ic::CARET_DOWN, false)).tip(t!("Next (Enter)")).clicked();
+    if ui.add(crate::gui::tool_button(ic::X, false)).tip(t!("Close (Escape)")).clicked() {
         close = true;
     }
     let typed_enter = enter && (edit.lost_focus() || edit.has_focus());
@@ -290,17 +291,17 @@ fn md_tools(ui: &mut egui::Ui, t: &mut Tab, rect: Rect, markdown: &str) {
     let back = scheme_bg().gamma_multiply(0.92);
     ui.painter().rect_filled(tools.expand(3.0), CornerRadius::same(8), back);
     let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(tools).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    if bar.add(crate::gui::tool_button(ic::ERASER, false)).on_hover_text(t!("Clear: start the record again from here")).clicked() {
+    if bar.add(crate::gui::tool_button(ic::ERASER, false)).tip(t!("Clear: start the record again from here")).clicked() {
         act = Some(MdAct::Clear);
     }
-    if bar.add(crate::gui::tool_button(ic::SEARCH, t.find.is_some())).on_hover_text(t!("Search (Ctrl+F)")).clicked() {
+    if bar.add(crate::gui::tool_button(ic::SEARCH, t.find.is_some())).tip(t!("Search (Ctrl+F)")).clicked() {
         act = Some(MdAct::FindToggle);
     }
     // As a chat's answer is kept: copied whole, or saved as a Markdown file.
-    if bar.add_enabled(!markdown.is_empty(), crate::gui::tool_button(ic::DOWNLOAD, false)).on_hover_text(t!("Download as Markdown (.md)")).clicked() {
+    if bar.add_enabled(!markdown.is_empty(), crate::gui::tool_button(ic::DOWNLOAD, false)).tip(t!("Download as Markdown (.md)")).clicked() {
         act = Some(MdAct::SaveMd);
     }
-    if bar.add_enabled(!markdown.is_empty(), crate::gui::tool_button(ic::COPY, false)).on_hover_text(t!("Copy all as Markdown")).clicked() {
+    if bar.add_enabled(!markdown.is_empty(), crate::gui::tool_button(ic::COPY, false)).tip(t!("Copy all as Markdown")).clicked() {
         act = Some(MdAct::CopyMd);
     }
     let menu_id = egui::Id::unique(("md-menu", t.id));
@@ -942,7 +943,8 @@ fn fence_code(mut lines: Vec<String>) -> Vec<String> {
         let block: Vec<String> = lines[i..end].iter().map(|l| l.trim_start_matches(CODE).to_string()).collect();
         let indent = block.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
         let pad = " ".repeat(indent);
-        out.push(format!("{pad}```"));
+        // (Named where it says what it is, so it is drawn in that language's colours.)
+        out.push(format!("{pad}```{}", crate::markdown::guess_lang(&block.join("\n"))));
         out.extend(block);
         out.push(format!("{pad}```"));
         i = end;

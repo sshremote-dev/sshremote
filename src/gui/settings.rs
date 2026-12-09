@@ -3,6 +3,7 @@
 use super::*;
 use crate::gui::kit;
 use crate::tools::{BackupTool, KeyTool, VaultTool};
+use crate::gui::Tip;
 
 /// A page of the settings.
 enum Page {
@@ -150,7 +151,7 @@ impl App {
             let mut b = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             // Close, at the top right corner of the page.
             let x = Rect::from_min_size(body.right_top() - Vec2::new(30.0, 0.0), Vec2::splat(30.0));
-            close = b.put(x, tool_button(ic::X, false)).on_hover_text(t!("Close (Esc)")).clicked();
+            close = b.put(x, tool_button(ic::X, false)).tip(t!("Close (Esc)")).clicked();
             egui::ScrollArea::vertical().id_salt(("settings-page", s.page.key())).auto_shrink([false, false]).show(&mut b, |ui| {
                 ui.set_max_width(ui.available_width() - 14.0);
                 if s.page.in_form() {

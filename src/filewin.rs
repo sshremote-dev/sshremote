@@ -9,6 +9,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Key, Rect, RichT
 use crate::files::DRIVES;
 use crate::gui::{ACCENT, human, ic};
 use crate::proto::{DirEntry, FileOp, ToAgent, ToClient};
+use crate::gui::Tip;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sort {
@@ -347,7 +348,7 @@ impl FileWindow {
                                     human(t.size)
                                 )),
                             );
-                            if ui.button(RichText::new(ic::X_CIRCLE)).on_hover_text(t!("Cancel")).clicked() {
+                            if ui.button(RichText::new(ic::X_CIRCLE)).tip(t!("Cancel")).clicked() {
                                 out.push(Cmd::Cancel(t.upload, t.id));
                             }
                         });

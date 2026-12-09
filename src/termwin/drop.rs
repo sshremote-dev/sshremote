@@ -338,7 +338,7 @@ fn note(t: &mut Tab, ui: &egui::Ui, area: Rect, end: Option<Outcome>, out: &mut 
                 ui.set_max_width((area.width() - 40.0).clamp(160.0, 520.0));
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(if bad { crate::gui::bad() } else { v.text_color() })).truncate());
-                    if running && ui.small_button(ic::X).on_hover_text(t!("Stop copying")).clicked() {
+                    if running && ui.small_button(ic::X).tip(t!("Stop copying")).clicked() {
                         cancel = true;
                     }
                 });

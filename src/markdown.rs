@@ -9,6 +9,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, TextFormat, Vec2,
     text::LayoutJob,
 };
+use crate::gui::Tip;
 
 static BOLD: AtomicBool = AtomicBool::new(false);
 
@@ -808,10 +809,84 @@ fn hover_copy(ui: &mut egui::Ui, th: &Theme, rect: Rect, id: egui::Id, text: &st
         .stroke(Stroke::new(1.0, th.rule))
         .corner_radius(crate::gui::theme::R_SM);
     let tip = if copied { t!("Copied") } else { t!("Copy") };
-    if ui.put(at, b).on_hover_text(tip).clicked() {
+    if ui.put(at, b).tip(tip).clicked() {
         ui.ctx().copy_text(text.to_string());
         ui.ctx().data_mut(|d| d.insert_temp(id, now));
     }
+}
+
+/// `highlight`, kept: a code block is drawn every frame, its tokens found once.
+fn highlighted(code: &str, lang: &str, th: &Theme, size: f32) -> LayoutJob {
+    use std::hash::{Hash, Hasher};
+    // A job kept: the code it was made of, what it holds, and when it was last drawn.
+    struct Kept {
+        code: String,
+        how: u64,
+        job: LayoutJob,
+        bytes: usize,
+        used: u64,
+    }
+    thread_local!(static KEPT: std::cell::RefCell<(std::collections::HashMap<u64, Kept>, usize, u64)> = Default::default());
+    // How often code not kept has been drawn: kept once it holds still, not each step of a block being written.
+    thread_local!(static SEEN: std::cell::RefCell<std::collections::HashMap<u64, u8>> = Default::default());
+    const ROOM: usize = 8 << 20;
+    if code.len() > 1 << 20 {
+        return highlight(code, lang, th, size);
+    }
+    // How it is drawn (language, size, colours), apart: compared with the code on a hit.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (lang, size.to_bits()).hash(&mut h);
+    [th.fg, th.code_bg, th.keyword, th.control, th.string, th.comment, th.number, th.function, th.ty].hash(&mut h);
+    let how = h.finish();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (code, how).hash(&mut h);
+    let key = h.finish();
+    let hit = KEPT.with(|k| {
+        let (kept, _, tick) = &mut *k.borrow_mut();
+        *tick += 1;
+        let now = *tick;
+        kept.get_mut(&key).filter(|e| e.how == how && e.code == code).map(|e| {
+            e.used = now;
+            e.job.clone()
+        })
+    });
+    if let Some(job) = hit {
+        return job;
+    }
+    let job = highlight(code, lang, th, size);
+    // (Its code twice, and a section for each run of one colour.)
+    let bytes = 2 * code.len() + job.sections.len() * std::mem::size_of::<egui::text::LayoutSection>();
+    // (One that would fill a quarter of the room is drawn as it is, not kept in place of the rest.)
+    if bytes > ROOM / 4 {
+        return job;
+    }
+    let still = SEEN.with(|s| {
+        let mut seen = s.borrow_mut();
+        if seen.len() >= 4096 {
+            seen.clear();
+        }
+        let n = seen.entry(key).or_default();
+        *n = n.saturating_add(1);
+        *n >= 8
+    });
+    if !still {
+        return job;
+    }
+    SEEN.with(|s| s.borrow_mut().remove(&key));
+    KEPT.with(|k| {
+        let (kept, held, tick) = &mut *k.borrow_mut();
+        // The one drawn longest ago goes first.
+        while !kept.is_empty() && (kept.len() >= 1024 || *held + bytes > ROOM) {
+            let Some(old) = kept.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) else { break };
+            *held -= kept.remove(&old).map_or(0, |e| e.bytes);
+        }
+        let entry = Kept { code: code.to_owned(), how, job: job.clone(), bytes, used: *tick };
+        *held += bytes;
+        if let Some(e) = kept.insert(key, entry) {
+            *held -= e.bytes;
+        }
+    });
+    job
 }
 
 /// Colours code by a small tokenizer that knows comments, strings, numbers and the keywords of
@@ -1058,7 +1133,7 @@ fn code_block(ui: &mut egui::Ui, th: &Theme, lang: &str, code: &str, id: egui::I
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
-                let mut job = highlight(code, lang, th, 13.0);
+                let mut job = highlighted(code, lang, th, 13.0);
                 job.wrap.max_width = f32::INFINITY;
                 let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
                 ui.add(egui::Label::new(galley).selectable(true).extend());
@@ -1068,6 +1143,40 @@ fn code_block(ui: &mut egui::Ui, th: &Theme, lang: &str, code: &str, id: egui::I
         .rect;
     hover_copy(ui, th, rect, id, code);
     hover_save(ui, th, rect, id.with("save"), lang, code);
+}
+
+/// The language that code found by its colours plainly is (no fence names one), or empty.
+pub fn guess_lang(code: &str) -> &'static str {
+    let lines: Vec<&str> = code.lines().map(str::trim).collect();
+    let starts = |p: &[&str]| lines.iter().filter(|l| p.iter().any(|p| l.starts_with(p))).count();
+    let ends = |e: char| lines.iter().any(|l| l.ends_with(e));
+    let has = |p: &str| code.contains(p);
+    // PHP's and Perl's `$name`, not JavaScript's `${name}`.
+    let sigils = code.as_bytes().windows(2).any(|w| w[0] == b'$' && (w[1].is_ascii_alphabetic() || w[1] == b'_'));
+    // (What each says alone first: `let`, `import` and `=>` are several languages'.)
+    if starts(&["#include"]) >= 1 {
+        let cpp = ["std::", "<iostream>", "<vector>", "<string>", "<map>", "<memory>", "<algorithm>", "namespace ", "nullptr", "template<", "template <", "cout"];
+        if cpp.iter().any(|p| has(p)) || starts(&["class "]) >= 1 { "cpp" } else { "c" }
+    } else if starts(&["package "]) >= 1 && has("func ") {
+        "go"
+    } else if starts(&["fn ", "pub fn ", "impl ", "pub struct ", "use std", "use crate"]) >= 1 && (has("->") || has("::") || has("let ")) {
+        "rust"
+    } else if starts(&["def ", "class ", "elif "]) >= 1 && ends(':') && !ends('{') && !ends(';') {
+        "python"
+    } else if (has("console.log(") || has("console.error(") || lines.iter().any(|l| !l.starts_with(['#', '/']) && (l.contains(" === ") || l.contains(" !== "))))
+        && (ends(';') || has("=>") || starts(&["const ", "let ", "function "]) >= 1)
+        && !sigils
+        && !has("public ")
+        && !has("::")
+    {
+        "javascript"
+    } else if starts(&["$ ", "#!/bin/", "sudo ", "echo ", "cd "]) >= 2 {
+        "sh"
+    } else if code.trim_start().starts_with(['{', '[']) && code.trim_end().ends_with(['}', ']']) && has("\":") {
+        "json"
+    } else {
+        ""
+    }
 }
 
 /// A file name ending for a code block's language, as its own file would have.
@@ -1176,7 +1285,7 @@ fn hover_save(ui: &mut egui::Ui, th: &Theme, rect: Rect, id: egui::Id, lang: &st
         .stroke(Stroke::new(1.0, th.rule))
         .corner_radius(crate::gui::theme::R_SM);
     let tip = if saved { t!("Saved to Downloads").to_string() } else { t!("Download as a .{} file", ext_of(lang)) };
-    if ui.put(at, b).on_hover_text(tip).clicked() {
+    if ui.put(at, b).tip(tip).clicked() {
         let ext = ext_of(lang);
         let name = if ext == "Dockerfile" { "Dockerfile".to_string() } else { stamped("code", ext) };
         if save_download(ui.ctx(), &name, text).is_ok() {
@@ -1640,6 +1749,42 @@ mod tests {
         );
         assert_eq!(b[8], Block::Quote(vec![Block::Para("quoted".into())]));
         assert_eq!(b[9], Block::Rule);
+    }
+
+    /// A kept job is the one `highlight` makes, for that code only.
+    #[test]
+    fn highlighting_is_kept_for_its_own_code() {
+        let th = Theme::palette(true);
+        for _ in 0..10 {
+            for code in ["fn a() {}", "fn b() {}"] {
+                assert!(highlighted(code, "rust", &th, 13.0) == highlight(code, "rust", &th, 13.0), "{code}");
+                assert!(highlighted(code, "", &th, 13.0) == highlight(code, "", &th, 13.0), "{code}");
+            }
+        }
+        for i in 0..1100 {
+            let code = format!("let x = {i};");
+            for _ in 0..8 {
+                assert!(highlighted(&code, "rust", &th, 13.0) == highlight(&code, "rust", &th, 13.0));
+            }
+        }
+    }
+
+    /// Code found by its colours is named by the language it plainly is, and only then.
+    #[test]
+    fn found_code_is_named_by_what_it_plainly_is() {
+        assert_eq!(guess_lang("fn main() {\n    let x = 1;\n}"), "rust");
+        assert_eq!(guess_lang("def f(self):\n    return 1"), "python");
+        assert_eq!(guess_lang("# ===== Config =====\ndef load(path):\n    return path"), "python");
+        assert_eq!(guess_lang("$ grep -rn \"#include\" .\n$ cd src"), "sh");
+        assert_eq!(guess_lang("import React from 'react';\nconst f = () => 1;\nconsole.log(f());"), "javascript");
+        assert_eq!(guess_lang("#include <iostream>\nint main() { std::cout << 1; }"), "cpp");
+        assert_eq!(guess_lang("#include <vector>\nusing namespace std;\nint main() { vector<int> v; }"), "cpp");
+        assert_eq!(guess_lang("#include <stdio.h>\nint main(void) { return 0; }"), "c");
+        assert_eq!(guess_lang("#include <map>\nint main() { map<int, int> m; }"), "cpp");
+        assert_eq!(guess_lang("{\n  \"a\": 1\n}"), "json");
+        for unsure in ["x = 1; y = 2;", "let a = 1;\nlet b = 2;", "match x {\n    Some(v) => v,\n    None => 0,\n}", "class A {\npublic:\n    int x;\n};", "import java.util.List;\npublic class A {}", "const int MAX = 10;", "let n = match v {\n    Some(x) => x,\n    None => 0,\n};", "function deploy {\n  echo hi\n}", "export interface A {}\nexport const b = 1;", "$ok = $a === $b;\necho $ok;", "d = {\n    'a': 1,\n}\nconsole.print(d)", "pub fn main() !void {\n    return;\n}", "[2026-12-09 10:00:01] INFO \"user\": signed in"] {
+            assert_eq!(guess_lang(unsure), "", "{unsure}");
+        }
     }
 
     /// Code spans end as they began, and stars, brackets and angle brackets that are not marks

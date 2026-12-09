@@ -9,6 +9,7 @@ use eframe::egui::{self, RichText};
 use crate::gui::{bad, choice, combo, good, ic, icon, primary};
 
 use crate::sys::{quiet, ssh_dir};
+use crate::gui::Tip;
 
 /// A key pair in ~/.ssh: file stem and the public key line.
 pub struct KeyPair {
@@ -546,7 +547,7 @@ impl VaultTool {
                                 }
                             }
                         });
-                        r.on_hover_text(t!("A known host"));
+                        r.tip(t!("A known host"));
                     });
                     ui.end_row();
                     ui.label(t!("Password"));

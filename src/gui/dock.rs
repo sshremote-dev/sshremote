@@ -247,7 +247,9 @@ impl Dock {
                 });
                 // The whole tab is the button, and the handle.
                 let r = ui.interact(inner.response.rect, ui.scope_id().with("tab"), egui::Sense::click_and_drag());
-                let r = r.on_hover_text(t!("{}\n\nClick for the toolbar (Ctrl+Alt+Home); drag to move it along the edge.\nCtrl+Alt+PgUp/PgDn: the tab before or after; with Shift, the pane", status.details));
+                // (Its round trip and rates change each frame: shown, not given to a screen reader.)
+                crate::gui::named(&r, t!("Show the toolbar"));
+                let r = crate::gui::passing_tip(r, t!("{}\n\nClick for the toolbar (Ctrl+Alt+Home); drag to move it along the edge.\nCtrl+Alt+PgUp/PgDn: the tab before or after; with Shift, the pane", status.details));
                 if r.dragged() {
                     self.x = (self.x + r.drag_delta().x / screen.width().max(1.0)).clamp(0.0, 1.0);
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);

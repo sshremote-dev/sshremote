@@ -8,6 +8,7 @@ use std::sync::{Mutex, RwLock};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Vec2};
 
 use super::ic;
+use super::Tip;
 
 /// Where the picture goes: behind each pane on its own, or once across the whole window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1366,13 +1367,13 @@ fn editor(ui: &mut egui::Ui, l: &mut Look, ed: &mut Editor) {
                     ui.add(egui::Label::new(RichText::new(layer_name(&ly.src)).strong()).truncate());
                 },
                 |ui| {
-                    if ui.small_button(ic::X).on_hover_text(t!("Remove")).clicked() {
+                    if ui.small_button(ic::X).tip(t!("Remove")).clicked() {
                         act = Some((i, 0));
                     }
-                    if ui.small_button(ic::CARET_DOWN).on_hover_text(t!("Further back")).clicked() {
+                    if ui.small_button(ic::CARET_DOWN).tip(t!("Further back")).clicked() {
                         act = Some((i, 1));
                     }
-                    if ui.small_button(ic::CARET_UP).on_hover_text(t!("Further forward")).clicked() {
+                    if ui.small_button(ic::CARET_UP).tip(t!("Further forward")).clicked() {
                         act = Some((i, -1));
                     }
                 },

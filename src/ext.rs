@@ -28,6 +28,8 @@ use eframe::egui::{self, RichText};
 
 #[cfg(feature = "gui")]
 use crate::gui::ic;
+#[cfg(feature = "gui")]
+use crate::gui::Tip;
 
 /// What extensions this program can read.
 pub const API: u64 = 4;
@@ -1310,7 +1312,7 @@ impl ExtTool {
                         ui.label(RichText::new(if ok { ic::CHECK_CIRCLE } else { ic::X_CIRCLE }).color(color));
                         ui.label(RichText::new(&text).color(color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(ic::X).frame_when_inactive(false)).on_hover_text("Dismiss").clicked() {
+                            if ui.add(egui::Button::new(ic::X).frame_when_inactive(false)).tip("Dismiss").clicked() {
                                 self.status = None;
                             }
                         });

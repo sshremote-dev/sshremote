@@ -833,7 +833,7 @@ fn told_state(told: &crate::access::Told, weak: Color32) -> (Color32, String) {
 
 /// A small icon button, for a row of several close together.
 fn small_icon(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(glyph).size(14.0)).frame_when_inactive(false).min_size(Vec2::splat(26.0))).on_hover_text(tip)
+    ui.add(egui::Button::new(RichText::new(glyph).size(14.0)).frame_when_inactive(false).min_size(Vec2::splat(26.0))).tip(tip)
 }
 
 /// One way to reach this computer: what it is, the value, and a button that copies it (a click on

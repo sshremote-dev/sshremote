@@ -263,7 +263,7 @@ impl App {
                     let mut star = RichText::new(ic::STAR).size(18.0);
                     star = if s.favorite { star.family(filled()).color(warn()) } else { star.color(ui.visuals().weak_text_color()) };
                     let tip = if s.favorite { t!("A favorite: first in the list") } else { t!("Make it a favorite: first in the list") };
-                    if ui.add(egui::Button::new(star).frame_when_inactive(false).min_size(Vec2::splat(30.0))).on_hover_text(tip).clicked() {
+                    if ui.add(egui::Button::new(star).frame_when_inactive(false).min_size(Vec2::splat(30.0))).tip(tip).clicked() {
                         s.favorite = !s.favorite;
                     }
                 });
