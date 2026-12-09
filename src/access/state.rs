@@ -198,13 +198,25 @@ fn visit_files() -> Vec<PathBuf> {
 }
 
 /// Past this the older half of the record goes.
-const VISITS_MOST: u64 = 256 << 10;
+pub(super) const VISITS_MOST: u64 = 256 << 10;
 
 /// The record's newer half: from the first line that starts past its middle (never inside a
 /// character, which a name in another script would put there).
 pub(super) fn newer_half(text: &str) -> &str {
     let half = text.len() / 2;
     text.as_bytes()[half..].iter().position(|b| *b == b'\n').map_or("", |i| &text[half + i + 1..])
+}
+
+/// The record's last stretch, however long it grew (root's at the login screen is the person's file).
+pub(super) fn newest_part(t: &mut std::fs::File, len: u64) -> Option<String> {
+    use std::io::Seek;
+    let from = len.saturating_sub(VISITS_MOST * 4);
+    t.seek(std::io::SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    t.take(VISITS_MOST * 4).read_to_end(&mut bytes).ok()?;
+    // (From the first whole line: the cut may fall inside a character.)
+    let whole = if from == 0 { 0 } else { bytes.iter().position(|b| *b == b'\n')? + 1 };
+    Some(String::from_utf8_lossy(&bytes[whole..]).into_owned())
 }
 
 pub(super) fn note_visit(v: serde_json::Value) {
@@ -218,13 +230,14 @@ pub(super) fn note_visit(v: serde_json::Value) {
     }
     // Opened as itself only (see `sys::open_own`): the login screen's copy runs as root.
     if let Ok(mut t) = crate::sys::open_own(&f, false)
-        && t.metadata().is_ok_and(|m| m.len() > VISITS_MOST)
+        && let Some(len) = t.metadata().ok().map(|m| m.len()).filter(|n| *n > VISITS_MOST)
+        && let Some(text) = newest_part(&mut t, len)
     {
-        // (No more than a record that size holds: root's at the login screen is the person's file.)
-        let mut text = String::new();
-        if (&mut t).take(VISITS_MOST * 4).read_to_string(&mut text).is_ok() {
-            let _ = crate::sys::write_whole(&f, newer_half(&text).as_bytes(), true, false);
+        let mut kept = newer_half(&text);
+        while kept.len() as u64 > VISITS_MOST {
+            kept = newer_half(kept);
         }
+        let _ = crate::sys::write_whole(&f, kept.as_bytes(), true, false);
     }
     if let Ok(mut out) = crate::sys::open_own(&f, true) {
         let _ = writeln!(out, "{v}");
@@ -274,7 +287,10 @@ impl Visit {
 pub fn visits(most: usize) -> Vec<Visit> {
     let mut out: Vec<Visit> = Vec::new();
     for f in visit_files() {
-        if let Ok(text) = std::fs::read_to_string(f) {
+        // (Its newest stretch only, however long it was made.)
+        if let Ok(mut t) = std::fs::File::open(f)
+            && let Some(text) = t.metadata().ok().and_then(|m| newest_part(&mut t, m.len()))
+        {
             read_visits(&text, &mut out);
         }
     }

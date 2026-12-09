@@ -116,6 +116,28 @@ fn the_record_is_cut_at_a_line() {
     assert_eq!(newer_half(""), "");
 }
 
+/// A record grown past what is read keeps its newest visits when cut, also cut inside a character.
+#[test]
+fn a_long_record_keeps_its_newest_visits() {
+    let f = std::env::temp_dir().join(format!("sshremote-visits-{}", std::process::id()));
+    let lines: String = (0..40_000).map(|i| format!("{{\"n\": {i}, \"how\": \"\u{d300} \u{d2f0}\u{cf13}\"}}\n")).collect();
+    let mut inside = false;
+    for pad in 0..40 {
+        let last = format!("{{\"pad\": \"{}\"}}\n", "x".repeat(pad));
+        let text = format!("{lines}{last}");
+        std::fs::write(&f, &text).unwrap();
+        let len = text.len() as u64;
+        assert!(len > 4 * VISITS_MOST);
+        inside |= !text.is_char_boundary((len - 4 * VISITS_MOST) as usize);
+        let rest = newest_part(&mut std::fs::File::open(&f).unwrap(), len).unwrap();
+        let kept = newer_half(&rest);
+        assert!(text.ends_with(kept) && kept.starts_with('{') && kept.ends_with(&last) && kept.contains("\"n\": 39999,"), "{pad}");
+        assert!((kept.len() as u64) < 4 * VISITS_MOST);
+    }
+    let _ = std::fs::remove_file(&f);
+    assert!(inside, "one cut fell inside a character");
+}
+
 #[test]
 fn id_lists_take_spaced_ids_and_stars() {
     assert_eq!(tidy_ids("123 456 789, 98765*"), "123456789, 98765*");

@@ -243,7 +243,8 @@ fn own_login_dir() -> Option<std::path::PathBuf> {
         static MADE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
         let dir = login_dir_of(person_uid()?, &person_token()?);
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        if made.as_ref() != Some(&dir) {
+        // (Made again should it have been taken away meanwhile.)
+        if made.as_ref() != Some(&dir) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             *made = make_login_dir(&dir).then(|| dir.clone());
         }
         made.clone()
@@ -320,9 +321,14 @@ fn read_lines(name: &str) -> Vec<String> {
         // (The person's file as itself, no link or pipe they put there, and not much of it.)
         let theirs = (|| {
             use std::io::Read;
-            let mut text = String::new();
-            crate::sys::open_own(&person_dir()?.join(name), false).ok()?.take(1 << 20).read_to_string(&mut text).ok()?;
-            Some(text)
+            let mut bytes = Vec::new();
+            crate::sys::open_own(&person_dir()?.join(name), false).ok()?.take((1 << 20) + 1).read_to_end(&mut bytes).ok()?;
+            // (Whole lines only, should it be longer.)
+            if bytes.len() > 1 << 20 {
+                bytes.truncate(1 << 20);
+                bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
         })()
         .unwrap_or_default();
         lines.extend(theirs.lines().filter(|l| !l.is_empty() && !masks.iter().any(|m| l.starts_with(&m[1..]))).map(str::to_string));
@@ -408,6 +414,8 @@ pub fn remove_settings(prefix: &str) {
             write_lines("settings.txt", &own);
         }
         *lines = read_lines("settings.txt");
+        // (Gone for this run even should it not be written.)
+        lines.retain(|l| !l.starts_with(prefix));
     });
 }
 
