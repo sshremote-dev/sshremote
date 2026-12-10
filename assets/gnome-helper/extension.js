@@ -23,6 +23,10 @@ const IFACE = `
     <method name="Activate">
       <arg type="t" direction="in" name="id"/>
     </method>
+    <method name="Pid">
+      <arg type="t" direction="in" name="id"/>
+      <arg type="i" direction="out" name="pid"/>
+    </method>
     <method name="Commit">
       <arg type="s" direction="in" name="text"/>
       <arg type="b" direction="out" name="done"/>
@@ -114,6 +118,11 @@ export default class DeskHelper extends Extension {
         const w = global.display.list_all_windows().find(x => x.get_id() === id);
         if (w)
             Main.activateWindow(w);
+    }
+
+    // The process a window belongs to (0 where it is gone), for the accessibility tree to find it by.
+    Pid(id) {
+        return this._window(id)?.get_pid() ?? 0;
     }
 
     _window(id) {

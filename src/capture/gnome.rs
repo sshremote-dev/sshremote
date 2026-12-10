@@ -111,10 +111,51 @@ pub struct Gnome {
     pace: Pace,
     /// What the stream read calls as something comes (`Capture::set_waker`).
     wake: super::Waker,
+    /// The times Mutter said the clipboard changed hands, counted from the first paste on; within,
+    /// None where it does not say.
+    owners: Option<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>>,
 }
 
 fn err(what: &str) -> impl Fn(zbus::Error) -> String + '_ {
     move |e| format!("GNOME {what} failed: {e}")
+}
+
+/// Counts Mutter's word that the clipboard changed hands, which it gives once the session takes part
+/// in the clipboard; None where it does not.
+fn count_owners(session: &Proxy<'static>) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    let mut said = zbus::block_on(async {
+        let said = session.receive_all_signals().await.ok()?;
+        session.call::<_, _, ()>("EnableClipboard", &(HashMap::<&str, Variant>::new(),)).await.ok()?;
+        Some(said)
+    })?;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = std::sync::Arc::downgrade(&count);
+    std::thread::Builder::new()
+        .name("clipboard owners".into())
+        .spawn(move || {
+            // Until the session ends (stopped as the capture goes) or nothing counts any more.
+            zbus::block_on(async {
+                while let Some(m) = said.next().await {
+                    let Some(count) = counted.upgrade() else { break };
+                    match m.header().member().map(|n| n.as_str()) {
+                        Some("SelectionOwnerChanged") => {
+                            count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        Some("Closed") => break,
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .ok()?;
+    // (Mutter tells of the owner there is as it starts to: that word is let come first, so it is
+    // not taken for a paste's.)
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while count.load(std::sync::atomic::Ordering::Acquire) == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    Some(count)
 }
 
 /// A stream's first frame, from the reader that will read the rest.
@@ -397,6 +438,7 @@ impl Gnome {
             last_typed: None,
             pace,
             wake: Default::default(),
+            owners: None,
         })
     }
 
@@ -1049,6 +1091,12 @@ impl Capture for Gnome {
         Ok(())
     }
 
+    fn window_pid(&self, id: u64) -> Option<u32> {
+        // (A helper from before it said so answers nothing.)
+        let pid: i32 = zbus::block_on(self.helper().ok()?.call("Pid", &(id,))).ok()?;
+        u32::try_from(pid).ok().filter(|p| *p != 0)
+    }
+
     fn windows(&self) -> Result<Vec<WindowInfo>, String> {
         let list = self.helper_list()?;
         Ok(list
@@ -1300,6 +1348,11 @@ impl Capture for Gnome {
         let done = given == super::ibus::Given::Typed || self.helper_commit(text);
         self.last_typed = Some((true, std::time::Instant::now()));
         done
+    }
+
+    fn clipboard_changes(&mut self) -> Option<u64> {
+        let count = self.owners.get_or_insert_with(|| count_owners(&self.session)).as_ref()?;
+        Some(count.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn pastes_with_shift(&self) -> bool {

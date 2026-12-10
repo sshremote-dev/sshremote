@@ -547,6 +547,39 @@ fn raise(pid: i32, id: Option<u32>) {
     }
 }
 
+/// The ordinary windows on screen, topmost first, this process's left out: number, process,
+/// program and title (for the accessibility tree).
+pub(crate) fn screen_windows() -> Vec<(u32, i32, String, String)> {
+    let me = std::process::id() as i32;
+    listed(None)
+        .into_iter()
+        .filter(|w| w.layer == 0 && w.pid != me && w.rect.size.width >= 40.0 && w.rect.size.height >= 40.0)
+        .map(|w| (w.id, w.pid, w.app, w.title))
+        .collect()
+}
+
+/// The process window `id` belongs to.
+pub(crate) fn owner_of(id: u32) -> Option<i32> {
+    listed(Some(id)).into_iter().find(|w| w.id == id).map(|w| w.pid)
+}
+
+/// Brings window `id` of process `pid` to the front.
+pub(crate) fn raise_window(pid: i32, id: u32) {
+    raise(pid, Some(id));
+}
+
+/// Brings the topmost window not among `before` to the front (a program just started, which
+/// macOS leaves behind the one in front when a background process starts it); whether there was one.
+pub(crate) fn raise_new(before: &[u32]) -> bool {
+    match screen_windows().into_iter().find(|w| !before.contains(&w.0)) {
+        Some(w) => {
+            raise(w.1, Some(w.0));
+            true
+        }
+        None => false,
+    }
+}
+
 /// A window as the window server lists it: its number, its program's process and name, its
 /// title, its layer (0 for ordinary windows) and where it is, in points.
 #[derive(Clone, Debug)]
@@ -1396,6 +1429,10 @@ impl Capture for Mac {
         ((a.at.0 * a.pixels.0 as f64 / a.points.0) as i32, (a.at.1 * a.pixels.1 as f64 / a.points.1) as i32)
     }
 
+    fn pixels_per_point(&self) -> f64 {
+        self.area.pixels.0 as f64 / self.area.points.0
+    }
+
     fn focused(&self) -> Option<(u64, (i32, i32))> {
         let me = std::process::id() as i32;
         let w = listed(None).into_iter().find(|w| w.layer == 0 && w.pid != me && w.rect.size.width >= 40.0 && w.rect.size.height >= 40.0)?;
@@ -1466,6 +1503,10 @@ impl Capture for Mac {
             Scope::Window { id, .. } => Some(id as u64),
             _ => None,
         }
+    }
+
+    fn shared_pid(&self) -> Option<u32> {
+        self.scope.pid().and_then(|p| u32::try_from(p).ok())
     }
 
     fn shared_app(&self) -> Option<String> {

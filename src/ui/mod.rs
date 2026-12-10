@@ -1,14 +1,14 @@
 //! The window in front as a short list of elements an AI agent can read and
-//! operate by number (accessibility: UI Automation on Windows, AT-SPI on Linux),
-//! so it needs a screenshot only for what has no text.
-// None of it reads macOS's yet.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+//! operate by number (accessibility: UI Automation on Windows, AT-SPI on Linux,
+//! the Accessibility API on macOS), so it needs a screenshot only for what has no text.
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use crate::proto::UiAction;
 
 #[cfg(target_os = "linux")]
 mod atspi;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(target_os = "linux")]
 pub mod raise;
 #[cfg(windows)]
@@ -16,21 +16,27 @@ mod win;
 
 #[cfg(target_os = "linux")]
 pub use atspi::Ui;
+#[cfg(target_os = "macos")]
+pub use mac::Ui;
 #[cfg(windows)]
 pub use win::Ui;
 
-/// What is shared, as the capture knows it (Windows); GNOME pins its own when sharing starts.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// What is shared, as the capture knows it (Windows, macOS); GNOME pins its own when sharing
+/// starts. `pid`: the shared program's process (macOS); `scale`: captured pixels to a point of
+/// the desktop's coordinates.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub struct Scope {
     pub window: Option<u64>,
     pub app: Option<String>,
+    pub pid: Option<u32>,
+    pub scale: f64,
 }
 
 /// What the agent still has to do after the accessibility side did its part.
 pub enum Outcome {
     Done(String),
     /// Click with the pointer at captured pixels (button 1 left, 3 right).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     ClickAt {
         x: f64,
         y: f64,
@@ -81,15 +87,15 @@ pub fn clip(s: &str, n: usize) -> String {
     if one.chars().count() <= n { one } else { format!("{}...", one.chars().take(n).collect::<String>()) }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct Ui;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl Ui {
     pub fn new() -> Self {
         Ui
     }
-    pub fn pin(&mut self, _: u8) {}
+    pub fn pin(&mut self, _: u8, _: Option<u32>, _: Option<&str>) {}
     pub fn state(&mut self, _: (i32, i32), _: (usize, usize), _: &Scope, _: bool, _: usize) -> crate::proto::ToClient {
         crate::proto::ToClient::UiTree {
             title: String::new(),

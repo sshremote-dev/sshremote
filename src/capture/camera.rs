@@ -173,8 +173,14 @@ impl Capture for WithCameras {
     fn origin(&self) -> (i32, i32) {
         self.now().origin()
     }
+    fn pixels_per_point(&self) -> f64 {
+        self.now().pixels_per_point()
+    }
     fn shared_window(&self) -> Option<u64> {
         if self.cam.is_some() { None } else { self.screen.shared_window() }
+    }
+    fn shared_pid(&self) -> Option<u32> {
+        if self.cam.is_some() { None } else { self.screen.shared_pid() }
     }
     fn screen_id(&self) -> Option<String> {
         if self.cam.is_some() { None } else { self.screen.screen_id() }
@@ -256,6 +262,12 @@ impl Capture for WithCameras {
     }
     fn pastes_with_shift(&self) -> bool {
         self.now().pastes_with_shift()
+    }
+    fn clipboard_changes(&mut self) -> Option<u64> {
+        self.screen.clipboard_changes()
+    }
+    fn window_pid(&self, id: u64) -> Option<u32> {
+        self.screen.window_pid(id)
     }
     fn shortcut_key(&self) -> u32 {
         self.screen.shortcut_key()

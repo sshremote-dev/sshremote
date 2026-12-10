@@ -430,7 +430,80 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::App;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// Where programs are installed: everyone's, the system's own, then the person's.
+    fn roots() -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> =
+            ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities"].iter().map(PathBuf::from).collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            out.push(PathBuf::from(home).join("Applications"));
+        }
+        out
+    }
+
+    pub fn list() -> Vec<App> {
+        let mut out = Vec::new();
+        for root in roots() {
+            for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "app") {
+                    let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    out.push(App { id: p.display().to_string(), name, detail: root.display().to_string() });
+                }
+            }
+        }
+        out
+    }
+
+    /// `open ARGS`: Launch Services starts the program (or brings it forward) in the person's session.
+    fn open_with(args: &[&str]) -> Result<(), String> {
+        let out = Command::new("/usr/bin/open").args(args).stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    }
+
+    pub fn start_app(id: &str, _: bool) -> Result<String, String> {
+        // Only a program the list gave: a viewer cannot name any file this way.
+        let app = list().into_iter().find(|a| a.id == id).ok_or_else(|| crate::lang::fill(n!("{} is not there"), &[&id]))?;
+        open_with(&["-a", id])?;
+        Ok(app.name)
+    }
+
+    pub fn run(command: &str, _: bool) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        // (A group of its own: it outlives the agent that started it.)
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", command])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // Reaped on a thread of its own, so it leaves no zombie behind.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    pub fn open(what: &str, _: bool) -> Result<(), String> {
+        let what = match what.strip_prefix("~/") {
+            Some(rest) => std::env::var("HOME").map(|h| format!("{h}/{rest}")).unwrap_or_else(|_| what.to_string()),
+            None => what.to_string(),
+        };
+        if !what.contains("://") && !Path::new(&what).exists() {
+            return Err(crate::lang::fill(n!("{} is not there"), &[&what]));
+        }
+        open_with(&[&what])
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod imp {
     use super::App;
     pub fn list() -> Vec<App> {

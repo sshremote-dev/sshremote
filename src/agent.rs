@@ -1502,6 +1502,7 @@ fn serve_with(
                         && let Ok(text) = cap.share(crate::capture::Share::Screen)
                     {
                         send(enc, &ToClient::Sharing { kind: 0, text }).map_err(io_err)?;
+                        ui.pin(0, None, None);
                     }
                     send(enc, &modes(cap.as_ref(), screens)).map_err(io_err)?;
                     resized!();
@@ -1575,7 +1576,7 @@ fn serve_with(
                     send(enc, &m).map_err(io_err)?;
                 }
                 ToAgent::UiState { text, max } => {
-                    let scope = crate::ui::Scope { window: cap.shared_window(), app: cap.shared_app() };
+                    let scope = crate::ui::Scope { window: cap.shared_window(), app: cap.shared_app(), pid: cap.shared_pid(), scale: cap.pixels_per_point() };
                     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                     let mut tree = ui.state(cap.origin(), cap.desktop_size(), &scope, text, max.max(1) as usize);
                     // Accessibility lists panels, the desktop's background and a panel's own pop-ups
@@ -1663,10 +1664,11 @@ fn serve_with(
                 },
                 ToAgent::Share(scope) => {
                     let kind = scope.to_wire().0;
+                    let (pid, title) = shared_window(cap.as_ref(), scope);
                     match cap.share(scope) {
                         Ok(text) => {
                             send(enc, &ToClient::Sharing { kind, text }).map_err(io_err)?;
-                            ui.pin(kind);
+                            ui.pin(kind, pid, title.as_deref());
                             resized!();
                         }
                         Err(e) => send(enc, &ToClient::Notice(crate::lang::fill(n!("Sharing: {}"), &[&e]))).map_err(io_err)?,
@@ -1681,18 +1683,27 @@ fn serve_with(
             && l.looked.elapsed() >= Duration::from_millis(300)
         {
             l.looked = Instant::now();
-            let found = l.window(cap.as_ref());
+            let found = if l.unlisted.is_none() { l.window(cap.as_ref()) } else { None };
             let late = l.since.elapsed() > Duration::from_secs(20);
-            if found.is_some() || late {
+            // Where windows cannot be listed it is said once the program had a moment to show.
+            if l.unlisted.is_some() && l.since.elapsed() >= Duration::from_secs(3) {
+                let e = l.unlisted.take().expect("checked");
+                // In front at least, where it cannot be shown alone.
+                #[cfg(target_os = "macos")]
+                crate::capture::raise_new(&l.on_screen);
+                launching = None;
+                send(enc, &ToClient::Launched { ok: true, text: crate::lang::fill(n!("{} opened; it cannot be shown alone here ({})"), &[&e.0, &e.1]) }).map_err(io_err)?;
+            } else if l.unlisted.is_none() && (found.is_some() || late) {
                 let l = launching.take().expect("checked");
                 // Its windows; File Explorer's own window alone (its program is the shell, with the
                 // person's other folders open).
                 let share = found.map(|(w, app)| if app.eq_ignore_ascii_case("explorer") { crate::shared::Share::Window(w) } else { crate::shared::Share::App(w) });
+                let (pid, title) = share.map_or((None, None), |s| shared_window(cap.as_ref(), s));
                 let reply = match share.map(|s| cap.share(s).map(|t| (s, t))) {
                     Some(Ok((s, text))) => {
                         let kind = s.to_wire().0;
                         send(enc, &ToClient::Sharing { kind, text }).map_err(io_err)?;
-                        ui.pin(kind);
+                        ui.pin(kind, pid, title.as_deref());
                         resized!();
                         ToClient::Launched { ok: true, text: crate::lang::fill(n!("{} opened, shown alone"), &[&l.what]) }
                     }
@@ -1872,7 +1883,7 @@ fn serve_with(
         match cap.poll_share() {
             Some(Ok((kind, text))) => {
                 send(enc, &ToClient::Sharing { kind, text }).map_err(io_err)?;
-                ui.pin(kind);
+                ui.pin(kind, None, None);
             }
             Some(Err(e)) => send(enc, &ToClient::Notice(crate::lang::fill(n!("Sharing: {}"), &[&e]))).map_err(io_err)?,
             None => {}
@@ -2279,6 +2290,11 @@ struct Launching {
     before: std::collections::HashSet<u64>,
     /// Its program's name, to know it by when it opened no new window (one already running).
     name: String,
+    /// What it is and why no window can be shown alone here, where windows cannot be listed.
+    unlisted: Option<(String, String)>,
+    /// The windows on a Mac's screen before it started (listed there however it draws).
+    #[cfg(target_os = "macos")]
+    on_screen: Vec<u32>,
     /// What the viewer is told it is.
     what: String,
     since: Instant,
@@ -2299,10 +2315,23 @@ fn starting(backend: &str) -> &str {
 impl Launching {
     /// Starts it, with the windows there before it so its own is the one that is new.
     fn start(cap: &dyn capture::Capture, kind: u8, text: &str) -> Result<Launching, String> {
-        let before = cap.windows().map(|l| l.iter().map(|w| w.id).collect()).unwrap_or_default();
+        let listed = cap.windows();
+        #[cfg(target_os = "macos")]
+        let on_screen = crate::capture::screen_windows().into_iter().map(|w| w.0).collect();
+        let before = listed.as_ref().map(|l| l.iter().map(|w| w.id).collect()).unwrap_or_default();
         let name = crate::apps::launch(kind, text)?;
         let what = if name.is_empty() { text.trim().to_string() } else { name.clone() };
-        Ok(Launching { before, name, what, since: Instant::now(), looked: Instant::now() })
+        let unlisted = listed.err().map(|e| (what.clone(), e));
+        Ok(Launching {
+            before,
+            name,
+            what,
+            unlisted,
+            #[cfg(target_os = "macos")]
+            on_screen,
+            since: Instant::now(),
+            looked: Instant::now(),
+        })
     }
 
     /// Its window and program: the first window that is new, or (after a few seconds) the
@@ -2462,21 +2491,68 @@ fn put_run(run: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut
     paste(typed, clip, cap);
 }
 
-/// How long a staged paste waits for its keys (without it, half of mixed texts pasted the one before under load).
+/// The process and title of the window a share names, as the capture knows them (for the
+/// accessibility tree to keep to it on Linux).
+fn shared_window(cap: &dyn capture::Capture, share: crate::shared::Share) -> (Option<u32>, Option<String>) {
+    let (crate::shared::Share::Window(id) | crate::shared::Share::App(id)) = share else { return (None, None) };
+    if !cfg!(target_os = "linux") {
+        return (None, None);
+    }
+    let title = cap.windows().ok().and_then(|l| l.into_iter().find(|w| w.id == id)).map(|w| w.title);
+    (cap.window_pid(id), title)
+}
+
+/// How long a staged paste waits for its keys where the desktop does not say it took it (without
+/// it, half of mixed texts pasted the one before under load).
 const PASTE_SETTLE: Duration = Duration::from_millis(120);
+/// The longest a paste waits for the desktop to say so.
+const PASTE_SAID: Duration = Duration::from_millis(600);
+/// How long the desktop's word of a clipboard put back may still be on its way.
+const PASTE_LATE: Duration = Duration::from_millis(300);
 
 /// Pastes text no key there makes, through the clipboard.
 fn put_in(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
     if pending.is_empty() {
         return;
     }
+    // (A desktop that did not say so three times running is not waited for, for a minute: the
+    // fixed wait meanwhile.)
+    static UNSAID: std::sync::Mutex<(u32, Option<Instant>)> = std::sync::Mutex::new((0, None));
+    let quiet = {
+        let mut u = UNSAID.lock().unwrap_or_else(|e| e.into_inner());
+        if u.1.is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
+            *u = (0, None);
+        }
+        u.0 >= 3
+    };
+    let said = cap.clipboard_changes().is_some() && !quiet;
+    // Any change of owner ends the wait: nothing is put back meanwhile, and the word of one put back
+    // just now is let come first.
+    if said && let Some(at) = clip.hold_restore() {
+        thread::sleep(PASTE_LATE.saturating_sub(at.elapsed()));
+    }
+    let before = cap.clipboard_changes().filter(|_| said);
     if !clip.stage_paste(std::mem::take(pending)) {
         report(Err("text outside the keyboard layout needs the clipboard, which is unavailable".into()));
         return;
     }
     // GNOME takes the X clipboard into Wayland's a moment later: at once, Ctrl+V pastes the one before.
-    if cap.name() == "gnome" {
-        thread::sleep(PASTE_SETTLE);
+    match before {
+        Some(n) => {
+            let until = Instant::now() + PASTE_SAID;
+            let mut late = false;
+            while cap.clipboard_changes().is_some_and(|c| c <= n) {
+                if Instant::now() >= until {
+                    late = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut u = UNSAID.lock().unwrap_or_else(|e| e.into_inner());
+            *u = if late { (u.0 + 1, Some(Instant::now())) } else { (0, None) };
+        }
+        None if cap.name() == "gnome" => thread::sleep(PASTE_SETTLE),
+        None => {}
     }
     if cap.pastes_with_shift() {
         let (c, s, v) = (xk::CONTROL_L, xk::SHIFT_L, 'v' as u32);

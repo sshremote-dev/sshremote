@@ -48,6 +48,8 @@ pub(crate) mod macprivacy;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::outside_the_login_window;
 #[cfg(target_os = "macos")]
+pub(crate) use mac::{owner_of, raise_new, raise_window, screen_windows};
+#[cfg(target_os = "macos")]
 pub(crate) use mac::sound as mac_sound;
 #[cfg(target_os = "linux")]
 mod pace;
@@ -199,12 +201,20 @@ pub trait Capture {
     fn origin(&self) -> (i32, i32) {
         (0, 0)
     }
+    /// Captured pixels to a point of the desktop's own coordinates (2 on a Mac's Retina display).
+    fn pixels_per_point(&self) -> f64 {
+        1.0
+    }
     /// The shared window, if one is shared on its own (an id as in `WindowInfo`).
     fn shared_window(&self) -> Option<u64> {
         None
     }
     /// The shared program's file, if a whole program is shared (Windows).
     fn shared_app(&self) -> Option<String> {
+        None
+    }
+    /// The shared window's or program's process, where the capture knows it (macOS).
+    fn shared_pid(&self) -> Option<u32> {
         None
     }
     fn set_target(&mut self, w: usize, h: usize) -> Result<(), String>;
@@ -264,6 +274,17 @@ pub trait Capture {
     /// where the backend can tell.
     fn pastes_with_shift(&self) -> bool {
         false
+    }
+
+    /// The process window `id` (of `windows`) belongs to, where the desktop says (Linux).
+    fn window_pid(&self, _id: u64) -> Option<u32> {
+        None
+    }
+
+    /// How many times the desktop's clipboard has changed hands, where the desktop says (GNOME):
+    /// what a paste waits on before its keys.
+    fn clipboard_changes(&mut self) -> Option<u64> {
+        None
     }
 }
 

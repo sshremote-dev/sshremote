@@ -22,6 +22,8 @@ enum Req {
     Files(Vec<PathBuf>, Sender<bool>),
     /// Puts a picture (PNG) on the clipboard; true once it is there.
     Image(Vec<u8>, Sender<bool>),
+    /// Holds off putting back what a paste replaced (another paste comes); when it last was.
+    Hold(Sender<Option<std::time::Instant>>),
 }
 
 /// A copied picture larger than this, as PNG, does not go over by itself (it would hold up the
@@ -227,6 +229,7 @@ impl Clip {
             let mut seen_seq = 0u32;
             // Text put there only to be pasted, what to put back afterwards, and when.
             let mut restore: Option<(Before, (usize, u64), std::time::Instant)> = None;
+            let mut restored: Option<std::time::Instant> = None;
             loop {
                 // Requests fall through too, so a steady stream of them cannot hold off the restore.
                 match incoming.recv_timeout(POLL) {
@@ -242,6 +245,12 @@ impl Clip {
                             last = Some(mark_files(&paths));
                         }
                         let _ = done.send(ok);
+                    }
+                    Ok(Req::Hold(done)) => {
+                        if let Some(r) = restore.as_mut() {
+                            r.2 = std::time::Instant::now();
+                        }
+                        let _ = done.send(restored);
                     }
                     Ok(Req::Image(png, done)) => {
                         let ok = match from_png(&png) {
@@ -283,6 +292,7 @@ impl Clip {
                     if board.get_text().ok().is_some_and(|t| mark(&t) == pasted) {
                         let put = before.put_back(&mut board);
                         last = put.map(|t| mark(&t)).or(last);
+                        restored = Some(std::time::Instant::now());
                     }
                 }
                 // Windows counts each change of the clipboard: nothing is read until it changes.
@@ -380,6 +390,14 @@ impl Clip {
     pub fn set_image(&mut self, png: Vec<u8>) -> bool {
         let (tx, rx) = mpsc::channel();
         self.to_board.send(Req::Image(png, tx)).is_ok() && rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+    }
+
+    /// Holds off putting back what a paste replaced, as another paste is coming; when the clipboard
+    /// was last put back.
+    pub fn hold_restore(&mut self) -> Option<std::time::Instant> {
+        let (tx, rx) = mpsc::channel();
+        self.to_board.send(Req::Hold(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
     }
 
     /// Puts text on the clipboard for a paste; true once it is there.

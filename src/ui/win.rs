@@ -60,7 +60,10 @@ impl Ui {
     }
 
     /// Windows knows what is shared from the capture; nothing to remember here.
-    pub fn pin(&mut self, _: u8) {}
+    /// Windows knows what is shared from the capture: numbers from a listing before go.
+    pub fn pin(&mut self, _: u8, _: Option<u32>, _: Option<&str>) {
+        self.elems.clear();
+    }
 
     /// The window to list: the shared one, the shared program's front window, or the one in front.
     fn target(scope: &Scope) -> HWND {
@@ -115,7 +118,7 @@ impl Ui {
         };
         self.size = size;
         self.scoped = (scope.window.is_some() || scope.app.is_some())
-            .then(|| Scope { window: scope.window, app: scope.app.clone() });
+            .then(|| Scope { window: scope.window, app: scope.app.clone(), pid: scope.pid, scale: scope.scale });
         let (elems, more, note) = match self.list(hwnd, origin, text, max) {
             Ok((e, m)) => (e, m, String::new()),
             Err(e) => (Vec::new(), 0, e),

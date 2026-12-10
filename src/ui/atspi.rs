@@ -87,9 +87,13 @@ impl Ui {
         Ui { conn: None, elems: Vec::new(), windows: Vec::new(), enabled: false, pinned: None, raised: None }
     }
 
-    /// Follows what is shared: 1 and 3 a window, 2 and 4 a program, 0 the whole screen.
-    pub fn pin(&mut self, kind: u8) {
+    /// Follows what is shared: 1 and 3 a window, 2 and 4 a program, 0 the whole screen; the shared
+    /// window's process and title where the capture knows them.
+    pub fn pin(&mut self, kind: u8, pid: Option<u32>, title: Option<&str>) {
         self.pinned = None;
+        // (Numbers from a listing before are not the shared window's.)
+        self.elems.clear();
+        self.windows.clear();
         if kind == 0 {
             return;
         }
@@ -97,6 +101,19 @@ impl Ui {
         let root: Ref =
             ("org.a11y.atspi.Registry".into(), OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root").unwrap());
         self.pinned = zbus::block_on(async {
+            // Its program by its process, and in it the window by its title or focus; a process number
+            // from elsewhere (another host's X client, a sandbox) names another program, which the
+            // title tells.
+            if let Some(app) = match pid {
+                Some(pid) => Self::app_of(&conn, &root, pid).await,
+                None => None,
+            } {
+                let (window, named, frames) = Self::window_in(&conn, &app, title).await;
+                // (With no title to tell, one window of several is not taken for the shared one.)
+                if named || title.is_none_or(str::is_empty) && (!matches!(kind, 1 | 3) || frames == 1) {
+                    return Some((app, if matches!(kind, 1 | 3) { window } else { None }));
+                }
+            }
             for app in Self::children(&conn, &root).await {
                 for frame in Self::children(&conn, &app).await {
                     if Self::states(&conn, &frame).await & ACTIVE != 0 && Self::holds_something(&conn, &frame).await {
@@ -154,6 +171,46 @@ impl Ui {
     async fn states(conn: &Connection, r: &Ref) -> u64 {
         let s: Vec<u32> = Self::ask(conn, r, ACC, "GetState", &()).await.unwrap_or_default();
         s.first().copied().unwrap_or(0) as u64 | (s.get(1).copied().unwrap_or(0) as u64) << 32
+    }
+
+    /// The application of process `pid` (asked of the bus, which answers for each one at once).
+    async fn app_of(conn: &Connection, root: &Ref, pid: u32) -> Option<Ref> {
+        let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+        for app in Self::children(conn, root).await {
+            let Ok(name) = zbus::names::BusName::try_from(app.0.as_str()) else { continue };
+            if dbus.get_connection_unix_process_id(name).await.ok() == Some(pid) {
+                return Some(app);
+            }
+        }
+        None
+    }
+
+    /// A program's window: the one with the shared window's title (of several, the one with the
+    /// focus), else the one with the focus, else the first shown; a window always, where it has one;
+    /// whether one had the title, and how many windows it has.
+    async fn window_in(conn: &Connection, app: &Ref, title: Option<&str>) -> (Option<Ref>, bool, usize) {
+        let (mut named, mut active, mut shown, mut any) = (Vec::new(), None, None, None);
+        let frames = Self::children(conn, app).await;
+        let count = frames.len();
+        for frame in frames {
+            let st = Self::states(conn, &frame).await;
+            let is_active = st & ACTIVE != 0;
+            if let Some(t) = title.filter(|t| !t.is_empty())
+                && Self::name(conn, &frame).await == t
+            {
+                named.push((frame.clone(), is_active));
+            }
+            if is_active && active.is_none() {
+                active = Some(frame.clone());
+            }
+            if st & SHOWING != 0 && shown.is_none() {
+                shown = Some(frame.clone());
+            }
+            any.get_or_insert(frame);
+        }
+        let found = !named.is_empty();
+        let named = named.iter().find(|(_, a)| *a).or(named.first()).map(|(f, _)| f.clone());
+        (named.or(active).or(shown).or(any), found, count)
     }
 
     /// Whether `app` is one of this program's connection notices (`--chat-window`), by its process.

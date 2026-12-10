@@ -159,6 +159,7 @@ x11rb::atom_manager! {
         _NET_CLIENT_LIST_STACKING,
         _NET_ACTIVE_WINDOW,
         _NET_WM_NAME,
+        _NET_WM_PID,
         _NET_FRAME_EXTENTS,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DOCK,
@@ -562,6 +563,11 @@ impl Capture for X11 {
         (self.scope, self.shown) = (Scope::Screen, None);
         (self.dirty, self.clean) = (true, None);
         Ok(())
+    }
+
+    fn window_pid(&self, id: u64) -> Option<u32> {
+        let id = u32::try_from(id).ok()?;
+        self.property(id, self.atoms._NET_WM_PID, xproto::AtomEnum::CARDINAL.into())?.value32()?.next().filter(|p| *p != 0)
     }
 
     fn windows(&self) -> Result<Vec<WindowInfo>, String> {
