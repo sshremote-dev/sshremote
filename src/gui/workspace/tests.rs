@@ -1681,3 +1681,89 @@ fn all_screens_open_side_by_side_in_the_tab() {
     assert!(h.w.full.on && h.w.zoom.is_none(), "full screen keeps both");
     h.w.close_all();
 }
+
+/// A pane whose connection is lost asks over itself only: the pane beside it takes clicks and
+/// keys, in a window and in full screen, and Close takes the lost one alone.
+#[test]
+fn a_lost_pane_asks_over_itself_only() {
+    let mut h = Harness::new();
+    let profile = crate::termwin::local_profiles().into_iter().next().unwrap();
+    let shell = |profile: crate::termwin::Profile| Launch::Shell { label: "s".into(), profile, target: Target::Local { capture: "synthetic".into() }, ssh_cmd: None };
+    h.w.add(shell(profile.clone()), Place::Tab, PaneStart::default());
+    let lost = h.w.tabs[0].active;
+    h.w.add(shell(profile), Place::Split { below: false }, PaneStart::default());
+    let beside = h.w.tabs[0].active;
+    h.frame(Vec::new());
+    let i = h.w.index(lost).unwrap();
+    h.w.panes[i].label = "far".into();
+    let mut d = Down::new(true, "connection reset".into());
+    d.next = Instant::now() + std::time::Duration::from_secs(3600);
+    h.w.panes[i].state = State::Down(d);
+    let keys_on = |h: &Harness| {
+        let i = h.w.index(beside).unwrap();
+        matches!(&h.w.panes[i].state, State::Shell(t) if t.keys_on)
+    };
+    let left = |h: &Harness| {
+        let a = h.w.panes_area;
+        Rect::from_min_max(a.min, Pos2::new(a.center().x, a.max.y))
+    };
+    let right_middle = |h: &Harness| {
+        let a = h.w.panes_area;
+        Pos2::new(a.center().x + a.width() / 4.0, a.center().y)
+    };
+    for full in [false, true] {
+        if full {
+            h.frame(vec![Event::Key { key: egui::Key::F11, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            assert!(h.w.full.on, "full screen");
+            assert_eq!(h.w.zoom, None, "both panes still shown");
+        }
+        // Connecting again: the spinner's card is in the lost pane.
+        let i = h.w.index(lost).unwrap();
+        if let State::Down(d) = &mut h.w.panes[i].state {
+            d.given_up = false;
+        }
+        h.frame(Vec::new());
+        let says = h.snap.find("Connection to far lost");
+        assert!(!says.is_empty(), "connecting again is said");
+        assert!(says.iter().all(|r| left(&h).contains_rect(*r)), "said in the lost pane only: {says:?} in {:?}", left(&h));
+        h.click_at(right_middle(&h), PointerButton::Primary);
+        assert_eq!(h.w.tabs[0].active, beside, "the pane beside takes the click");
+        assert!(keys_on(&h), "and the keys");
+        // Given up: Reconnect and Close, still in the lost pane only.
+        let i = h.w.index(lost).unwrap();
+        if let State::Down(d) = &mut h.w.panes[i].state {
+            d.given_up = true;
+        }
+        h.frame(Vec::new());
+        for what in ["The connection to far was lost", "Reconnect", "Close"] {
+            let at = h.snap.find(what);
+            assert!(!at.is_empty(), "{what} is offered");
+            assert!(at.iter().all(|r| left(&h).contains_rect(*r)), "{what} in the lost pane only: {at:?} in {:?}", left(&h));
+        }
+        h.click_at(right_middle(&h), PointerButton::Primary);
+        assert_eq!(h.w.tabs[0].active, beside);
+        assert!(keys_on(&h), "the pane beside keeps the keys");
+    }
+    // Full screen zoomed on the lost pane (as on a screen it showed): the keys that undo the zoom
+    // and leave full screen still work, and the pane beside shows again.
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.w.set_zoom(Some(lost));
+    h.w.full.zoomed = Some(lost);
+    h.frame(Vec::new());
+    assert!(!h.snap.find("Reconnect").is_empty());
+    h.frame(vec![key(egui::Key::Enter, egui::Modifiers::CTRL | egui::Modifiers::SHIFT)]);
+    assert_eq!(h.w.zoom, None, "Ctrl+Shift+Enter shows both again");
+    h.w.set_zoom(Some(lost));
+    h.w.full.zoomed = Some(lost);
+    h.frame(vec![key(egui::Key::F11, egui::Modifiers::NONE)]);
+    assert!(!h.w.full.on, "F11 leaves full screen");
+    assert_eq!(h.w.zoom, None, "and its zoom");
+    h.frame(Vec::new());
+    // Close closes the lost pane alone; the one beside fills the tab.
+    let close = *h.snap.find("Close").iter().find(|r| left(&h).contains_rect(**r)).unwrap();
+    h.click_at(close.center(), PointerButton::Primary);
+    assert!(h.w.index(lost).is_none(), "the lost pane closed");
+    assert!(h.w.index(beside).is_some(), "the pane beside stays");
+    assert!(keys_on(&h));
+    h.w.close_all();
+}
