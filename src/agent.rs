@@ -2462,6 +2462,9 @@ fn put_run(run: &str, typed: &mut Typed, clip: &mut crate::clip::Clip, cap: &mut
     paste(typed, clip, cap);
 }
 
+/// How long a staged paste waits for its keys (without it, half of mixed texts pasted the one before under load).
+const PASTE_SETTLE: Duration = Duration::from_millis(120);
+
 /// Pastes text no key there makes, through the clipboard.
 fn put_in(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capture::Capture) {
     if pending.is_empty() {
@@ -2470,6 +2473,10 @@ fn put_in(pending: &mut String, clip: &mut crate::clip::Clip, cap: &mut dyn capt
     if !clip.stage_paste(std::mem::take(pending)) {
         report(Err("text outside the keyboard layout needs the clipboard, which is unavailable".into()));
         return;
+    }
+    // GNOME takes the X clipboard into Wayland's a moment later: at once, Ctrl+V pastes the one before.
+    if cap.name() == "gnome" {
+        thread::sleep(PASTE_SETTLE);
     }
     if cap.pastes_with_shift() {
         let (c, s, v) = (xk::CONTROL_L, xk::SHIFT_L, 'v' as u32);

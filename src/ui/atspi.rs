@@ -156,6 +156,17 @@ impl Ui {
         s.first().copied().unwrap_or(0) as u64 | (s.get(1).copied().unwrap_or(0) as u64) << 32
     }
 
+    /// Whether `app` is one of this program's connection notices (`--chat-window`), by its process.
+    async fn own_notice(conn: &Connection, app: &Ref, name: &str) -> bool {
+        if !name.to_lowercase().contains("sshremote") {
+            return false;
+        }
+        let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else { return false };
+        let Ok(name) = zbus::names::BusName::try_from(app.0.as_str()) else { return false };
+        let Ok(pid) = dbus.get_connection_unix_process_id(name).await else { return false };
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"--chat-window"))
+    }
+
     /// Whether a window has anything in it: a window manager's own (Xfce's) can be the one marked
     /// active, empty, while the window really in front is not marked.
     async fn holds_something(conn: &Connection, r: &Ref) -> bool {
@@ -201,18 +212,21 @@ impl Ui {
         let pinned = self.pinned.clone();
         for app in Self::children(conn, &root).await {
             // The shell's own panels and overlays are not application windows.
-            if SHELLS.contains(&Self::name(conn, &app).await.as_str()) {
+            let name = Self::name(conn, &app).await;
+            if SHELLS.contains(&name.as_str()) {
                 continue;
             }
             // Sharing a program: only its windows.
             if pinned.as_ref().is_some_and(|p| p.0 != app) {
                 continue;
             }
+            // A connection notice: in front only when it has the focus, else no window to go to.
+            let notice = Self::own_notice(conn, &app, &name).await;
             for frame in Self::children(conn, &app).await {
                 let st = Self::states(conn, &frame).await;
                 if st & ACTIVE != 0 && active.is_none() && Self::holds_something(conn, &frame).await {
                     active = Some(frame.clone());
-                } else if st & SHOWING != 0 {
+                } else if st & SHOWING != 0 && !notice {
                     windows.push(frame);
                 }
             }
