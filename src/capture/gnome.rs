@@ -914,32 +914,149 @@ fn helper_files(major: u32) -> [(&'static str, String); 2] {
     [("metadata.json", format!("{m:#}\n")), ("extension.js", lines.join("\n"))]
 }
 
-/// The major version of the GNOME Shell running here (45 where it does not say).
-fn shell_major() -> u32 {
+/// GNOME Shell's major version, asked on `conn` (else the session's), or of its program.
+fn shell_said_on(conn: Option<&Connection>) -> Option<u32> {
     let version = zbus::block_on(async {
-        let conn = Connection::session().await.ok()?;
-        let p = Proxy::new(&conn, "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell").await.ok()?;
+        let own;
+        let conn = match conn {
+            Some(c) => c,
+            None => {
+                own = Connection::session().await.ok()?;
+                &own
+            }
+        };
+        let p = Proxy::new(conn, "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell").await.ok()?;
         p.get_property::<String>("ShellVersion").await.ok()
     });
-    version.and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or(45)
+    let major = |v: &str| v.split('.').next()?.parse::<u32>().ok();
+    version.as_deref().and_then(major).or_else(|| {
+        // "GNOME Shell 46.0", from a program that answers so.
+        let said = |exe: &std::path::Path| {
+            use std::io::Read;
+            let mut child = std::process::Command::new(exe)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            // Five seconds at most (a program that never answers is let go).
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(s)) => break s,
+                    Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            };
+            let mut text = String::new();
+            child.stdout.take()?.read_to_string(&mut text).ok()?;
+            if !status.success() {
+                return None;
+            }
+            text.split_whitespace().last().and_then(major)
+        };
+        // The program on the PATH, else the one running here (wherever it lives).
+        let running = || {
+            use std::os::unix::fs::MetadataExt;
+            let me = unsafe { libc::getuid() };
+            std::fs::read_dir("/proc").into_iter().flatten().flatten().find_map(|e| {
+                let mine = e.metadata().is_ok_and(|m| m.uid() == me);
+                let shell = std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "gnome-shell");
+                if mine && shell { std::fs::read_link(e.path().join("exe")).ok() } else { None }
+            })
+        };
+        said("gnome-shell".as_ref()).or_else(|| running().and_then(|exe| said(&exe))).or_else(|| said("/usr/bin/gnome-shell".as_ref()))
+    })
 }
 
-/// A helper installed by an older sshremote, or for another GNOME, is brought up to date, once per
-/// agent; GNOME loads the new files at the next login.
+fn shell_said() -> Option<u32> {
+    shell_said_on(None)
+}
+
+/// A helper installed by an older sshremote, or for another GNOME, is brought up to date (by the agent
+/// and the app, in the background); GNOME loads the new files at the next login.
 pub(super) fn update_helper() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let dir = helper_dir();
-        if !dir.join("extension.js").exists() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Never in the wrong form for an older GNOME: tried again now and then till the shell says which.
+    static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        if tried.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
             return;
         }
-        for (name, body) in helper_files(shell_major()) {
-            let path = dir.join(name);
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
-                let _ = std::fs::write(&path, body);
+        *tried = Some(std::time::Instant::now());
+    }
+    // Off the caller's way, one at a time; given up after 120 tries without the shell or five failed writes.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static UNSAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let started = std::thread::Builder::new().spawn(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let over = match shell_said() {
+            None => UNSAID.fetch_add(1, Relaxed) >= 120,
+            Some(major) => {
+                let dir = helper_dir();
+                !dir.join("extension.js").exists() || write_helper(&dir, major).is_ok() || FAILED.fetch_add(1, Relaxed) >= 4
+            }
+        };
+        if over {
+            DONE.store(true, Relaxed);
+        }
+        BUSY.store(false, Relaxed);
+    });
+    if started.is_err() {
+        BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The helper's files for GNOME Shell `major` put in `dir` (never over a newer sshremote's).
+fn write_helper(dir: &std::path::Path, major: u32) -> Result<(), String> {
+    let version = |m: &str| serde_json::from_str::<serde_json::Value>(m).ok().and_then(|v| v["version"].as_u64()).unwrap_or(0);
+    let [meta, script] = helper_files(major);
+    let mine = version(&meta.1);
+    let newer = || std::fs::read_to_string(dir.join("metadata.json")).is_ok_and(|m| version(&m) > mine);
+    if newer() {
+        return Ok(());
+    }
+    // What a writer killed midway left (another may be writing now: only old ones).
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > std::time::Duration::from_secs(60)));
+        if e.file_name().to_string_lossy().ends_with(".part") && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // Script first, version (metadata) last, each looked at again; twice, as an older writer may cut in.
+    for (name, body) in [script.clone(), meta.clone(), script, meta] {
+        let path = dir.join(name);
+        if newer() {
+            return Ok(());
+        }
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
+            if path.is_symlink() {
+                std::fs::write(&path, body).map_err(|e| format!("{name}: {e}"))?;
+                continue;
+            }
+            // Whole or not at all (the agent and the app may both write it).
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let part = dir.join(format!("{name}.{}-{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            if let Err(e) = std::fs::write(&part, body).and_then(|()| std::fs::rename(&part, &path)) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("{name}: {e}"));
             }
         }
-    });
+    }
+    Ok(())
 }
 
 /// Where the helper extension lives for this user.
@@ -1016,11 +1133,11 @@ impl Capture for Gnome {
     }
 
     fn install_helper(&mut self) -> Result<String, String> {
+        // The form depends on the shell (modules from 45 on): never guessed.
+        let major = shell_said_on(Some(&self.conn)).ok_or("GNOME Shell does not say its version")?;
         let dir = helper_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for (name, body) in helper_files(shell_major()) {
-            std::fs::write(dir.join(name), body).map_err(|e| format!("{name}: {e}"))?;
-        }
+        write_helper(&dir, major)?;
         // Enabled in the settings now; GNOME Shell on Wayland loads new extensions only at login.
         let get = |key: &str| {
             std::process::Command::new("gsettings")
@@ -1460,6 +1577,10 @@ mod tests {
         assert!(js.contains("class DeskHelper {") && js.ends_with("function init() {\n    return new DeskHelper();\n}\n"));
         let [(_, meta), (_, js)] = helper_files(46);
         assert_eq!(meta, include_str!("../../assets/gnome-helper/metadata.json"));
+        // A changed helper is a newer one: its version goes with its code.
+        let version = serde_json::from_str::<serde_json::Value>(&meta).unwrap()["version"].as_u64();
+        let hash = js.replace("\r\n", "\n").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        assert_eq!((version, hash), (Some(2), 0x21d658ea7fa6defa), "extension.js changed: raise \"version\" in metadata.json, then set both here");
         assert_eq!(js, include_str!("../../assets/gnome-helper/extension.js"));
     }
 

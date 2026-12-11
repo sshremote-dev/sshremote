@@ -219,7 +219,7 @@ impl Keep {
                 let by_name = || {
                     wins.iter().find(|w| {
                         let name = w.name.to_lowercase();
-                        w.pid != me && !held.contains(&w.id) && !wm.out_of_sight(w) && name.contains(&e.first) && !name.contains("ssh remote")
+                        w.pid != me && !held.contains(&w.id) && !wm.out_of_sight(w) && name.contains(&e.first) && !name.contains("ssh remote") && !name.starts_with(crate::chat::APP_ID) && !crate::chat::is_notice(w.pid)
                     })
                 };
                 if let Some(w) = wins.iter().find(|w| w.space == e.catch) {

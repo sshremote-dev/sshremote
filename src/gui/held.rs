@@ -442,18 +442,24 @@ mod imp {
             // The first wait with nothing caught, or with a window caught that is still hidden
             // while this one shows (a hidden window of its program's, made first; also while it is
             // being made ready, which waits on its program and may wait long for a helper's).
+            let takes = |x: &Wait| {
+                !x.before.contains(&hw)
+                    && match x.caught {
+                        None => true,
+                        Some(c) => shown && unsafe { IsWindowVisible(c.hwnd as HWND) } == 0,
+                    }
+            };
+            // Never this program's own nor its connection notice (looked up for a window taken only).
+            let wanted = watch().waits.iter().any(takes);
+            if !wanted || crate::capture::winlist::of_this_program(crate::capture::winlist::pid_of(h)) {
+                return;
+            }
             let (key, to, owner, old) = {
                 let mut w = watch();
                 if w.waits.iter().any(|x| x.caught.is_some_and(|c| c.hwnd == hw)) {
                     return;
                 }
-                let Some(x) = w.waits.iter_mut().find(|x| {
-                    !x.before.contains(&hw)
-                        && match x.caught {
-                            None => true,
-                            Some(c) => shown && unsafe { IsWindowVisible(c.hwnd as HWND) } == 0,
-                        }
-                }) else {
+                let Some(x) = w.waits.iter_mut().find(|x| takes(x)) else {
                     return;
                 };
                 let old = x.caught.replace(Caught { hwnd: hw, style: None, ready: false });
@@ -575,8 +581,7 @@ mod imp {
         /// topmost of the program started.
         fn find(&self) -> Option<(isize, bool)> {
             let list = winlist::shareable();
-            let mine = std::process::id();
-            let theirs = |id: u64| winlist::pid_of(id as HWND) != mine;
+            let theirs = |id: u64| !winlist::of_this_program(winlist::pid_of(id as HWND));
             // Not while the hook has one: it is shown when ready.
             if self.since.elapsed() < Duration::from_secs(2) && self.key.is_some() {
                 return None;
@@ -591,7 +596,7 @@ mod imp {
             list.iter()
                 .find(|w| {
                     let app = w.app.to_lowercase();
-                    theirs(w.id) && !app.is_empty() && (app.contains(&name) || name.contains(&app))
+                    !app.is_empty() && (app.contains(&name) || name.contains(&app)) && theirs(w.id)
                 })
                 .map(|w| (w.id as isize, false))
         }

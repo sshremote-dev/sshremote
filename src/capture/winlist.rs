@@ -67,6 +67,61 @@ pub fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
+/// Whether process `pid` is this one or this program's connection notice (`--chat-window`).
+pub fn of_this_program(pid: u32) -> bool {
+    static MINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if pid == std::process::id() {
+        return true;
+    }
+    let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    let mine = MINE.get_or_init(|| std::env::current_exe().map(|e| file(&e.to_string_lossy())).unwrap_or_default());
+    let theirs = file(&exe_of(pid));
+    !theirs.is_empty() && (theirs.starts_with("sshremote") || theirs == *mine) && command_line(pid).split_whitespace().any(|a| a == "--chat-window")
+}
+
+/// The command line of a process (Windows 8.1 and later), or "" when it cannot be read.
+fn command_line(pid: u32) -> String {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(h: windows_sys::Win32::Foundation::HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    // ProcessCommandLineInformation: a UNICODE_STRING (length in bytes, room, text) then its text.
+    const COMMAND_LINE: u32 = 60;
+    #[repr(C)]
+    struct Text {
+        len: u16,
+        room: u16,
+        at: *const u16,
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = vec![0usize; 1024];
+        let mut got = 0u32;
+        let mut st = NtQueryInformationProcess(h, COMMAND_LINE, buf.as_mut_ptr().cast(), (buf.len() * size_of::<usize>()) as u32, &mut got);
+        // Too little room (any status saying so): once more with the room it asks for.
+        let short = [0xC000_0004_u32, 0xC000_0023, 0x8000_0005].iter().any(|s| st == *s as i32);
+        if short && got as usize > buf.len() * size_of::<usize>() {
+            buf = vec![0usize; (got as usize).div_ceil(size_of::<usize>())];
+            st = NtQueryInformationProcess(h, COMMAND_LINE, buf.as_mut_ptr().cast(), (buf.len() * size_of::<usize>()) as u32, &mut got);
+        }
+        CloseHandle(h);
+        if st != 0 {
+            return String::new();
+        }
+        let t = &*buf.as_ptr().cast::<Text>();
+        let start = buf.as_ptr() as usize;
+        let end = start + buf.len() * size_of::<usize>();
+        // Its text lies in the same buffer, after the header.
+        if t.at.is_null() || (t.at as usize) < start || t.at as usize + t.len as usize > end {
+            return String::new();
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(t.at, t.len as usize / 2))
+    }
+}
+
 /// The program file of a process, or "" when it cannot be read.
 pub fn exe_of(pid: u32) -> String {
     unsafe {

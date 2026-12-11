@@ -152,7 +152,7 @@ fn catcher(token: u32, inbox: &str) -> String {
 const before = new Set(workspace.windowList().map(w => w.internalId.toString()));
 let done = false;
 workspace.windowAdded.connect(w => {{
-    if (done || before.has(w.internalId.toString()) || w.pid === {pid} || !w.normalWindow || w.transient)
+    if (done || before.has(w.internalId.toString()) || w.pid === {pid} || String(w.resourceClass).toLowerCase() === {notice} || !w.normalWindow || w.transient)
         return;
     done = true;
     w.opacity = 0;
@@ -160,6 +160,7 @@ workspace.windowAdded.connect(w => {{
 }});
 "#,
         pid = std::process::id(),
+        notice = js(crate::chat::APP_ID),
         inbox = js(inbox),
         iface = js(INBOX),
     )

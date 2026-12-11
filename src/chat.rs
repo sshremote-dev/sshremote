@@ -310,6 +310,20 @@ fn viewer_name() -> String {
         .unwrap_or_else(|| n!("Viewer").into())
 }
 
+/// Its app id (Wayland) and WM_CLASS (X11), as panes tell it apart.
+#[cfg(feature = "gui")]
+pub const APP_ID: &str = "sshremote chat";
+
+/// Whether process `pid` is this program's `--chat-window` (named sshremote, or this very file).
+#[cfg(all(target_os = "linux", feature = "gui"))]
+pub fn is_notice(pid: u32) -> bool {
+    let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    let mut args = c.split(|b| *b == 0);
+    let named = args.next().is_some_and(|a| a.rsplit(|b| *b == b'/').next().is_some_and(|f| f.to_ascii_lowercase().starts_with(b"sshremote")));
+    args.any(|a| a == b"--chat-window")
+        && (named || std::fs::read_link(format!("/proc/{pid}/exe")).ok().is_some_and(|e| crate::sys::exe().is_ok_and(|m| m == crate::sys::in_place_of(&e))))
+}
+
 /// `sshremote --chat-window NAME`: the small window shown on the remote desktop.
 #[cfg(feature = "gui")]
 /// `code`: the viewer asked without a password, and was shown this code.
@@ -406,7 +420,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
     let size = [400.0, if asking { 600.0 } else if compact { COMPACT_HEIGHT } else { FULL_HEIGHT }];
     let mut native = crate::gui::native_options(title, size);
     native.viewport = native.viewport.with_min_inner_size([320.0, COMPACT_HEIGHT.min(240.0)]);
-    native.viewport = native.viewport.with_always_on_top();
+    native.viewport = native.viewport.with_always_on_top().with_app_id(APP_ID);
     // A window manager that tiles would give it a share of the screen, rearranging the person's
     // windows; a dialog it floats over them.
     #[cfg(target_os = "linux")]
@@ -428,7 +442,7 @@ pub fn run_window(name: String, by_id: bool, grant: Option<u8>, code: Option<Str
     #[cfg(feature = "drive")]
     crate::gui::drive::start();
     eframe::run_native(
-        "sshremote chat",
+        APP_ID,
         native,
         Box::new(move |cc| {
             crate::gui::style(&cc.egui_ctx);

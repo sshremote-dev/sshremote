@@ -28,7 +28,7 @@ pub fn exe() -> std::io::Result<PathBuf> {
 }
 
 /// The file in place of the program's that Linux calls `exe`.
-fn in_place_of(exe: &std::path::Path) -> PathBuf {
+pub(crate) fn in_place_of(exe: &std::path::Path) -> PathBuf {
     exe.as_os_str().to_str().and_then(|e| e.strip_suffix(" (deleted)")).map_or_else(|| exe.to_path_buf(), PathBuf::from)
 }
 

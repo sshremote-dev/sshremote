@@ -367,7 +367,35 @@ mod catch {
         let transient = !x.cards(win, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty();
         // A program's window names it (WM_CLASS) before it shows; one that does not is a part of the
         // desktop made meanwhile.
-        if x.pid(win) == mine || transient || !(types.is_empty() || types.contains(&x.a._NET_WM_WINDOW_TYPE_NORMAL)) || x.class(win).is_empty() {
+        let other = transient || !(types.is_empty() || types.contains(&x.a._NET_WM_WINDOW_TYPE_NORMAL));
+        let pid = x.pid(win);
+        let ours = pid == mine || crate::chat::is_notice(pid) || x.class(win) == crate::chat::APP_ID;
+        // (A dialog of another window is shown at once; one alone may be the program's, found later.)
+        if ours || transient {
+            // Surely not the pane's: shown again at once, with the frames the window manager put it in.
+            let mut shown = vec![win];
+            while shown.len() < 5 {
+                match x.conn.query_tree(shown[shown.len() - 1]).ok().and_then(|c| c.reply().ok()) {
+                    Some(t) if t.parent != x.root && t.parent != 0 => shown.push(t.parent),
+                    _ => break,
+                }
+            }
+            // (Only what this made see-through: a frame from before keeps its own look.)
+            match watch().waits.iter_mut().find(|w| w.key == key) {
+                Some(wait) => {
+                    shown.retain(|w| wait.fresh.contains(w));
+                    wait.fresh.retain(|f| !shown.contains(f));
+                }
+                // Let go meanwhile, with all it made see-through.
+                None => shown.clear(),
+            }
+            for w in &shown {
+                x.unhush(*w);
+            }
+            let _ = x.conn.flush();
+            return;
+        }
+        if other || x.class(win).is_empty() {
             return;
         }
         if owner != 0 {
@@ -497,7 +525,11 @@ impl Held {
         with(|x| {
             let mine = std::process::id();
             let list = x.clients();
-            let theirs = |w: u32| x.pid(w) != mine && x.viewable(w) && x.cards(w, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty() && !x.class(w).is_empty();
+            let theirs = |w: u32| {
+                let pid = x.pid(w);
+                let class = x.class(w);
+                pid != mine && x.viewable(w) && x.cards(w, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty() && !class.is_empty() && class != crate::chat::APP_ID && !crate::chat::is_notice(pid)
+            };
             if let Some(w) = list.iter().find(|w| !self.before.contains(w) && theirs(**w)) {
                 return Some((*w, true));
             }
@@ -506,7 +538,7 @@ impl Held {
             if self.since.elapsed() < Duration::from_secs(3) || first.is_empty() {
                 return None;
             }
-            list.iter().rev().find(|w| theirs(**w) && x.class(**w).contains(&first)).map(|w| (*w, false))
+            list.iter().rev().find(|w| x.class(**w).contains(&first) && theirs(**w)).map(|w| (*w, false))
         })
         .flatten()
     }

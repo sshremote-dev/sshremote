@@ -153,6 +153,21 @@ export default class DeskHelper extends Extension {
             this._unhush(this._window(wait.id));
     }
 
+    // The connection notice (`--chat-window` of sshremote or of the app's own file): never the pane's.
+    _notice(win, app) {
+        try {
+            const pid = win.get_pid();
+            const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
+            const args = new TextDecoder().decode(bytes).split('\0');
+            if (!ok || !args.includes('--chat-window'))
+                return false;
+            const exe = p => GLib.file_read_link(`/proc/${p}/exe`).replace(/ \(deleted\)$/, '');
+            return args[0].split('/').pop().toLowerCase().startsWith('sshremote') || exe(pid) === exe(app);
+        } catch (e) {
+            return false;
+        }
+    }
+
     _onCreated(win) {
         if (!this._waits.size || win.get_window_type() !== Meta.WindowType.NORMAL || win.get_transient_for())
             return;
@@ -161,7 +176,7 @@ export default class DeskHelper extends Extension {
             // One the app no longer waits for (it gave up, or ended without a word) catches nothing.
             if (wait.id || now - wait.since > 30e6)
                 continue;
-            if (win.get_pid() === wait.pid)
+            if (win.get_pid() === wait.pid || this._notice(win, wait.pid))
                 return;
             wait.id = win.get_id();
             this._hush(win);

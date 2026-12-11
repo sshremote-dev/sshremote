@@ -42,10 +42,9 @@ pub(in crate::gui) fn here() -> bool {
             i.introspect().await.ok()
         });
         let Some(xml) = xml else { return false };
-        // One from before asking held windows to close is brought up to date too.
-        if !xml.contains("\"Close\"") {
-            crate::capture::gnome_helper_update();
-        }
+        // Its files brought up to date where they differ (GNOME loads them at the next login).
+        crate::capture::gnome_helper_update();
+        PIDS.store(xml.contains("\"Pid\""), std::sync::atomic::Ordering::Relaxed);
         xml.contains("\"Catch\"")
     })
 }
@@ -83,8 +82,29 @@ pub(in crate::gui) struct Held {
     asked: Option<Vec<u64>>,
 }
 
+/// It tells a window's process (since 0.33.49).
+static PIDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether window `id` is this program's own or its connection notice (no, where the helper can't say).
+fn ours(id: u64, program: Option<&str>) -> bool {
+    if !PIDS.load(std::sync::atomic::Ordering::Relaxed) {
+        // A helper before 0.33.49 tells no process: the notice by its app id (GNOME's name for it).
+        let named = |p: &str| {
+            let p = p.to_lowercase();
+            p.starts_with("sshremote") || p.contains("ssh remote")
+        };
+        return match program {
+            Some(p) => named(p),
+            None => call::<_, Vec<Row>>("List", &()).unwrap_or_default().iter().any(|w| w.0 == id && named(&w.2)),
+        };
+    }
+    call::<_, i32>("Pid", &(id,)).and_then(|p| u32::try_from(p).ok()).is_some_and(|p| p == std::process::id() || crate::chat::is_notice(p))
+}
+
 impl Held {
     pub(in crate::gui) fn start(kind: u8, text: &str) -> Held {
+        // (The helper's files are brought up to date again where that could not be done yet.)
+        crate::capture::gnome_helper_update();
         let token: Option<u32> = call("Catch", &(std::process::id(),));
         let (name, mut said) = match crate::apps::launch(kind, text) {
             Ok(n) => (n, None),
@@ -117,21 +137,34 @@ impl Held {
     /// Its window: the one the helper caught, or (after a few seconds) one of the program started,
     /// already open (a program that opens one window only and shows that again).
     fn find(&mut self) {
-        if let Some(t) = self.token {
-            let id: u64 = call("Caught", &(t,)).unwrap_or(0);
-            if id != 0 {
-                (self.id, self.new) = (id, true);
-                return;
-            }
+        if self.take_caught() {
+            return;
         }
         let first = self.name.to_lowercase().split_whitespace().next().unwrap_or("").to_string();
         if self.since.elapsed() < Duration::from_secs(3) || first.is_empty() {
             return;
         }
         let list: Vec<Row> = call("List", &()).unwrap_or_default();
-        if let Some(w) = list.iter().find(|w| w.8 && w.2.to_lowercase().contains(&first) && !w.2.to_lowercase().contains("ssh remote")) {
+        // (Asked last of this program's own: a call each.)
+        if let Some(w) = list.iter().find(|w| w.8 && w.2.to_lowercase().contains(&first) && !w.2.to_lowercase().contains("ssh remote") && !ours(w.0, Some(&w.2))) {
             self.id = w.0;
         }
+    }
+
+    /// Takes the window caught (an older helper's caught notice let go); whether one was caught.
+    fn take_caught(&mut self) -> bool {
+        let Some(t) = self.token else { return false };
+        let id: u64 = call("Caught", &(t,)).unwrap_or(0);
+        if id == 0 {
+            return false;
+        }
+        if ours(id, None) {
+            self.forget();
+            self.token = call("Catch", &(std::process::id(),));
+        } else {
+            (self.id, self.new) = (id, true);
+        }
+        true
     }
 
     pub(in crate::gui) fn show(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -186,6 +219,14 @@ impl Held {
 
     /// Not drawn this frame: out of sight, and asked every so often whether it is still there.
     pub(in crate::gui) fn hide(&mut self) {
+        // Hidden too: what was caught taken (an older helper's notice let go); the wait ends in time.
+        if self.id == 0 && self.token.is_some() && self.looked.elapsed() >= Duration::from_secs(1) {
+            self.looked = Instant::now();
+            self.take_caught();
+            if self.id == 0 && self.since.elapsed() > GIVE_UP {
+                self.forget();
+            }
+        }
         let Some((at, shown)) = self.told.filter(|_| self.id != 0) else { return };
         if !shown && self.polled.elapsed() < POLL {
             return;
@@ -226,7 +267,7 @@ impl Held {
     pub(in crate::gui) fn close(&mut self) {
         if let Some(t) = self.token.take() {
             let caught: u64 = call("Caught", &(t,)).unwrap_or(0);
-            if caught != 0 && self.id == 0 {
+            if caught != 0 && self.id == 0 && !ours(caught, None) {
                 (self.id, self.new) = (caught, true);
             }
             let _: Option<()> = call("Forget", &(t,));
