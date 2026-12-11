@@ -1683,7 +1683,7 @@ fn serve_with(
             && l.looked.elapsed() >= Duration::from_millis(300)
         {
             l.looked = Instant::now();
-            let found = if l.unlisted.is_none() { l.window(cap.as_ref()) } else { None };
+            let found = if l.unlisted.is_none() { l.window(cap.as_ref(), chat.pid()) } else { None };
             let late = l.since.elapsed() > Duration::from_secs(20);
             // Where windows cannot be listed it is said once the program had a moment to show.
             if l.unlisted.is_some() && l.since.elapsed() >= Duration::from_secs(3) {
@@ -2336,9 +2336,13 @@ impl Launching {
 
     /// Its window and program: the first window that is new, or (after a few seconds) the
     /// topmost of the program started (one already running brings its window forward instead).
-    fn window(&self, cap: &dyn capture::Capture) -> Option<(u64, String)> {
+    /// Not one of this program's own (`notice`: the window telling the person of this connection,
+    /// which can open just as the program does).
+    fn window(&self, cap: &dyn capture::Capture, notice: Option<u32>) -> Option<(u64, String)> {
+        // (Asked of the windows that would be taken only: a desktop may ask its helper for each.)
+        let mine = |id: u64| cap.window_pid(id).is_some_and(|p| p == std::process::id() || Some(p) == notice);
         let list = cap.windows().ok()?;
-        if let Some(w) = list.iter().find(|w| !self.before.contains(&w.id)) {
+        if let Some(w) = list.iter().find(|w| !self.before.contains(&w.id) && !mine(w.id)) {
             return Some((w.id, w.app.clone()));
         }
         let name = self.name.to_lowercase();
@@ -2348,7 +2352,7 @@ impl Launching {
         list.iter()
             .find(|w| {
                 let app = w.app.to_lowercase();
-                !app.is_empty() && (app.contains(&name) || name.contains(&app))
+                !app.is_empty() && (app.contains(&name) || name.contains(&app)) && !mine(w.id)
             })
             .map(|w| (w.id, w.app.clone()))
     }

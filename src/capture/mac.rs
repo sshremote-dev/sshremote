@@ -1505,6 +1505,10 @@ impl Capture for Mac {
         }
     }
 
+    fn window_pid(&self, id: u64) -> Option<u32> {
+        owner_of(u32::try_from(id).ok()?).and_then(|p| u32::try_from(p).ok())
+    }
+
     fn shared_pid(&self) -> Option<u32> {
         self.scope.pid().and_then(|p| u32::try_from(p).ok())
     }

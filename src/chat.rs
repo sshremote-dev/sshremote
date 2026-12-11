@@ -77,6 +77,14 @@ enum Proc {
 }
 
 impl Proc {
+    fn id(&self) -> u32 {
+        match self {
+            Proc::Here(c) => c.id(),
+            #[cfg(windows)]
+            Proc::AsUser(p) => p.id(),
+        }
+    }
+
     fn alive(&mut self) -> bool {
         match self {
             Proc::Here(c) => matches!(c.try_wait(), Ok(None)),
@@ -122,6 +130,14 @@ pub struct Window {
 }
 
 impl Window {
+    /// The process of the window, while it is open.
+    pub fn pid(&mut self) -> Option<u32> {
+        if !self.alive() {
+            return None;
+        }
+        self.child.as_ref().map(|(c, _)| c.id())
+    }
+
     fn alive(&mut self) -> bool {
         self.child.as_mut().is_some_and(|(c, _)| c.alive())
     }

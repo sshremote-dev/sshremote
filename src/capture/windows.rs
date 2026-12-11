@@ -695,6 +695,10 @@ impl Capture for Gdi {
         self.origin
     }
 
+    fn window_pid(&self, id: u64) -> Option<u32> {
+        Some(winlist::pid_of(id as HWND)).filter(|p| *p != 0)
+    }
+
     fn shared_window(&self) -> Option<u64> {
         match self.scope {
             Scope::Window(h) => Some(h as u64),

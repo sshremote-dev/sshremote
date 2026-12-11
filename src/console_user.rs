@@ -241,6 +241,10 @@ impl Process {
     pub fn kill(&self) {
         unsafe { TerminateProcess(self.0, 1) };
     }
+
+    pub fn id(&self) -> u32 {
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0) }
+    }
 }
 
 impl Drop for Process {
