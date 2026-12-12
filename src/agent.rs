@@ -2369,7 +2369,8 @@ impl Launching {
     /// which can open just as the program does).
     fn window(&self, cap: &dyn capture::Capture, notice: Option<u32>) -> Option<(u64, String)> {
         // (Asked of the windows that would be taken only: a desktop may ask its helper for each.)
-        let mine = |id: u64| cap.window_pid(id).is_some_and(|p| p == std::process::id() || Some(p) == self.app || Some(p) == notice);
+        // (A notice another connection opens meanwhile too.)
+        let mine = |id: u64| cap.window_pid(id).is_some_and(|p| p == std::process::id() || Some(p) == self.app || Some(p) == notice || crate::chat::is_notice(p));
         let list = cap.windows().ok()?;
         if let Some(w) = list.iter().find(|w| !self.before.contains(&w.id) && !mine(w.id)) {
             return Some((w.id, w.app.clone()));

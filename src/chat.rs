@@ -315,13 +315,64 @@ fn viewer_name() -> String {
 pub const APP_ID: &str = "sshremote chat";
 
 /// Whether process `pid` is this program's `--chat-window` (named sshremote, or this very file).
-#[cfg(all(target_os = "linux", feature = "gui"))]
+#[cfg(target_os = "linux")]
 pub fn is_notice(pid: u32) -> bool {
     let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
     let mut args = c.split(|b| *b == 0);
     let named = args.next().is_some_and(|a| a.rsplit(|b| *b == b'/').next().is_some_and(|f| f.to_ascii_lowercase().starts_with(b"sshremote")));
     args.any(|a| a == b"--chat-window")
         && (named || std::fs::read_link(format!("/proc/{pid}/exe")).ok().is_some_and(|e| crate::sys::exe().is_ok_and(|m| m == crate::sys::in_place_of(&e))))
+}
+
+/// Whether process `pid` is this program's `--chat-window` (named sshremote, or this very file).
+#[cfg(target_os = "macos")]
+pub fn is_notice(pid: u32) -> bool {
+    let (path, args) = mac_args_of(pid).unwrap_or_default();
+    let named = path.rsplit('/').next().is_some_and(|f| f.to_lowercase().starts_with("sshremote"));
+    args.iter().skip(1).any(|a| a == "--chat-window") && (named || crate::sys::exe().is_ok_and(|m| m.to_string_lossy() == path))
+}
+
+/// A Mac process's program path and arguments (KERN_PROCARGS2: argc, the path, then argv).
+#[cfg(target_os = "macos")]
+fn mac_args_of(pid: u32) -> Option<(String, Vec<String>)> {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        let mut max: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: `max` is as large as said; sysctl writes at most that.
+        let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&raw mut max).cast(), &mut size, std::ptr::null_mut(), 0) } == 0;
+        if ok { max.max(0) as usize } else { 0 }
+    });
+    if max <= 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; max];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    // SAFETY: the buffer is as long as said; sysctl writes at most that and says how much.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 || len < 4 {
+        return None;
+    }
+    parse_procargs(&buf[..len])
+}
+
+/// KERN_PROCARGS2's bytes: argc (4 bytes), the program's path, NULs, then argc arguments.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(b: &[u8]) -> Option<(String, Vec<String>)> {
+    let argc = i32::from_ne_bytes(b.get(..4)?.try_into().ok()?).max(0) as usize;
+    let rest = &b[4..];
+    let end = rest.iter().position(|c| *c == 0)?;
+    let path = String::from_utf8_lossy(&rest[..end]).into_owned();
+    let start = end + rest[end..].iter().position(|c| *c != 0)?;
+    let args = rest[start..].split(|c| *c == 0).take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    Some((path, args))
+}
+
+/// Whether process `pid` is this program's `--chat-window`.
+#[cfg(windows)]
+pub fn is_notice(pid: u32) -> bool {
+    pid != std::process::id() && crate::capture::winlist::of_this_program(pid)
 }
 
 /// `sshremote --chat-window NAME`: the small window shown on the remote desktop.
@@ -1545,6 +1596,27 @@ pub fn input_row(ui: &mut egui::Ui, input: &mut String, enabled: bool) -> Option
 
 #[cfg(test)]
 mod tests {
+    /// A Mac process's arguments are read past its path and the NULs after it, and not into its environment.
+    #[test]
+    fn a_macs_process_arguments_are_read() {
+        let mut b = 3i32.to_ne_bytes().to_vec();
+        b.extend_from_slice(b"/Applications/SSH Remote.app/Contents/MacOS/sshremote\0\0\0\0sshremote\0--chat-window\0Ana\0HOME=/Users/a\0");
+        let (path, args) = super::parse_procargs(&b).unwrap();
+        assert_eq!(path, "/Applications/SSH Remote.app/Contents/MacOS/sshremote");
+        assert_eq!(args, ["sshremote", "--chat-window", "Ana"]);
+        assert!(super::parse_procargs(&[1, 0]).is_none());
+    }
+
+    /// This process's own arguments, as another process's are read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macs_own_arguments_are_read() {
+        let (path, args) = super::mac_args_of(std::process::id()).unwrap();
+        assert_eq!(args, std::env::args().collect::<Vec<_>>());
+        assert!(std::path::Path::new(&path).exists());
+        assert!(!super::is_notice(std::process::id()));
+    }
+
     /// A message never passes for the window's own words, which start with NUL: control
     /// characters go, line breaks stay.
     #[test]
