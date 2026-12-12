@@ -185,10 +185,10 @@ impl X {
     }
 }
 
-/// An X11 session, this window one of its windows: programs here are held in their panes.
+/// An X11 session, this window one of its windows, and a window manager that does not tile: panes hold.
 pub(in crate::gui) fn here() -> bool {
     static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HERE.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some() && gui().is_some())
+    *HERE.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some() && !crate::chat::x11_tiles() && gui().is_some())
 }
 
 /// This window's thread's connection, made once.

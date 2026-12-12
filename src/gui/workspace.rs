@@ -719,8 +719,7 @@ impl Workspace {
                 lost: None,
             },
             Launch::Agent { target, label, ssh_cmd, mode } => {
-                // A program here, on Windows or in an X11 session: started, and its window held
-                // over the pane.
+                // A program here, where windows can be held (see `held::here`): its window held over the pane.
                 let held = match &target {
                     Target::Local { capture } if super::held::here() => LocalKind::of(capture).program(),
                     _ => None,

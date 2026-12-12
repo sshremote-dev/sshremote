@@ -2288,6 +2288,8 @@ impl PointerApart {
 struct Launching {
     /// The windows there before it started.
     before: std::collections::HashSet<u64>,
+    /// The sshremote process that started this agent (the app, for a pane): its windows are never the program's.
+    app: Option<u32>,
     /// Its program's name, to know it by when it opened no new window (one already running).
     name: String,
     /// What it is and why no window can be shown alone here, where windows cannot be listed.
@@ -2312,6 +2314,32 @@ fn starting(backend: &str) -> &str {
     "auto"
 }
 
+/// This program's parent, where it is sshremote (the app, for a pane; the access host, by ID).
+fn parent_app() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getppid cannot fail.
+        let parent = unsafe { libc::getppid() } as u32;
+        #[cfg(target_os = "linux")]
+        let ours = std::fs::read_link(format!("/proc/{parent}/exe"))
+            .ok()
+            .is_some_and(|e| e.file_name().is_some_and(|f| f.to_string_lossy().starts_with("sshremote")) || crate::sys::exe().is_ok_and(|m| m == crate::sys::in_place_of(&e)));
+        #[cfg(target_os = "macos")]
+        let ours = {
+            let mut path = [0u8; 4096];
+            // SAFETY: the buffer is as long as said; the path is written into it, its length given.
+            let n = unsafe { libc::proc_pidpath(parent as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+            let path = String::from_utf8_lossy(&path[..n.max(0) as usize]).to_string();
+            path.rsplit('/').next().unwrap_or("").starts_with("sshremote") || crate::sys::exe().is_ok_and(|m| m.to_string_lossy() == path)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let ours = false;
+        ours.then_some(parent)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 impl Launching {
     /// Starts it, with the windows there before it so its own is the one that is new.
     fn start(cap: &dyn capture::Capture, kind: u8, text: &str) -> Result<Launching, String> {
@@ -2324,6 +2352,7 @@ impl Launching {
         let unlisted = listed.err().map(|e| (what.clone(), e));
         Ok(Launching {
             before,
+            app: parent_app(),
             name,
             what,
             unlisted,
@@ -2340,7 +2369,7 @@ impl Launching {
     /// which can open just as the program does).
     fn window(&self, cap: &dyn capture::Capture, notice: Option<u32>) -> Option<(u64, String)> {
         // (Asked of the windows that would be taken only: a desktop may ask its helper for each.)
-        let mine = |id: u64| cap.window_pid(id).is_some_and(|p| p == std::process::id() || Some(p) == notice);
+        let mine = |id: u64| cap.window_pid(id).is_some_and(|p| p == std::process::id() || Some(p) == self.app || Some(p) == notice);
         let list = cap.windows().ok()?;
         if let Some(w) = list.iter().find(|w| !self.before.contains(&w.id) && !mine(w.id)) {
             return Some((w.id, w.app.clone()));

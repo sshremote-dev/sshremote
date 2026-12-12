@@ -1,8 +1,9 @@
 //! A program of this computer in a pane: its own window, held over the pane (sized and moved
 //! with it, above this window and hidden with it), so it is used as it is, not through a picture of
-//! it. On Windows, in X11 sessions, and under Wayland on GNOME (through its sshremote helper), KDE
-//! Plasma (KWin scripts), Sway and Hyprland (their IPC); elsewhere (Wayland lets no program place
-//! another's windows) a program here is shown as one of another computer is.
+//! it. On Windows, in X11 sessions (not under a window manager that tiles), and under Wayland on
+//! GNOME (through its sshremote helper), KDE Plasma (KWin scripts), Sway and Hyprland (their IPC);
+//! elsewhere (Wayland lets no program place another's windows) a program here is shown as one of
+//! another computer is.
 
 use eframe::egui::{self, Order, Rect};
 

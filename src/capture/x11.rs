@@ -157,6 +157,7 @@ enum Scope {
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_CLIENT_LIST_STACKING,
+        _NET_CLIENT_LIST,
         _NET_ACTIVE_WINDOW,
         _NET_WM_NAME,
         _NET_WM_PID,
@@ -164,6 +165,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_WINDOW_TYPE_DESKTOP,
+        _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN,
         UTF8_STRING,
@@ -328,11 +330,17 @@ impl X11 {
         self.conn.get_property(false, win, prop, kind, 0, 1 << 16).ok()?.reply().ok()
     }
 
-    /// The desktop's windows, the topmost first: shown ones only, panels and the desktop left out.
+    /// Shown windows, topmost first (roughly, where the stacking list lags: i3), not the desktop's own.
     fn clients(&self) -> Vec<Client> {
         let a = &self.atoms;
-        let Some(list) = self.property(self.root, a._NET_CLIENT_LIST_STACKING, xproto::AtomEnum::WINDOW.into()) else { return Vec::new() };
-        let ids: Vec<u32> = list.value32().map(|v| v.collect()).unwrap_or_default();
+        let read = |prop| self.property(self.root, prop, xproto::AtomEnum::WINDOW.into()).and_then(|l| l.value32().map(|v| v.collect::<Vec<u32>>())).unwrap_or_default();
+        let mut ids = read(a._NET_CLIENT_LIST_STACKING);
+        // Ones the stacking list lacks (i3 updates it late): under the others, the active one on top.
+        let active = read(a._NET_ACTIVE_WINDOW).first().copied();
+        let missing: Vec<u32> = read(a._NET_CLIENT_LIST).into_iter().filter(|id| !ids.contains(id)).collect();
+        let (top, under): (Vec<u32>, Vec<u32>) = missing.into_iter().partition(|id| Some(*id) == active);
+        ids.splice(0..0, under);
+        ids.extend(top);
         let mut out = Vec::new();
         for &id in ids.iter().rev() {
             let viewable = self.conn.get_window_attributes(id).ok().and_then(|c| c.reply().ok()).is_some_and(|w| w.map_state == xproto::MapState::VIEWABLE);
@@ -341,7 +349,7 @@ impl X11 {
             }
             let atoms_of = |prop| self.property(id, prop, xproto::AtomEnum::ATOM.into()).and_then(|p| p.value32().map(|v| v.collect::<Vec<u32>>())).unwrap_or_default();
             let types = atoms_of(a._NET_WM_WINDOW_TYPE);
-            if types.contains(&a._NET_WM_WINDOW_TYPE_DOCK) || types.contains(&a._NET_WM_WINDOW_TYPE_DESKTOP) || atoms_of(a._NET_WM_STATE).contains(&a._NET_WM_STATE_HIDDEN) {
+            if [a._NET_WM_WINDOW_TYPE_DOCK, a._NET_WM_WINDOW_TYPE_DESKTOP, a._NET_WM_WINDOW_TYPE_NOTIFICATION].iter().any(|t| types.contains(t)) || atoms_of(a._NET_WM_STATE).contains(&a._NET_WM_STATE_HIDDEN) {
                 continue;
             }
             let title = self

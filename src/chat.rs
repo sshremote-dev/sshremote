@@ -586,10 +586,10 @@ fn wayland_here() -> bool {
 /// Whether the X11 window manager is one that tiles windows (i3, bspwm, awesome...), by the name
 /// it gives itself (`_NET_SUPPORTING_WM_CHECK`).
 #[cfg(all(feature = "gui", target_os = "linux"))]
-fn x11_tiles() -> bool {
+pub(crate) fn x11_tiles() -> bool {
     use std::os::raw::{c_int, c_uchar, c_ulong};
     use x11_dl::xlib::{AnyPropertyType, Xlib};
-    const TILING: [&str; 9] = ["i3", "bspwm", "awesome", "xmonad", "qtile", "herbstluftwm", "spectrwm", "leftwm", "dwm"];
+    const TILING: [&str; 13] = ["i3", "bspwm", "awesome", "xmonad", "qtile", "herbstluftwm", "spectrwm", "leftwm", "dwm", "notion", "ratpoison", "stumpwm", "exwm"];
     let Ok(xlib) = Xlib::open() else { return false };
     // SAFETY: a connection of its own, closed here; properties read as X lays them out (32-bit
     // ones as longs).
