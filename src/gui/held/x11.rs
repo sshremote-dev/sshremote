@@ -32,6 +32,10 @@ x11rb::atom_manager! {
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NORMAL,
+        _NET_WM_WINDOW_TYPE_DOCK,
+        _NET_WM_WINDOW_TYPE_DESKTOP,
+        _NET_WM_WINDOW_TYPE_NOTIFICATION,
+        _NET_SUPPORTING_WM_CHECK,
         WM_STATE,
         WM_CHANGE_STATE,
     }
@@ -43,6 +47,8 @@ struct X {
     a: Atoms,
     /// The selection a compositing manager owns on this screen.
     cm: u32,
+    /// The selection the system tray owns on this screen.
+    tray: u32,
 }
 
 impl X {
@@ -51,7 +57,8 @@ impl X {
         let root = conn.setup().roots.get(screen)?.root;
         let a = Atoms::new(&conn).ok()?.reply().ok()?;
         let cm = conn.intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes()).ok()?.reply().ok()?.atom;
-        Some(X { conn, root, a, cm })
+        let tray = conn.intern_atom(false, format!("_NET_SYSTEM_TRAY_S{screen}").as_bytes()).ok()?.reply().ok()?.atom;
+        Some(X { conn, root, a, cm, tray })
     }
 
     fn cards(&self, w: u32, prop: u32, kind: impl Into<u32>) -> Vec<u32> {
@@ -64,6 +71,29 @@ impl X {
 
     fn clients(&self) -> Vec<u32> {
         self.cards(self.root, self.a._NET_CLIENT_LIST, AtomEnum::WINDOW)
+    }
+
+    /// Whether `parent` is the tray's (its selection owner's client, unless that is the window manager).
+    fn in_tray(&self, parent: u32) -> bool {
+        let client = !self.conn.setup().resource_id_mask;
+        let owner = self.conn.get_selection_owner(self.tray).ok().and_then(|c| c.reply().ok()).map_or(0, |r| r.owner);
+        let wm = self.cards(self.root, self.a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW).first().copied().unwrap_or(0);
+        let sure = wm != 0 && self.cards(wm, self.a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW).first() == Some(&wm);
+        sure && owner != 0 && parent != self.root && parent & client == owner & client && owner & client != wm & client
+    }
+
+    /// The processes of the desktop's panels and docks: their later windows are no program's.
+    fn shell_pids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for w in self.clients() {
+            if self.cards(w, self.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM).contains(&self.a._NET_WM_WINDOW_TYPE_DOCK) {
+                let pid = self.pid(w);
+                if pid != 0 && !out.contains(&pid) {
+                    out.push(pid);
+                }
+            }
+        }
+        out
     }
 
     fn class(&self, w: u32) -> String {
@@ -220,6 +250,10 @@ mod catch {
     struct Wait {
         key: u64,
         before: Vec<u32>,
+        /// The panels' processes (`X::shell_pids`) as it started.
+        shell: Vec<u32>,
+        /// The first word of the program started, lower case: a panel's window of that class is its.
+        name: String,
         to: Option<[i32; 4]>,
         owner: u32,
         /// Windows made since it started, see-through until one is caught (the rest are let be).
@@ -240,11 +274,11 @@ mod catch {
         WATCH.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn wait(before: Vec<u32>) -> u64 {
+    pub(super) fn wait(before: Vec<u32>, shell: Vec<u32>) -> u64 {
         let mut w = watch();
         let key = w.next;
         w.next += 1;
-        w.waits.push(Wait { key, before, to: None, owner: 0, fresh: Vec::new(), caught: None, since: Instant::now() });
+        w.waits.push(Wait { key, before, shell, name: String::new(), to: None, owner: 0, fresh: Vec::new(), caught: None, since: Instant::now() });
         if !w.running {
             w.running = true;
             drop(w);
@@ -256,6 +290,12 @@ mod catch {
             }
         }
         key
+    }
+
+    pub(super) fn name(key: u64, name: &str) {
+        if let Some(x) = watch().waits.iter_mut().find(|x| x.key == key) {
+            x.name = name.to_lowercase().split_whitespace().next().unwrap_or("").to_string();
+        }
     }
 
     pub(super) fn aim(key: u64, to: [i32; 4], owner: u32) {
@@ -335,8 +375,8 @@ mod catch {
                         }
                     }
                     // Taken by the window manager (framed, or mapped where it frames nothing).
-                    Event::ReparentNotify(e) if e.event == x.root => claim(&x, e.window, mine),
-                    Event::MapNotify(e) if e.event == x.root && !e.override_redirect => claim(&x, e.window, mine),
+                    Event::ReparentNotify(e) if e.event == x.root => claim(&x, e.window, mine, Some(e.parent)),
+                    Event::MapNotify(e) if e.event == x.root && !e.override_redirect => claim(&x, e.window, mine, None),
                     Event::DestroyNotify(e) => {
                         for wait in watch().waits.iter_mut() {
                             wait.fresh.retain(|f| *f != e.window);
@@ -354,14 +394,14 @@ mod catch {
 
     /// A program's window of its own (not a dialog of another, not this program's), as the window
     /// manager takes it: kept above this window, put on its pane.
-    fn claim(x: &X, win: u32, mine: u32) {
-        let (key, to, owner) = {
+    fn claim(x: &X, win: u32, mine: u32, parent: Option<u32>) {
+        let (key, to, owner, shell, name) = {
             let mut w = watch();
             if w.waits.iter().any(|x| x.caught.is_some_and(|c| c.win == win)) {
                 return;
             }
             let Some(wait) = w.waits.iter_mut().find(|w| w.caught.is_none() && w.fresh.contains(&win) && !w.before.contains(&win)) else { return };
-            (wait.key, wait.to, wait.owner)
+            (wait.key, wait.to, wait.owner, wait.shell.clone(), wait.name.clone())
         };
         let types = x.cards(win, x.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
         let transient = !x.cards(win, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty();
@@ -371,7 +411,10 @@ mod catch {
         let pid = x.pid(win);
         let ours = pid == mine || crate::chat::is_notice(pid) || x.class(win) == crate::chat::APP_ID;
         // (A dialog of another window is shown at once; one alone may be the program's, found later.)
-        if ours || transient {
+        // Nor a panel's window (unless named as the program started), nor a tray icon.
+        let panel = pid != 0 && shell.contains(&pid) && !x.class(win).split_whitespace().any(|c| c == name);
+        let desk = !ours && !transient && (panel || parent.is_some_and(|p| x.in_tray(p)));
+        if ours || transient || desk {
             // Surely not the pane's: shown again at once, with the frames the window manager put it in.
             let mut shown = vec![win];
             while shown.len() < 5 {
@@ -485,14 +528,16 @@ struct Win {
 
 impl Held {
     pub(in crate::gui) fn start(kind: u8, text: &str) -> Held {
-        let before = with(|x| x.clients()).unwrap_or_default();
-        let key = catch::wait(before.clone());
+        let (before, shell) = with(|x| (x.clients(), x.shell_pids())).unwrap_or_default();
+        let key = catch::wait(before.clone(), shell);
         let (name, said) = match crate::apps::launch_minimized(kind, text) {
             Ok(n) => (n, None),
             Err(e) => (String::new(), Some(t!("It could not be started: {}.", crate::lang::tr_msg(&e)))),
         };
         if said.is_some() {
             catch::forget(key);
+        } else {
+            catch::name(key, &name);
         }
         let what = if name.is_empty() { text.trim().trim_end_matches('/').rsplit('/').next().unwrap_or(text).to_string() } else { name.clone() };
         let now = Instant::now();
@@ -525,20 +570,29 @@ impl Held {
         with(|x| {
             let mine = std::process::id();
             let list = x.clients();
-            let theirs = |w: u32| {
-                let pid = x.pid(w);
+            let shell = std::cell::OnceCell::new();
+            let theirs = |w: u32, pid: u32| {
                 let class = x.class(w);
-                pid != mine && x.viewable(w) && x.cards(w, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty() && !class.is_empty() && class != crate::chat::APP_ID && !crate::chat::is_notice(pid)
+                let types = x.cards(w, x.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
+                let desktop = [x.a._NET_WM_WINDOW_TYPE_DOCK, x.a._NET_WM_WINDOW_TYPE_DESKTOP, x.a._NET_WM_WINDOW_TYPE_NOTIFICATION];
+                pid != mine
+                    && x.viewable(w)
+                    && !types.iter().any(|t| desktop.contains(t))
+                    && x.cards(w, AtomEnum::WM_TRANSIENT_FOR.into(), AtomEnum::WINDOW).is_empty()
+                    && !class.is_empty()
+                    && class != crate::chat::APP_ID
+                    && !crate::chat::is_notice(pid)
             };
-            if let Some(w) = list.iter().find(|w| !self.before.contains(w) && theirs(**w)) {
-                return Some((*w, true));
-            }
             let name = self.name.to_lowercase();
             let first = name.split_whitespace().next().unwrap_or("").to_string();
+            // Not a panel's new window, unless of the program started.
+            if let Some(w) = list.iter().find(|w| !self.before.contains(w) && { let pid = x.pid(**w); theirs(**w, pid) && (!shell.get_or_init(|| x.shell_pids()).contains(&pid) || x.class(**w).split_whitespace().any(|c| c == first)) }) {
+                return Some((*w, true));
+            }
             if self.since.elapsed() < Duration::from_secs(3) || first.is_empty() {
                 return None;
             }
-            list.iter().rev().find(|w| x.class(**w).contains(&first) && theirs(**w)).map(|w| (*w, false))
+            list.iter().rev().find(|w| x.class(**w).contains(&first) && theirs(**w, x.pid(**w))).map(|w| (*w, false))
         })
         .flatten()
     }
