@@ -13,6 +13,19 @@ fn swapped(keysym: u32) -> u32 {
     }
 }
 
+// Combine adjacent motion only, so a click or key sees the pointer where it was at that instant.
+fn pending_motion(delta: &mut Vec2, next: Option<&Event>) -> Option<ToAgent> {
+    if matches!(next, Some(Event::MouseMoved(_) | Event::PointerMoved(_))) {
+        return None;
+    }
+    let (dx, dy) = (delta.x as i16, delta.y as i16);
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    *delta -= Vec2::new(dx as f32, dy as f32);
+    Some(ToAgent::PointerBy { dx, dy })
+}
+
 impl Remote {
     /// Moves a picture larger than the window when the pointer rests near an edge.
     pub(in crate::gui) fn edge_pan(&mut self, ctx: &egui::Context, area: Rect) {
@@ -158,6 +171,9 @@ impl Remote {
             });
         }
         for e in events {
+            if self.games.grab_set && let Some(m) = pending_motion(&mut self.games.moved_by, Some(&e)) {
+                self.send(m)?;
+            }
             if self.picking.by_click && matches!(e, Event::Key { key: Key::Escape, .. }) {
                 if matches!(e, Event::Key { pressed: true, .. }) {
                     self.picking.by_click = false;
@@ -367,11 +383,8 @@ impl Remote {
                 _ => {}
             }
         }
-        // The movement in whole pixels, the rest added to the next.
-        let (dx, dy) = (self.games.moved_by.x.trunc(), self.games.moved_by.y.trunc());
-        if dx != 0.0 || dy != 0.0 {
-            self.games.moved_by -= Vec2::new(dx, dy);
-            self.send(ToAgent::PointerBy { dx: dx.clamp(-32768.0, 32767.0) as i16, dy: dy.clamp(-32768.0, 32767.0) as i16 })?;
+        if let Some(m) = pending_motion(&mut self.games.moved_by, None) {
+            self.send(m)?;
         }
         Ok(())
     }
@@ -486,4 +499,20 @@ pub(in crate::gui) fn pointer_grab(ctx: &egui::Context, hold: bool) {
     };
     ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
     ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hold));
+}
+
+#[test]
+fn relative_motion_precedes_button_edges() {
+    let mut delta = Vec2::new(4.5, -2.25);
+    let button = |pressed| Event::PointerButton {
+        pos: Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(pending_motion(&mut delta, Some(&Event::MouseMoved(Vec2::ZERO))).is_none());
+    assert!(matches!(pending_motion(&mut delta, Some(&button(true))), Some(ToAgent::PointerBy { dx: 4, dy: -2 })));
+    delta += Vec2::new(2.5, -0.75);
+    assert!(matches!(pending_motion(&mut delta, Some(&button(false))), Some(ToAgent::PointerBy { dx: 3, dy: -1 })));
+    assert!(pending_motion(&mut delta, None).is_none());
 }

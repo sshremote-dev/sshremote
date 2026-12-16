@@ -15,9 +15,9 @@ use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW,
     SendInput, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
     VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PAUSE, VK_PRIOR,
@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, ICONINFO,
     MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetWindowThreadProcessId, SM_YVIRTUALSCREEN,
 };
 use windows_sys::core::BOOL;
 
@@ -921,6 +921,36 @@ impl Capture for Gdi {
     }
 
     fn input(&mut self, ev: Input) -> Result<(), String> {
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("SSHREMOTE_INPUT_DEBUG").as_deref() == Ok("1")
+        });
+        if !*TRACE {
+            return self.inject(ev).map(|_| ());
+        }
+        let kind = match ev {
+            Input::Key { .. } => "key",
+            Input::KeyState { .. } => "key-state",
+            Input::Move { .. } => "absolute",
+            Input::MoveBy { .. } => "relative",
+            Input::Button { .. } => "button",
+            Input::Scroll { .. } | Input::HScroll { .. } => "scroll",
+            Input::SecureAttention => "secure-attention",
+        };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(winlist::foreground(), &mut pid) };
+        let result = self.inject(ev);
+        let status = match &result {
+            Ok(true) => "accepted",
+            Ok(false) => "skipped",
+            Err(_) => "failed",
+        };
+        eprintln!("sshremote input: {kind} foreground_pid={pid} result={status}");
+        result.map(|_| ())
+    }
+}
+
+impl Gdi {
+    fn inject(&mut self, ev: Input) -> Result<bool, String> {
         let mut seq = Vec::new();
         if self.scope != Scope::Screen {
             // Only the shared windows take clicks and keys.
@@ -928,7 +958,7 @@ impl Capture for Gdi {
                 self.pointer_inside = self.shown.iter().any(|r| r.contains(*x as i32, *y as i32));
             }
             if !super::shared_gate(&ev, self.pointer_inside, || winlist::focus_inside(&self.scope), "window")? {
-                return Ok(());
+                return Ok(false);
             }
         }
         match ev {
@@ -958,7 +988,7 @@ impl Capture for Gdi {
                     (3, false) => MOUSEEVENTF_RIGHTUP,
                     (8 | 9, true) => MOUSEEVENTF_XDOWN,
                     (8 | 9, false) => MOUSEEVENTF_XUP,
-                    _ => return Ok(()),
+                    _ => return Ok(false),
                 };
                 // XBUTTON1 is back, XBUTTON2 forward.
                 let x = match button {
@@ -974,7 +1004,7 @@ impl Capture for Gdi {
             Input::KeyState { keysym, down } => key_state(keysym, down, &mut seq),
             Input::SecureAttention => {
                 return match crate::service::ask("sas") {
-                    Some(r) => r,
+                    Some(r) => r.map(|_| true),
                     None => Err(
                         "Ctrl+Alt+Del needs the sshremote service: run `sshremote --install-service` as administrator"
                             .into(),
@@ -983,13 +1013,16 @@ impl Capture for Gdi {
             }
         }
         if seq.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let sent = unsafe { SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32) };
         if sent as usize != seq.len() {
-            return Err("SendInput was blocked (another desktop or a higher-integrity window has focus)".into());
+            return Err(format!(
+                "SendInput accepted {sent}/{} events. Check the input desktop and window integrity level.",
+                seq.len()
+            ));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1066,8 +1099,14 @@ fn key_state(keysym: u32, down: bool, seq: &mut Vec<INPUT>) {
     let up = if down { 0 } else { KEYEVENTF_KEYUP };
     match vk_of(keysym) {
         Some((vk, ext)) => {
-            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-            seq.push(kbd(vk, scan, up | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 }));
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) } as u16;
+            // Windows handles Pause's multi-byte E1 sequence through its virtual key.
+            if scan == 0 || vk == VK_PAUSE || scan >> 8 == 0xe1 {
+                seq.push(kbd(vk, 0, up | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 }));
+            } else {
+                let extended = if ext || scan >> 8 == 0xe0 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                seq.push(kbd(0, scan & 0xff, KEYEVENTF_SCANCODE | extended | up));
+            }
         }
         None => {
             if let Some(c) = xk::to_char(keysym) {
@@ -1137,6 +1176,29 @@ pub fn needs_relay() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_key_flags() {
+        for (sym, code, extra) in [
+            (xk::RETURN, 0x1c, 0),
+            (xk::CONTROL_R, 0x1d, KEYEVENTF_EXTENDEDKEY),
+            (xk::LEFT, 0x4b, KEYEVENTF_EXTENDEDKEY),
+            (xk::SHIFT_R, 0x36, 0),
+        ] {
+            let mut seq = Vec::new();
+            for down in [true, false] {
+                key_state(sym, down, &mut seq);
+                let key = unsafe { seq.pop().unwrap().Anonymous.ki };
+                assert_eq!((key.wVk, key.wScan), (0, code));
+                assert_eq!(key.dwFlags, KEYEVENTF_SCANCODE | extra | if down { 0 } else { KEYEVENTF_KEYUP });
+            }
+        }
+        let mut seq = Vec::new();
+        key_state(xk::PAUSE, true, &mut seq);
+        key_events('a' as u32, 0, &mut seq);
+        assert_eq!(unsafe { seq[0].Anonymous.ki.wVk }, VK_PAUSE);
+        assert_eq!(unsafe { seq[1].Anonymous.ki.dwFlags }, KEYEVENTF_UNICODE);
+    }
 
     /// The system's own pointers come apart as pictures: the arrow, and the text cursor, which
     /// inverts what is under it and so comes with a white rim. No screen is read.
