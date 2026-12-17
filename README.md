@@ -465,6 +465,24 @@ images pass through to the outer terminal.
 The agent starts a helper in the logged-on user's console session. `sshremote --install-service`
 (elevated, or from the tools menu) adds a service for the sign-in screen and Ctrl+Alt+Del.
 
+Hover over the connection status in the remote toolbar to see the Windows input agent's
+build, whether it is elevated and the service state at connection time. Both ends need
+support for these details. A build from modified sources has a `-dirty` suffix. A build
+without Git metadata reports `unknown`. Reconnect to refresh the service state. The check
+does not install, start or change the service.
+
+If the Windows desktop responds over SSH but **VMware Workstation** stops accepting input,
+check the SSH Remote service on the Windows host with `Get-Service sshremote` in PowerShell.
+Without the service, SSH starts a separate helper through Task Scheduler. Running the desktop
+app as administrator leaves that helper unchanged. Once the service is running, reconnect over
+SSH so the service can start a new helper. Share the entire monitor when testing relative mouse
+movement. Check a click and a keyboard shortcut inside the guest.
+
+If only the first click is lost after releasing input or switching desktops, bring VMware
+Workstation to the foreground and select **Grab VMware input** in the keyboard menu before
+clicking inside the guest. This sends Ctrl+G to the active window. If the guest already has
+input, the shortcut may reach the guest application.
+
 A monitor with **HDR** on comes as Windows composes it, in half floats (Desktop Duplication's
 `DuplicateOutput1`, Windows 10 1703 and later), and is turned on the graphics card into the
 picture an SDR screen shows: divided by the SDR brightness set in Windows (read again each second,

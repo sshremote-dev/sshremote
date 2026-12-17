@@ -5,7 +5,7 @@
 
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
@@ -123,6 +123,26 @@ pub struct Gdi {
     /// the viewer was told.
     shut_out: Option<std::time::Instant>,
     told_shut_out: bool,
+    input_failure: InputFailure,
+}
+
+#[derive(Default)]
+struct InputFailure {
+    pending: Option<String>,
+    last: Option<std::time::Instant>,
+}
+
+impl InputFailure {
+    fn record(&mut self, now: std::time::Instant, sent: u32, total: usize, code: u32) -> String {
+        let detail = if code == 0 { String::new() } else { format!(" (Windows error {code})") };
+        let message = format!("Windows SendInput accepted {sent}/{total} events{detail}. Check the active desktop and application permissions.");
+        // A blocked mouse can generate hundreds of failures per second.
+        if self.last.is_none_or(|last| now.duration_since(last).as_secs() >= 4) {
+            self.last = Some(now);
+            self.pending = Some(message.clone());
+        }
+        message
+    }
 }
 
 /// A device-independent bitmap selected into its own memory DC.
@@ -225,6 +245,7 @@ impl Gdi {
                 layout_at: Some(std::time::Instant::now()),
                 shut_out: None,
                 told_shut_out: false,
+                input_failure: InputFailure::default(),
             };
             g.set_target(desk.0, desk.1)?;
             Ok(g)
@@ -911,7 +932,7 @@ impl Capture for Gdi {
 
     fn notice(&mut self) -> Option<String> {
         if self.shut_out.is_none() || std::mem::replace(&mut self.told_shut_out, true) {
-            return None;
+            return self.input_failure.pending.take();
         }
         Some(if crate::console_user::running_as_system() {
             "The screen there is on a desktop that cannot be shown just now; the picture comes back with it.".into()
@@ -1015,12 +1036,13 @@ impl Gdi {
         if seq.is_empty() {
             return Ok(false);
         }
-        let sent = unsafe { SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32) };
+        let sent = unsafe {
+            SetLastError(0);
+            SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32)
+        };
         if sent as usize != seq.len() {
-            return Err(format!(
-                "SendInput accepted {sent}/{} events. Check the input desktop and window integrity level.",
-                seq.len()
-            ));
+            let code = unsafe { GetLastError() };
+            return Err(self.input_failure.record(std::time::Instant::now(), sent, seq.len(), code));
         }
         Ok(true)
     }
@@ -1176,6 +1198,21 @@ pub fn needs_relay() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_failures_are_reported_without_flooding_the_viewer() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut failure = InputFailure::default();
+        failure.record(now, 0, 1, 0);
+        let first = failure.pending.take().unwrap();
+        assert!(first.contains("0/1") && !first.contains("error 0"));
+        failure.record(now + Duration::from_secs(1), 0, 1, 5);
+        assert!(failure.pending.is_none());
+        failure.record(now + Duration::from_secs(4), 1, 2, 5);
+        let partial = failure.pending.take().unwrap();
+        assert!(partial.contains("1/2") && partial.contains("error 5"));
+    }
 
     #[test]
     fn physical_key_flags() {

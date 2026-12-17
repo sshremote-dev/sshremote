@@ -689,7 +689,8 @@ impl Remote {
                     (t!("Print screen"), "PrtSc", Some(vec![xk::PRINT])),
                 ]
             };
-            for (label, shortcut, keys) in combos {
+            let vmware = (self.sess.backend == "windows").then(|| (t!("Grab VMware input"), "Ctrl+G", Some(vec![CONTROL_L, 'g' as u32])));
+            for (label, shortcut, keys) in combos.into_iter().chain(vmware) {
                 if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
                     *action = Some(Box::new(move |r, _| match keys {
                         None => r.send(ToAgent::SecureAttention),

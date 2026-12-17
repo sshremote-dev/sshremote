@@ -76,6 +76,7 @@ pub(super) struct Remote {
     pointer_tex: Option<(TextureHandle, Vec2, Vec2)>,
     host_pointer: Option<(i16, i16)>,
     label: String,
+    agent_info: String,
     /// Who is at the screen, for the chat: "user (address)".
     peer: crate::chat::Peer,
     fit: Fit,
@@ -448,6 +449,7 @@ impl Remote {
             keys_id: egui::Id::unique(("remote-keys", NEXT_KEYS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))),
             peer: crate::chat::Peer::new(label.split("  ").next().unwrap_or(&label)),
             label,
+            agent_info: String::new(),
             sess,
             rx,
             ctl,
@@ -1041,6 +1043,20 @@ impl Remote {
                         pl.push(&p);
                     }
                 }
+                Ok(Ev::Net(ToClient::AgentInfo { build, elevated, service })) => {
+                    let rights = if elevated { t!("elevated") } else { t!("standard") };
+                    let status = match service.as_str() {
+                        "running" => t!("running"),
+                        "stopped" => t!("stopped"),
+                        "missing" => t!("not installed"),
+                        "pending" => t!("changing state"),
+                        _ => t!("unknown"),
+                    };
+                    self.agent_info = format!("\n{}", t!("Input agent {} ({}) | Windows service at connection: {}", build, rights, status));
+                    if !self.view_only() && (!elevated || matches!(service.as_str(), "missing" | "stopped")) {
+                        self.notify(t!("Some Windows applications may ignore input. Check the host service and agent rights in connection details."));
+                    }
+                }
                 Ok(Ev::Net(ToClient::Notice(t))) => self.notify(&crate::lang::tr_msg(&t)),
                 Ok(Ev::Net(ToClient::Allowed(bits))) => self.allowed = bits,
                 Ok(Ev::Net(ToClient::HostState { can, on })) => self.host = Some((can, on)),
@@ -1463,7 +1479,7 @@ impl Remote {
         // (That computer's version, under its name.)
         let there = self.sess.host_version();
         let there = if there.is_empty() { String::new() } else { format!("\n{}", t!("Version {}", there)) };
-        format!("{state}\n{rate}\n{}{there}\n{}", self.label, crate::lang::tr_msg(&self.ctl.describe()))
+        format!("{state}\n{rate}\n{}{there}{}\n{}", self.label, self.agent_info, crate::lang::tr_msg(&self.ctl.describe()))
     }
 
     /// Watching only: keys, clicks and the wheel do not reach the host.

@@ -96,6 +96,8 @@ pub const CAN_WINDOWS: u32 = 128;
 pub const CAN_SHARED: u32 = 256;
 /// It takes `ToAgent::Hello` and answers with its version (`ToClient::Version`).
 pub const CAN_HELLO: u32 = 512;
+/// Viewer capability in Hello, independent of the agent's CAN flags.
+pub const VIEWER_AGENT_INFO: u32 = 1;
 
 /// `ToAgent::Tunnel`'s kinds: a port at the viewer that leads to `host`:`port` there, a port
 /// `port` there that leads to the viewer's, and a SOCKS proxy at the viewer that goes out there.
@@ -356,7 +358,7 @@ pub enum ToAgent {
         host: String,
         port: u16,
     },
-    /// The viewer's version and what it can do that older ones cannot (none yet), for `CAN_HELLO`.
+    /// The viewer's version and what it can do that older ones cannot, for `CAN_HELLO`.
     Hello {
         can: u32,
         version: String,
@@ -513,6 +515,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Uncompressed size for flow control before the output worker serializes the frame.
+    pub fn payload_size(&self) -> usize {
+        let moves = self.moves.len() * if self.moves.iter().any(|m| m.dx != 0) { 12 } else { 10 };
+        let palette = self.palette.as_ref().map_or(0, |(_, entries)| {
+            2 + entries.len() * if entries.iter().any(|(n, _)| *n > 255) { 5 } else { 4 }
+        });
+        15 + moves + palette + self.tiles.iter().chain(&self.video).map(|t| 12 + t.data.len()).sum::<usize>()
+    }
+
     /// Pixels carried by the frame's tiles.
     pub fn covered(&self) -> usize {
         self.tiles.iter().map(|t| t.w as usize * t.h as usize).sum()
@@ -756,6 +767,8 @@ pub enum ToClient {
     },
     /// The agent's version, answering `ToAgent::Hello`.
     Version(String),
+    /// The Windows input process at connection time, when requested in Hello.
+    AgentInfo { build: String, elevated: bool, service: String },
     /// Whether the port asked for with `ToAgent::Tunnel` was opened on the computer, and why not.
     PortListening {
         ok: bool,
@@ -1650,6 +1663,12 @@ impl ToClient {
                 b.extend_from_slice(&port.to_le_bytes());
                 155
             }
+            ToClient::AgentInfo { build, elevated, service } => {
+                put_str(&mut b, build);
+                b.push(*elevated as u8);
+                put_str(&mut b, service);
+                157
+            }
             ToClient::Version(v) => {
                 put_str(&mut b, v);
                 156
@@ -1906,6 +1925,16 @@ impl ToClient {
             153 => ToClient::PortWindow { id: c.u32()?, add: c.u32()? },
             154 => ToClient::PortListening2 { port: c.u16()?, ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             156 => ToClient::Version(c.str()?),
+            157 => {
+                let build = c.str()?;
+                let elevated = c.u8()? != 0;
+                let service = c.str()?;
+                if build.len() > 32 || !build.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || !matches!(service.as_str(), "running" | "stopped" | "missing" | "pending" | "unknown") {
+                    return Err(bad());
+                }
+                ToClient::AgentInfo { build, elevated, service }
+            }
             155 => ToClient::PortAccepted2 { id: c.u32()?, port: c.u16()? },
             151 => ToClient::PortListening { ok: c.u8()? != 0, text: String::from_utf8_lossy(c.rest()).into_owned() },
             150 => ToClient::PortAccepted { id: c.u32()? },
@@ -2138,6 +2167,7 @@ mod tests {
             ToClient::Modes { list: vec![(2560, 1440), (1920, 1080)], current: (1920, 1080), own: (2560, 1440) },
             ToClient::Modes { list: vec![], current: (800, 600), own: (800, 600) },
             ToClient::Version("0.33.45".into()),
+            ToClient::AgentInfo { build: "abcdef123456".into(), elevated: true, service: "running".into() },
             ToClient::Hello { w: 1920, h: 1080, backend: "x11".into() },
             ToClient::Frame(Frame {
                 id: 9,
@@ -2227,6 +2257,9 @@ mod tests {
     fn roundtrip() {
         for m in client_samples() {
             let (k, p) = m.encode();
+            if let ToClient::Frame(f) = &m {
+                assert_eq!(f.payload_size(), p.len());
+            }
             assert_eq!(ToClient::decode(k, &p).unwrap(), m);
         }
         for m in agent_samples() {

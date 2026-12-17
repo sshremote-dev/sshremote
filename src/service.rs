@@ -483,24 +483,39 @@ fn spawn_helper(base: &str, capture: &str, by_id: Option<u8>, code: Option<&str>
     Ok(())
 }
 
-/// The running service's process id, from the service manager.
 fn service_pid() -> Option<u32> {
+    service_status().ok().and_then(|st| (st.dwProcessId != 0).then_some(st.dwProcessId))
+}
+
+pub fn input_service_state() -> &'static str {
+    match service_status() {
+        Ok(st) if st.dwCurrentState == SERVICE_RUNNING => "running",
+        Ok(st) if st.dwCurrentState == SERVICE_STOPPED => "stopped",
+        Ok(_) => "pending",
+        Err(windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST) => "missing",
+        Err(_) => "unknown",
+    }
+}
+
+fn service_status() -> Result<SERVICE_STATUS_PROCESS, u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
     let name = wide(NAME);
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return None;
+            return Err(GetLastError());
         }
         let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
         let mut st: SERVICE_STATUS_PROCESS = std::mem::zeroed();
         let mut needed = 0u32;
         let ok = !svc.is_null()
             && QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, &mut st as *mut _ as *mut u8, size_of::<SERVICE_STATUS_PROCESS>() as u32, &mut needed) != 0;
+        let result = if ok { Ok(st) } else { Err(GetLastError()) };
         if !svc.is_null() {
             CloseServiceHandle(svc);
         }
         CloseServiceHandle(scm);
-        (ok && st.dwProcessId != 0).then_some(st.dwProcessId)
+        result
     }
 }
 

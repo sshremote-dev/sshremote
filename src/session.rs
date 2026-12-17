@@ -196,7 +196,7 @@ fn windows_shell(error: &str) -> bool {
 
 /// This viewer's `ToAgent::Hello`; the bytes written.
 fn hello(w: &mut impl Write) -> u64 {
-    let (k, p) = ToAgent::Hello { can: 0, version: env!("CARGO_PKG_VERSION").into() }.encode();
+    let (k, p) = ToAgent::Hello { can: crate::proto::VIEWER_AGENT_INFO, version: env!("CARGO_PKG_VERSION").into() }.encode();
     write_msg(w, k, &p).map_or(0, |()| 5 + p.len() as u64)
 }
 

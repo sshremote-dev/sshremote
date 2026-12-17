@@ -25,16 +25,16 @@ const SMALL_BYTES: usize = 256 << 10;
 /// frames at a strong level, where pictures of typing or scrolling compress against those before
 /// them; a larger one (a whole new screen) in a frame of its own at a fast level, so it is not
 /// held up compressing. Viewers read the frames as one stream.
-struct Wire {
+struct Encoder {
     enc: Option<zstd::stream::write::Encoder<'static, BufWriter<Box<dyn Write>>>>,
     raw: Option<BufWriter<Box<dyn Write>>>,
 }
 
-impl Wire {
+impl Encoder {
     const BIG: usize = 1 << 20;
 
-    fn new(output: Box<dyn Write>) -> Wire {
-        Wire { enc: None, raw: Some(BufWriter::with_capacity(1 << 16, output)) }
+    fn new(output: Box<dyn Write>) -> Encoder {
+        Encoder { enc: None, raw: Some(BufWriter::with_capacity(1 << 16, output)) }
     }
 
     fn message(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -70,17 +70,65 @@ impl Wire {
     }
 }
 
+enum Output {
+    Message(u8, Vec<u8>),
+    Picture(Frame),
+    Flush,
+}
+
+// Keep frame serialization, compression and blocking writes off the input loop.
+struct Wire {
+    tx: mpsc::SyncSender<Output>,
+    worker: thread::JoinHandle<io::Result<()>>,
+    dirty: bool,
+}
+
+impl Wire {
+    fn new(output: Box<dyn Write + Send>) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Output>(4);
+        let worker = thread::Builder::new().name("screen-output".into()).spawn(move || {
+            let mut stream = Encoder::new(output);
+            for item in rx {
+                match item {
+                    Output::Message(kind, data) => stream.message(kind, &data)?,
+                    Output::Picture(frame) => {
+                        let (kind, data) = ToClient::Frame(frame).encode();
+                        stream.message(kind, &data)?;
+                    }
+                    Output::Flush => stream.flush()?,
+                }
+            }
+            stream.flush()
+        })?;
+        Ok(Self { tx, worker, dirty: false })
+    }
+
+    fn queue(&mut self, item: Output) -> io::Result<()> {
+        self.tx.send(item).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.dirty) {
+            self.tx.send(Output::Flush).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        } else if self.worker.is_finished() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<()> {
+        drop(self.tx);
+        self.worker.join().map_err(|_| io::Error::other("output worker stopped"))?
+    }
+}
+
 /// Queues a message; the loop flushes once per turn, before it waits, so several messages share
 /// one compressed block.
 fn send(w: &mut Wire, m: &ToClient) -> io::Result<()> {
-    send_sized(w, m).map(|_| ())
-}
-
-/// [`send`], returning the message's size before compression.
-fn send_sized(w: &mut Wire, m: &ToClient) -> io::Result<usize> {
-    let (k, p) = m.encode();
-    w.message(k, &p)?;
-    Ok(p.len())
+    let (kind, data) = m.encode();
+    w.queue(Output::Message(kind, data))
 }
 
 /// The picture's size for the viewer's area: the host's shape kept, never larger than the host,
@@ -579,7 +627,7 @@ pub fn run(backend: &str, pipe: Option<&str>) -> Result<(), String> {
     {
         return crate::relay::run(backend);
     }
-    let (input, output): (Box<dyn Read + Send>, Box<dyn Write>) = match pipe {
+    let (input, output): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match pipe {
         #[cfg(windows)]
         Some(base) => {
             let (down, up) = crate::relay::pipe_names(base);
@@ -625,15 +673,16 @@ impl Read for EndsWithViewer {
 }
 
 /// Serves one viewer over any pair of streams (stdio, relay pipes, a sealed network link).
-pub fn run_on(backend: &str, input: Box<dyn Read + Send>, output: Box<dyn Write>) -> Result<(), String> {
+pub fn run_on(backend: &str, input: Box<dyn Read + Send>, output: Box<dyn Write + Send>) -> Result<(), String> {
     let backend = starting(backend);
-    let mut enc = Wire::new(output);
+    let mut enc = Wire::new(output).map_err(|e| e.to_string())?;
     let result = serve(&mut enc, input, backend);
     // The viewer reads why in its own words: queued messages go out only when flushed.
     if let Err(e) = &result {
         let _ = send(&mut enc, &ToClient::Error(e.clone())).and_then(|()| enc.flush());
     }
-    result
+    let written = enc.finish().map_err(|e| e.to_string());
+    result.and(written)
 }
 
 /// How long the person at the screen has to accept a viewer who came by this computer's ID.
@@ -962,6 +1011,7 @@ fn serve_with(
     // Someone who came by this computer's ID is made known to the person at the screen before
     // anything is done for them; their first word is waited for a moment, as a connection that
     // only forwards says so first and is made known as that.
+    let mut interacted = None;
     let mut gone_early = false;
     if chat.to_tell {
         enc.flush().map_err(io_err)?;
@@ -1062,6 +1112,10 @@ fn serve_with(
             }
             if !gate(enc, &m, allowed, &mut told_off, cap.as_ref()).map_err(io_err)? {
                 continue;
+            }
+            if matches!(m, ToAgent::Key { .. } | ToAgent::KeyState { .. } | ToAgent::Button { .. }
+                | ToAgent::Text(_) | ToAgent::Scroll { .. } | ToAgent::HScroll { .. }) {
+                interacted = Some(Instant::now());
             }
             if let Some((c, beyond)) = char_typed {
                 // (Typing is more than using a port: never on a connection that only forwards.)
@@ -1334,8 +1388,19 @@ fn serve_with(
                     send(enc, &m).map_err(io_err)?;
                 }
                 ToAgent::Ping(t) => send(enc, &ToClient::Pong(t)).map_err(io_err)?,
-                // (What the viewer can do is not looked at yet: none of its `can` bits is in use.)
-                ToAgent::Hello { .. } => send(enc, &ToClient::Version(env!("CARGO_PKG_VERSION").into())).map_err(io_err)?,
+                ToAgent::Hello { can, .. } => {
+                    send(enc, &ToClient::Version(env!("CARGO_PKG_VERSION").into())).map_err(io_err)?;
+                    #[cfg(windows)]
+                    if can & crate::proto::VIEWER_AGENT_INFO != 0 && cap.name() == "windows" {
+                        send(enc, &ToClient::AgentInfo {
+                            build: env!("SSHREMOTE_BUILD").into(),
+                            elevated: crate::admin::elevated(),
+                            service: crate::service::input_service_state().into(),
+                        }).map_err(io_err)?;
+                    }
+                    #[cfg(not(windows))]
+                    let _ = can;
+                }
                 ToAgent::Key { keysym, mods } => report(cap.input(Input::Key { keysym, mods })),
                 ToAgent::Text(text) => put_text(&text, &mut typed, &mut clip, cap.as_mut()),
                 ToAgent::Pointer { x, y } => {
@@ -1934,7 +1999,8 @@ fn serve_with(
             resized!();
             continue;
         }
-        screen.frame(enc, s, now)?;
+        let interactive = interacted.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(150));
+        screen.frame(enc, s, now, interactive)?;
     }
 }
 
@@ -2074,7 +2140,7 @@ impl Screen {
 
     /// The next frame of the last capture, sent when something changed; or a moment's wait for
     /// a second paint.
-    fn frame(&mut self, enc: &mut Wire, s: Settings, now: Instant) -> Result<(), String> {
+    fn frame(&mut self, enc: &mut Wire, s: Settings, now: Instant, interactive: bool) -> Result<(), String> {
         let io_err = |e: io::Error| e.to_string();
         let Some(red) = self.reducer.as_ref() else {
             return Ok(());
@@ -2095,7 +2161,7 @@ impl Screen {
         // Most of the screen changing often comes as two paints a moment apart (a window, then
         // what is in it): one frame's wait sends them as one. Not a scroll, a film or a frame asked for.
         let most = rects.iter().map(|r| r.w * r.h).sum::<usize>() * 2 > plane.w * plane.h;
-        if most && !whole && !self.one_shot && !self.waited && found.is_none() && self.vid.region.is_none() {
+        if most && !interactive && !whole && !self.one_shot && !self.waited && found.is_none() && self.vid.region.is_none() {
             self.waited = true;
             self.fresh = true;
             self.due = now + Duration::from_millis(34);
@@ -2214,7 +2280,8 @@ impl Screen {
             video: video_part,
         };
         self.next_id = self.next_id.wrapping_add(1);
-        let bytes = send_sized(enc, &ToClient::Frame(frame)).map_err(io_err)?;
+        let bytes = frame.payload_size();
+        enc.queue(Output::Picture(frame)).map_err(io_err)?;
         self.in_flight += 1;
         self.flight_sizes.push_back(bytes);
         self.due = now + Duration::from_millis(1000 / s.fps.max(1) as u64);
@@ -2253,7 +2320,7 @@ impl PointerApart {
             send(enc, &ToClient::PointerShape { w, h, hot_x, hot_y, rgba: p.rgba })?;
         }
         let at = at.map(|(x, y)| (x.clamp(-32768, 32767) as i16, y.clamp(-32768, 32767) as i16));
-        if let Some(at) = self.news(at) {
+        if let Some(at) = self.news(at, now) {
             send(enc, &ToClient::PointerAt(at))?;
         }
         Ok(())
@@ -2273,13 +2340,26 @@ impl PointerApart {
 
     /// What the viewer is to hear of where the pointer is now, if anything: not where the viewer
     /// itself put it lately, unless it last heard the pointer was hidden.
-    fn news(&mut self, at: Option<(i16, i16)>) -> Option<Option<(i16, i16)>> {
+    fn news(&mut self, at: Option<(i16, i16)>, now: Instant) -> Option<Option<(i16, i16)>> {
+        let near = |to: (i32, i32)| at.is_some_and(|(x, y)| (x as i32 - to.0).abs() <= 1 && (y as i32 - to.1).abs() <= 1);
+        // Correct the viewer's predicted position even when the host never moved.
+        if let Some(&(to, sent)) = self.moved_to.back()
+            && now.saturating_duration_since(sent) >= Duration::from_millis(300)
+        {
+            self.moved_to.clear();
+            if at.is_some() && !near(to) {
+                self.at = Some(at);
+                return Some(at);
+            }
+        }
         if self.at == Some(at) {
             return None;
         }
         let told = self.at.replace(at);
-        let echo = at.is_some_and(|(x, y)| self.moved_to.iter().any(|((mx, my), _)| (x as i32 - mx).abs() <= 1 && (y as i32 - my).abs() <= 1))
-            && matches!(told, Some(Some(_)));
+        let echo = self.moved_to.iter().any(|&(to, _)| near(to)) && matches!(told, Some(Some(_)));
+        if !echo {
+            self.moved_to.clear();
+        }
         (!echo).then_some(at)
     }
 }
@@ -2802,37 +2882,78 @@ mod tests {
         assert!(against_way(&ToAgent::ListDir { path: "/".into() }, WAY_OUT, WAY_IN).is_none(), "folders are listed either way");
     }
 
+    #[test]
+    fn slow_output_leaves_room_for_the_next_input_response() {
+        struct Slow(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Write for Slow {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(5));
+                Err(io::Error::other(format!("failed writing {} bytes", data.len())))
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut wire = Wire::new(Box::new(Slow(entered, blocked))).unwrap();
+        send(&mut wire, &ToClient::Pong(1)).unwrap();
+        wire.flush().unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        send(&mut wire, &ToClient::Pong(2)).unwrap();
+        wire.flush().unwrap();
+        release.send(()).unwrap();
+        drop(release);
+        assert!(wire.finish().is_err());
+    }
+
     /// Small and large messages go in frames of their own levels, and a viewer reads them back
     /// in order as one stream.
     #[test]
     fn messages_read_back_across_the_streams_frames() {
-        struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for Shared {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(b);
+                self.0.lock().unwrap().extend_from_slice(b);
                 Ok(b.len())
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let buf = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mut w = Wire::new(Box::new(Shared(buf.clone())));
-        let big: Vec<u8> = (0..Wire::BIG + 10).map(|i| (i * 7 % 251) as u8).collect();
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut w = Wire::new(Box::new(Shared(buf.clone()))).unwrap();
+        let big: Vec<u8> = (0..Encoder::BIG + 10).map(|i| (i * 7 % 251) as u8).collect();
         let sent: Vec<(u8, Vec<u8>)> = vec![(1, b"one".to_vec()), (2, b"two".to_vec()), (3, big.clone()), (4, b"four".to_vec()), (5, big), (6, Vec::new())];
         for (i, (k, p)) in sent.iter().enumerate() {
-            w.message(*k, p).unwrap();
+            w.queue(Output::Message(*k, p.clone())).unwrap();
             if i % 2 == 1 {
                 w.flush().unwrap();
             }
         }
         w.flush().unwrap();
-        let bytes = buf.borrow().clone();
-        assert!(bytes.len() < 2 * Wire::BIG / 4, "compressed: {}", bytes.len());
+        w.finish().unwrap();
+        let bytes = buf.lock().unwrap().clone();
+        assert!(bytes.len() < 2 * Encoder::BIG / 4, "compressed: {}", bytes.len());
         let mut dec = zstd::stream::read::Decoder::new(&bytes[..]).unwrap();
         // The last frame stays open, as the stream goes on.
         let got: Vec<(u8, Vec<u8>)> = sent.iter().map(|_| read_msg(&mut dec).unwrap().expect("a message")).collect();
         assert_eq!(got, sent);
+    }
+
+    #[test]
+    fn correct_a_pointer_that_did_not_move() {
+        let mut p = PointerApart::default();
+        let t = Instant::now();
+        let at = Some((50, 60));
+        assert_eq!(p.news(at, t), Some(at));
+        p.moved((300, 400), t);
+        assert_eq!(p.news(at, t + Duration::from_millis(100)), None);
+        assert_eq!(p.news(at, t + Duration::from_millis(300)), Some(at));
+        assert_eq!(p.news(at, t + Duration::from_secs(1)), None);
+        p.moved((500, 600), t + Duration::from_secs(2));
+        assert_eq!(p.news(Some((501, 600)), t + Duration::from_secs(2)), None);
+        assert_eq!(p.news(Some((501, 600)), t + Duration::from_secs(3)), None);
+        assert_eq!(p.news(at, t + Duration::from_secs(4)), Some(at));
     }
 
     /// The viewer hears where the host's pointer is, but not of its own moves, unless it last
@@ -2841,19 +2962,19 @@ mod tests {
     fn a_pointer_the_viewer_moved_is_told_only_after_it_was_hidden() {
         let mut p = PointerApart::default();
         let t = Instant::now();
-        assert_eq!(p.news(None), Some(None));
+        assert_eq!(p.news(None, t), Some(None));
         p.moved((10, 10), t);
-        assert_eq!(p.news(Some((10, 10))), Some(Some((10, 10))), "shown again, where the viewer put it");
+        assert_eq!(p.news(Some((10, 10)), t), Some(Some((10, 10))), "shown again, where the viewer put it");
         p.moved((20, 20), t);
         p.moved((30, 30), t);
-        assert_eq!(p.news(Some((20, 21))), None, "the viewer's own move, told late");
-        assert_eq!(p.news(Some((30, 30))), None, "and its last");
-        assert_eq!(p.news(Some((50, 60))), Some(Some((50, 60))), "moved there on the host");
-        assert_eq!(p.news(Some((50, 60))), None, "told once");
-        assert_eq!(p.news(None), Some(None), "hidden");
+        assert_eq!(p.news(Some((20, 21)), t), None, "the viewer's own move, told late");
+        assert_eq!(p.news(Some((30, 30)), t), None, "and its last");
+        assert_eq!(p.news(Some((50, 60)), t), Some(Some((50, 60))), "moved there on the host");
+        assert_eq!(p.news(Some((50, 60)), t), None, "told once");
+        assert_eq!(p.news(None, t), Some(None), "hidden");
         // Moves forgotten after a moment: the host moving it back there later is told.
         p.moved((70, 70), t + Duration::from_secs(1));
-        assert_eq!(p.news(Some((50, 60))), Some(Some((50, 60))));
-        assert_eq!(p.news(Some((20, 20))), Some(Some((20, 20))));
+        assert_eq!(p.news(Some((50, 60)), t), Some(Some((50, 60))));
+        assert_eq!(p.news(Some((20, 20)), t), Some(Some((20, 20))));
     }
 }

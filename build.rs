@@ -23,7 +23,34 @@ fn lang_tables() {
     }
 }
 
+fn build_id() -> String {
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).output().ok()
+        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    if !Path::new(".git").exists() {
+        return "unknown".into();
+    }
+    for file in ["HEAD", "index", "packed-refs"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file])
+            && Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git(&["rev-parse", "--git-path", &branch]) {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    for path in ["src", "Cargo.toml", "Cargo.lock", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let Some(mut id) = git(&["rev-parse", "--short=12", "HEAD"]) else { return "unknown".into() };
+    if git(&["diff", "--quiet", "HEAD", "--", "src", "Cargo.toml", "Cargo.lock", "build.rs"]).is_none() {
+        id.push_str("-dirty");
+    }
+    id
+}
+
 fn main() {
+    println!("cargo:rustc-env=SSHREMOTE_BUILD={}", build_id());
     lang_tables();
     println!("cargo:rerun-if-changed=assets/sshremote.ico");
     println!("cargo:rerun-if-changed=assets/sshremote.manifest");
